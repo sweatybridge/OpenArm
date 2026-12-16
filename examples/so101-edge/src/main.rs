@@ -41,6 +41,17 @@ use crate::trajectory::{Trajectory, load_trajectory, parse_trajectory};
 const DEFAULT_PORT: &str = "/dev/so101-arm";
 const DEFAULT_LISTEN: &str = "0.0.0.0:8082";
 const DEFAULT_GRIPPER_FORCE: f64 = 0.15;
+const DEFAULT_MIN_VOLTAGE_V: f64 = 10.0;
+const DEFAULT_MAX_VOLTAGE_V: f64 = 13.0;
+
+fn parse_voltage_preset(raw: &str) -> anyhow::Result<(f64, f64)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "5v" | "5" => Ok((4.5, 6.5)),
+        "7.4v" | "7.4" => Ok((6.0, 8.5)),
+        "12v" | "12" => Ok((10.0, 13.0)),
+        other => bail!("unknown --voltage preset '{other}' (expected 5v, 7.4v, or 12v)"),
+    }
+}
 const GRIPPER_STALL_ERROR_RAD: f64 = 0.08;
 const GRIPPER_STALL_MIN_S: f64 = 0.15;
 const MAX_START_AHEAD_MS: u64 = 30_000;
@@ -88,6 +99,8 @@ struct HardwareArgs {
     gripper_force: f64,
     stay_enabled: bool,
     gripper_stall_s: f64,
+    min_voltage: f64,
+    max_voltage: f64,
 }
 
 impl Default for HardwareArgs {
@@ -99,6 +112,8 @@ impl Default for HardwareArgs {
             gripper_force: DEFAULT_GRIPPER_FORCE,
             stay_enabled: false,
             gripper_stall_s: 0.25,
+            min_voltage: DEFAULT_MIN_VOLTAGE_V,
+            max_voltage: DEFAULT_MAX_VOLTAGE_V,
         }
     }
 }
@@ -112,7 +127,7 @@ struct ServeArgs {
     hw: HardwareArgs,
 }
 
-fn default_feetech_settings(port: &str) -> FeetechSettings {
+fn default_feetech_settings(port: &str, min_voltage: f64, max_voltage: f64) -> FeetechSettings {
     let mut ports = BTreeMap::new();
     ports.insert("arm".to_owned(), port.to_owned());
     let mut calibration_ids = BTreeMap::new();
@@ -126,8 +141,8 @@ fn default_feetech_settings(port: &str) -> FeetechSettings {
         gripper_sign: Sign::Positive,
         gripper_offset_radians: 0.0,
         max_temperature_celsius: 65.0,
-        min_voltage_volts: 10.0,
-        max_voltage_volts: 13.0,
+        min_voltage_volts: min_voltage,
+        max_voltage_volts: max_voltage,
         joint_signs: vec![Sign::Positive; 5],
         joint_offsets_radians: vec![0.0; 5],
     }
@@ -136,7 +151,18 @@ fn default_feetech_settings(port: &str) -> FeetechSettings {
 /// Build a validated `FeetechConfig` either from a real LeRobot calibration JSON
 /// or from a neutral zero-centered mock calibration for offline validation.
 fn build_feetech_config(hw: &HardwareArgs) -> anyhow::Result<FeetechConfig> {
-    let settings = default_feetech_settings(&hw.port);
+    if !hw.min_voltage.is_finite()
+        || !hw.max_voltage.is_finite()
+        || hw.min_voltage <= 0.0
+        || hw.min_voltage >= hw.max_voltage
+    {
+        bail!(
+            "invalid voltage limits: min_voltage ({}) must be > 0 and < max_voltage ({})",
+            hw.min_voltage,
+            hw.max_voltage
+        );
+    }
+    let settings = default_feetech_settings(&hw.port, hw.min_voltage, hw.max_voltage);
     let make_motor = |joint: So101Joint, id: u8, cal: MotorCalibration| -> FeetechMotor {
         let g = position_gains(joint);
         FeetechMotor {
@@ -215,8 +241,8 @@ fn build_feetech_config(hw: &HardwareArgs) -> anyhow::Result<FeetechConfig> {
         passive_motor_ids: vec![],
         expected_return_delay_time: Some(i64::from(RETURN_DELAY_TIME)),
         max_temperature_celsius: 65.0,
-        min_voltage_volts: 10.0,
-        max_voltage_volts: 13.0,
+        min_voltage_volts: hw.min_voltage,
+        max_voltage_volts: hw.max_voltage,
     };
     cfg.validate()?;
     Ok(cfg)
@@ -490,6 +516,8 @@ fn health(state: &ServerState) -> serde_json::Value {
         "can_up": state.args.hw.mock || Path::new(&state.args.hw.port).exists(),
         "allow_execute": state.args.allow_execute,
         "gripper_stall_s": state.args.hw.gripper_stall_s,
+        "min_voltage_v": state.args.hw.min_voltage,
+        "max_voltage_v": state.args.hw.max_voltage,
         "playing": state.playing.load(Ordering::SeqCst),
         "uptime_s": state.started.elapsed().as_secs(),
     })
@@ -761,6 +789,25 @@ fn parse_common_hw(args: &[String]) -> anyhow::Result<HardwareArgs> {
             hw.gripper_force = v.parse().context("invalid --gripper-force")?;
         } else if let Some(v) = a.strip_prefix("--gripper-stall=") {
             hw.gripper_stall_s = v.parse().context("invalid --gripper-stall")?;
+        } else if let Some(v) = a.strip_prefix("--voltage=") {
+            let (lo, hi) = parse_voltage_preset(v)?;
+            hw.min_voltage = lo;
+            hw.max_voltage = hi;
+        } else if a == "--voltage" && i + 1 < args.len() {
+            i += 1;
+            let (lo, hi) = parse_voltage_preset(&args[i])?;
+            hw.min_voltage = lo;
+            hw.max_voltage = hi;
+        } else if let Some(v) = a.strip_prefix("--min-voltage=") {
+            hw.min_voltage = v.parse().context("invalid --min-voltage")?;
+        } else if a == "--min-voltage" && i + 1 < args.len() {
+            i += 1;
+            hw.min_voltage = args[i].parse().context("invalid --min-voltage")?;
+        } else if let Some(v) = a.strip_prefix("--max-voltage=") {
+            hw.max_voltage = v.parse().context("invalid --max-voltage")?;
+        } else if a == "--max-voltage" && i + 1 < args.len() {
+            i += 1;
+            hw.max_voltage = args[i].parse().context("invalid --max-voltage")?;
         }
         i += 1;
     }
@@ -773,9 +820,9 @@ fn main() -> anyhow::Result<()> {
         println!(
             "so101-edge {}\n\
              Usage:\n  \
-               so101-edge serve [--listen 0.0.0.0:8082] [--port /dev/so101-arm] [--calibration FILE] [--mock] [--token TOK | --allow-no-token] [--allow-execute]\n  \
-               so101-edge dump  [--port /dev/so101-arm] [--calibration FILE] [--mock]\n  \
-               so101-edge play  <trajectory.json> [--check | --execute] [--port ...] [--calibration ...] [--mock]",
+               so101-edge serve [--listen 0.0.0.0:8082] [--port /dev/so101-arm] [--calibration FILE] [--voltage 5v|7.4v|12v] [--min-voltage V] [--max-voltage V] [--mock] [--token TOK | --allow-no-token] [--allow-execute]\n  \
+               so101-edge dump  [--port /dev/so101-arm] [--calibration FILE] [--voltage 5v|7.4v|12v] [--min-voltage V] [--max-voltage V] [--mock]\n  \
+               so101-edge play  <trajectory.json> [--check | --execute] [--port ...] [--calibration ...] [--voltage 5v|7.4v|12v] [--min-voltage V] [--max-voltage V] [--mock]",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -1098,5 +1145,41 @@ mod tests {
         let (st, body) = route(&open, &req("POST", "/stop", Some("secret"), ""));
         assert_eq!(st, 200);
         assert_eq!(body["stopping"], false);
+    }
+
+    #[test]
+    fn voltage_flags_parse_5v_variant_and_reject_invalid_bounds() {
+        let preset_5v: Vec<String> = vec!["--mock", "--voltage", "5v"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let hw5 = parse_common_hw(&preset_5v).expect("parse --voltage 5v");
+        assert!((hw5.min_voltage - 4.5).abs() < 1e-9);
+        assert!((hw5.max_voltage - 6.5).abs() < 1e-9);
+        let cfg5 = build_feetech_config(&hw5).expect("valid 5V config");
+        assert!((cfg5.min_voltage_volts - 4.5).abs() < 1e-9);
+        assert!((cfg5.max_voltage_volts - 6.5).abs() < 1e-9);
+
+        let preset_74: Vec<String> = vec!["--mock", "--voltage=7.4V", "--min-voltage", "6.2"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let hw74 = parse_common_hw(&preset_74).expect("parse --voltage=7.4V with override");
+        assert!((hw74.min_voltage - 6.2).abs() < 1e-9);
+        assert!((hw74.max_voltage - 8.5).abs() < 1e-9);
+
+        let unknown: Vec<String> = vec!["--voltage", "24v"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(parse_common_hw(&unknown).is_err());
+
+        let bad = HardwareArgs {
+            mock: true,
+            min_voltage: 7.0,
+            max_voltage: 6.0,
+            ..HardwareArgs::default()
+        };
+        assert!(build_feetech_config(&bad).is_err());
     }
 }
