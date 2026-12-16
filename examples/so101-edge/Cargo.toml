@@ -2,7 +2,7 @@
 name = "so101-edge"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.98"
 description = "SO-101 edge trajectory player and HTTP service speaking the rebot-edge contract, backed by hebbian-so101"
 license = "MIT"
 
@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0"
-hebbian-so101 = { git = "https://github.com/Hebbian-Robotics/so101", rev = "085102141021118480958f835227b46c9062af7f" }
+hebbian-so101 = { git = "https://github.com/Hebbian-Robotics/so101", rev = "3818a15dedffd469b4d0b19204f97e39d3a5ba6e" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

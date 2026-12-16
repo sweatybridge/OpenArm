@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# Cross-build the static `so101-edge` binary for the Raspberry Pi (Rust 1.92 / edition 2024).
+# Cross-build the static `so101-edge` binary for the Raspberry Pi (Rust 1.98 / edition 2024).
 #
 # Default target is ARMv6 hard-float static musl (Raspberry Pi Zero W, 32-bit
 # Raspberry Pi OS), matching `examples/edge-rust/Dockerfile`:
@@ -17,7 +17,7 @@
 #   docker build --target runtime -t so101-edge:local examples/so101-edge
 #   docker run --rm -p 8082:8082 so101-edge:local serve --mock --allow-no-token --allow-execute
 
-ARG RUST_VERSION=1.92
+ARG RUST_VERSION=1.98
 ARG TARGET=arm-unknown-linux-musleabihf
 
 FROM rust:${RUST_VERSION}-slim-bookworm AS source
@@ -25,15 +25,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY .cargo ./.cargo
 COPY src ./src
 
 FROM source AS test
-RUN cargo test --release
+RUN cargo test --release --locked
 
 FROM source AS native
-RUN cargo build --release
+RUN cargo build --release --locked
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -49,7 +49,7 @@ ARG TARGET
 # (configured in .cargo/config.toml), and hebbian-so101 uses serialport with
 # default-features = false (no libudev), so no cross C toolchain is needed.
 RUN rustup target add "${TARGET}" \
-    && cargo build --release --target "${TARGET}"
+    && cargo build --release --target "${TARGET}" --locked
 
 # Final deliverable: a single static executable for the Pi Zero W by default.
 FROM scratch AS bin

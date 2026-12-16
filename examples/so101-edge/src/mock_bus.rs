@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, bail};
 use hebbian_so101::calibration::STS3215_RESOLUTION;
+use hebbian_so101::commissioning::SetupBus;
 use hebbian_so101::config::{FeetechConfig, FeetechMotor};
 use hebbian_so101::driver::{ServoBus, StateBlock, radians_to_steps};
 use hebbian_so101::telemetry::Reconnection;
@@ -22,6 +23,10 @@ struct MockMotor {
     p_coefficient: i64,
     i_coefficient: i64,
     d_coefficient: i64,
+    maximum_acceleration: i64,
+    max_torque_limit: i64,
+    protection_current: i64,
+    lock: i64,
     torque_enable: i64,
     torque_limit: i64,
     present_position: i64,
@@ -36,7 +41,12 @@ struct MockMotor {
 }
 
 impl MockMotor {
-    fn from_motor(motor: &FeetechMotor, initial_rad: f64, return_delay: i64) -> Self {
+    fn from_motor(
+        motor: &FeetechMotor,
+        initial_rad: f64,
+        return_delay: i64,
+        nominal_voltage_tenths: i64,
+    ) -> Self {
         let initial_steps = radians_to_steps(initial_rad, motor).clamp(0, STS3215_RESOLUTION - 1);
         Self {
             homing_offset: motor.calibration.homing_offset,
@@ -47,12 +57,16 @@ impl MockMotor {
             p_coefficient: motor.expected_gains.p,
             i_coefficient: motor.expected_gains.i,
             d_coefficient: motor.expected_gains.d,
+            maximum_acceleration: 254,
+            max_torque_limit: 1000,
+            protection_current: 500,
+            lock: 1,
             torque_enable: 0,
             torque_limit: 1000,
             present_position: initial_steps,
             goal_position: initial_steps,
             present_load: 0,
-            present_voltage: 120, // 12.0 V
+            present_voltage: nominal_voltage_tenths,
             present_temperature: 32,
             status: 0,
             blocked_below: None,
@@ -72,9 +86,14 @@ impl MockServoBus {
     pub fn from_config(config: &FeetechConfig, initial_q: &[f64]) -> Self {
         let mut motors = BTreeMap::new();
         let delay = config.expected_return_delay_time.unwrap_or(0);
+        let nominal_voltage_tenths =
+            (((config.min_voltage_volts + config.max_voltage_volts) * 0.5) * 10.0).round() as i64;
         for (idx, motor) in config.joints.iter().enumerate() {
             let q = initial_q.get(idx).copied().unwrap_or(0.0);
-            motors.insert(motor.id, MockMotor::from_motor(motor, q, delay));
+            motors.insert(
+                motor.id,
+                MockMotor::from_motor(motor, q, delay, nominal_voltage_tenths),
+            );
         }
         if let Some(ref gripper) = config.gripper {
             let q = initial_q
@@ -83,7 +102,7 @@ impl MockServoBus {
                 .unwrap_or(0.0);
             motors.insert(
                 gripper.motor.id,
-                MockMotor::from_motor(&gripper.motor, q, delay),
+                MockMotor::from_motor(&gripper.motor, q, delay, nominal_voltage_tenths),
             );
         }
         Self {
@@ -150,6 +169,10 @@ impl ServoBus for MockServoBus {
                 "p_coefficient" => m.p_coefficient,
                 "i_coefficient" => m.i_coefficient,
                 "d_coefficient" => m.d_coefficient,
+                "maximum_acceleration" => m.maximum_acceleration,
+                "max_torque_limit" => m.max_torque_limit,
+                "protection_current" => m.protection_current,
+                "lock" => m.lock,
                 "torque_enable" => m.torque_enable,
                 "torque_limit" => m.torque_limit,
                 "present_position" => m.present_position,
@@ -222,5 +245,32 @@ impl ServoBus for MockServoBus {
 
     fn reconnect(&mut self) -> Reconnection {
         Reconnection::Restored
+    }
+}
+
+impl SetupBus for MockServoBus {
+    fn read(&mut self, ids: &[u8], register: &str) -> anyhow::Result<Vec<i64>> {
+        ServoBus::read(self, ids, register)
+    }
+
+    fn write(&mut self, id: u8, register: &str, value: i64) -> anyhow::Result<()> {
+        let m = self.motor_mut(id)?;
+        match register {
+            "lock" => m.lock = value,
+            "torque_enable" => m.torque_enable = if value != 0 { 1 } else { 0 },
+            "operating_mode" => m.operating_mode = value,
+            "return_delay_time" => m.return_delay_time = value,
+            "maximum_acceleration" => m.maximum_acceleration = value,
+            "p_coefficient" => m.p_coefficient = value,
+            "i_coefficient" => m.i_coefficient = value,
+            "d_coefficient" => m.d_coefficient = value,
+            "homing_offset" => m.homing_offset = value,
+            "min_position_limit" => m.min_position_limit = value,
+            "max_position_limit" => m.max_position_limit = value,
+            "max_torque_limit" => m.max_torque_limit = value,
+            "protection_current" => m.protection_current = value,
+            other => bail!("mock setup bus unsupported write register: {other}"),
+        }
+        Ok(())
     }
 }

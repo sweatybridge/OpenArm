@@ -11,6 +11,7 @@
 //! * closing gripper stalls are latched (contact outcome) instead of tripping a fatal fault
 //! * `POST /stop` halts playback promptly and releases torque cleanly (or holds if `--stay-enabled`)
 
+mod calibrate;
 mod http;
 mod mock_bus;
 mod trajectory;
@@ -41,8 +42,8 @@ use crate::trajectory::{Trajectory, load_trajectory, parse_trajectory};
 const DEFAULT_PORT: &str = "/dev/so101-arm";
 const DEFAULT_LISTEN: &str = "0.0.0.0:8082";
 const DEFAULT_GRIPPER_FORCE: f64 = 0.15;
-const DEFAULT_MIN_VOLTAGE_V: f64 = 10.0;
-const DEFAULT_MAX_VOLTAGE_V: f64 = 13.0;
+const DEFAULT_MIN_VOLTAGE_V: f64 = 4.5;
+const DEFAULT_MAX_VOLTAGE_V: f64 = 6.5;
 
 fn parse_voltage_preset(raw: &str) -> anyhow::Result<(f64, f64)> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -820,9 +821,10 @@ fn main() -> anyhow::Result<()> {
         println!(
             "so101-edge {}\n\
              Usage:\n  \
-               so101-edge serve [--listen 0.0.0.0:8082] [--port /dev/so101-arm] [--calibration FILE] [--voltage 5v|7.4v|12v] [--min-voltage V] [--max-voltage V] [--mock] [--token TOK | --allow-no-token] [--allow-execute]\n  \
-               so101-edge dump  [--port /dev/so101-arm] [--calibration FILE] [--voltage 5v|7.4v|12v] [--min-voltage V] [--max-voltage V] [--mock]\n  \
-               so101-edge play  <trajectory.json> [--check | --execute] [--port ...] [--calibration ...] [--voltage 5v|7.4v|12v] [--min-voltage V] [--max-voltage V] [--mock]",
+               so101-edge serve     [--listen 0.0.0.0:8082] [--port /dev/so101-arm] [--calibration FILE] [--voltage 5v|7.4v|12v] [--min-voltage V] [--max-voltage V] [--mock] [--token TOK | --allow-no-token] [--allow-execute]\n  \
+               so101-edge dump      [--port /dev/so101-arm] [--calibration FILE] [--voltage 5v|7.4v|12v] [--min-voltage V] [--max-voltage V] [--mock]\n  \
+               so101-edge play      <trajectory.json> [--check | --execute] [--port ...] [--calibration ...] [--voltage 5v|7.4v|12v] [--min-voltage V] [--max-voltage V] [--mock]\n  \
+               so101-edge calibrate [--port /dev/so101-arm] [--out /etc/so101/calibration.json] [--voltage 5v|7.4v|12v] [--min-voltage V] [--max-voltage V] [--dry-run] [--yes]",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -909,7 +911,48 @@ fn main() -> anyhow::Result<()> {
             println!("{}", outcome.output);
             Ok(())
         }
-        other => bail!("unknown subcommand '{other}' (expected serve, dump, or play)"),
+        "calibrate" => {
+            let rest = &argv[1..];
+            let mut hw = parse_common_hw(rest)?;
+            let mut out = PathBuf::from("/etc/so101/calibration.json");
+            let mut dry_run = false;
+            let mut yes = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let a = &rest[i];
+                if let Some(v) = a.strip_prefix("--out=") {
+                    out = PathBuf::from(v);
+                } else if a == "--out" && i + 1 < rest.len() {
+                    i += 1;
+                    out = PathBuf::from(&rest[i]);
+                } else if a == "--dry-run" {
+                    dry_run = true;
+                } else if a == "--yes" || a == "-y" {
+                    yes = true;
+                }
+                i += 1;
+            }
+            let cal_args = calibrate::CalibrateArgs {
+                port: hw.port.clone(),
+                out: out.clone(),
+                dry_run,
+                yes,
+                min_voltage: hw.min_voltage,
+                max_voltage: hw.max_voltage,
+            };
+            calibrate::run_calibrate(&cal_args)?;
+            if !dry_run {
+                hw.calibration = Some(out);
+                let cfg = build_feetech_config(&hw)?;
+                let mut servos = Servos::<SerialBus>::open(cfg)?;
+                servos
+                    .preflight()
+                    .context("post-calibration preflight verification failed")?;
+                println!("Post-calibration preflight PASSED (all 6 servos ready).");
+            }
+            Ok(())
+        }
+        other => bail!("unknown subcommand '{other}' (expected serve, dump, play, or calibrate)"),
     }
 }
 
@@ -1149,16 +1192,20 @@ mod tests {
 
     #[test]
     fn voltage_flags_parse_5v_variant_and_reject_invalid_bounds() {
-        let preset_5v: Vec<String> = vec!["--mock", "--voltage", "5v"]
+        let defaults = HardwareArgs::default();
+        assert!((defaults.min_voltage - 4.5).abs() < 1e-9);
+        assert!((defaults.max_voltage - 6.5).abs() < 1e-9);
+
+        let preset_12v: Vec<String> = vec!["--mock", "--voltage", "12v"]
             .into_iter()
             .map(String::from)
             .collect();
-        let hw5 = parse_common_hw(&preset_5v).expect("parse --voltage 5v");
-        assert!((hw5.min_voltage - 4.5).abs() < 1e-9);
-        assert!((hw5.max_voltage - 6.5).abs() < 1e-9);
-        let cfg5 = build_feetech_config(&hw5).expect("valid 5V config");
-        assert!((cfg5.min_voltage_volts - 4.5).abs() < 1e-9);
-        assert!((cfg5.max_voltage_volts - 6.5).abs() < 1e-9);
+        let hw12 = parse_common_hw(&preset_12v).expect("parse --voltage 12v");
+        assert!((hw12.min_voltage - 10.0).abs() < 1e-9);
+        assert!((hw12.max_voltage - 13.0).abs() < 1e-9);
+        let cfg12 = build_feetech_config(&hw12).expect("valid 12V config");
+        assert!((cfg12.min_voltage_volts - 10.0).abs() < 1e-9);
+        assert!((cfg12.max_voltage_volts - 13.0).abs() < 1e-9);
 
         let preset_74: Vec<String> = vec!["--mock", "--voltage=7.4V", "--min-voltage", "6.2"]
             .into_iter()
@@ -1181,5 +1228,60 @@ mod tests {
             ..HardwareArgs::default()
         };
         assert!(build_feetech_config(&bad).is_err());
+    }
+
+    #[test]
+    fn calibrate_math_eeprom_write_and_preflight_roundtrip() {
+        use hebbian_so101::commissioning::{ARM_IDS, EncoderSweep, MOTOR_NAMES};
+
+        // Simulate a wrapped joint sweep around 0/4095 (ref=50, sweeps 3900..50..600).
+        let mut s0 = EncoderSweep::start(50).unwrap();
+        for pos in [4050, 3900, 4050, 50, 300, 600] {
+            s0.record(pos).unwrap();
+        }
+        let r0 = calibrate::compute_joint_calibration(1, MOTOR_NAMES[0], 50, s0, 0).unwrap();
+        assert!(r0.centered_on_reference);
+        assert_eq!(r0.range_min, 1801);
+        assert_eq!(r0.range_max, 2597);
+        // Verify rehomed(50) == 2047: (50 + 0 - homing_offset) mod 4096 == 2047
+        assert_eq!((50 - r0.homing_offset).rem_euclid(4096), 2047);
+
+        // Build all 6 joint calibrations and verify EEPROM write/readback + JSON + preflight.
+        let mut results = Vec::with_capacity(6);
+        results.push(r0);
+        for idx in 1..6 {
+            let mut sw = EncoderSweep::start(2047).unwrap();
+            for pos in [1500, 2047, 2600] {
+                sw.record(pos).unwrap();
+            }
+            results.push(
+                calibrate::compute_joint_calibration(ARM_IDS[idx], MOTOR_NAMES[idx], 2047, sw, 0)
+                    .unwrap(),
+            );
+        }
+        let results_arr: [calibrate::JointCalibrationResult; 6] = results.try_into().unwrap();
+
+        let hw_init = HardwareArgs {
+            mock: true,
+            ..HardwareArgs::default()
+        };
+        let cfg_init = build_feetech_config(&hw_init).unwrap();
+        let mut bus = MockServoBus::from_config(&cfg_init, &[0.0; 6]);
+        calibrate::write_and_verify_eeprom(&mut bus, &results_arr).unwrap();
+
+        let tmp = std::env::temp_dir().join(format!("so101-cal-test-{}.json", std::process::id()));
+        calibrate::save_calibration_json(&tmp, &results_arr).unwrap();
+        let hw_cal = HardwareArgs {
+            mock: false,
+            calibration: Some(tmp.clone()),
+            ..HardwareArgs::default()
+        };
+        let cfg_cal = build_feetech_config(&hw_cal).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let mut servos = Servos::new(bus, cfg_cal).unwrap();
+        servos
+            .preflight()
+            .expect("preflight must pass after calibrate EEPROM + JSON commit");
     }
 }
