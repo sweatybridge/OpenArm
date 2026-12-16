@@ -255,6 +255,7 @@ struct PlayOutcome {
     stopped: bool,
     output: String,
     telemetry: serde_json::Value,
+    abort_reason: Option<String>,
 }
 
 fn dump_pose_from_servos<B: ServoBus>(servos: &mut Servos<B>) -> anyhow::Result<serde_json::Value> {
@@ -368,6 +369,19 @@ fn play_trajectory_on_servos<B: ServoBus>(
             }
         };
         if let Some(ref fault) = fb.fault {
+            let mut q_meas = fb.positions.clone();
+            if let Some(g) = fb.gripper_angle {
+                q_meas.push(g);
+            }
+            samples.push(serde_json::json!({
+                "t": wp.t,
+                "q_cmd": wp.q,
+                "q_meas": q_meas,
+                "load_pct": fb.efforts,
+                "voltage_v": fb.voltages_volts,
+                "temp_c": fb.temperatures_celsius,
+                "fault": fault,
+            }));
             abort_reason = Some(format!("servo fault at waypoint {idx}: {fault}"));
             break;
         }
@@ -416,6 +430,8 @@ fn play_trajectory_on_servos<B: ServoBus>(
                 "q_cmd": wp.q,
                 "q_meas": q_meas,
                 "load_pct": fb.efforts,
+                "voltage_v": fb.voltages_volts,
+                "temp_c": fb.temperatures_celsius,
             }));
         }
     }
@@ -442,7 +458,13 @@ fn play_trajectory_on_servos<B: ServoBus>(
     });
 
     if let Some(reason) = abort_reason {
-        bail!("{reason}");
+        return Ok(PlayOutcome {
+            executed: false,
+            stopped,
+            output: format!("aborted after {ticks} ticks ({elapsed_s:.2} s): {reason}"),
+            telemetry,
+            abort_reason: Some(reason),
+        });
     }
 
     let output = format!(
@@ -458,6 +480,7 @@ fn play_trajectory_on_servos<B: ServoBus>(
         stopped,
         output,
         telemetry,
+        abort_reason: None,
     })
 }
 
@@ -652,7 +675,7 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
     state.playing.store(false, Ordering::SeqCst);
 
     match outcome {
-        Ok(res) => (
+        Ok(res) if res.abort_reason.is_none() => (
             200,
             serde_json::json!({
                 "ok": true,
@@ -662,14 +685,32 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
                 "telemetry": res.telemetry,
             }),
         ),
-        Err(err) => (
-            500,
-            serde_json::json!({
-                "ok": false,
-                "executed": false,
-                "error": format!("{err:#}"),
-            }),
-        ),
+        Ok(res) => {
+            let reason = res.abort_reason.unwrap_or_else(|| "playback aborted".to_owned());
+            eprintln!("POST /play aborted: {reason}");
+            (
+                500,
+                serde_json::json!({
+                    "ok": false,
+                    "executed": false,
+                    "stopped": res.stopped,
+                    "error": reason,
+                    "output": res.output,
+                    "telemetry": res.telemetry,
+                }),
+            )
+        }
+        Err(err) => {
+            eprintln!("POST /play error: {err:#}");
+            (
+                500,
+                serde_json::json!({
+                    "ok": false,
+                    "executed": false,
+                    "error": format!("{err:#}"),
+                }),
+            )
+        }
     }
 }
 
@@ -908,6 +949,9 @@ fn main() -> anyhow::Result<()> {
                 let mut servos = Servos::<SerialBus>::open(cfg)?;
                 play_trajectory_on_servos(&mut servos, &traj, &hw, &stop, 1.0, true, None)?
             };
+            if let Some(reason) = outcome.abort_reason {
+                bail!("{reason}");
+            }
             println!("{}", outcome.output);
             Ok(())
         }
