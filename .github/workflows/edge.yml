@@ -1,12 +1,12 @@
-# Edge player unit tests (examples/edge-rust).
+# Edge player unit tests (examples/edge-rust and examples/so101-edge).
 #
-# Runs the same cargo command the README documents, with the same toolchain:
-#   rust 1.85 + rustup target x86_64-unknown-linux-musl
+# - `unit-tests` (examples/edge-rust): rust 1.85 + x86_64-unknown-linux-musl
 #   + `cargo test --release --target x86_64-unknown-linux-musl --locked`
-# (the Dockerfile's `--target test` stage / the README's unit-test line). The
-# tests are inline in src/main.rs (goldens for the MIT frame encoding, the
-# parser checks, and the in-memory motor simulator), so no fixtures or hardware
-# are needed. Nothing here needs a real CAN interface.
+#   (matches examples/edge-rust/Dockerfile `--target test`). No CAN hardware needed.
+# - `so101-unit-tests` (examples/so101-edge): rust 1.98 + `cargo test --release --locked`
+#   plus a Pi Zero W `arm-unknown-linux-musleabihf` cross-build check
+#   (matches examples/so101-edge/Dockerfile `--target test` and `--target cross`).
+#   Exercises the real `hebbian-so101` driver against the in-memory mock bus.
 
 name: edge
 
@@ -14,10 +14,12 @@ on:
   push:
     paths:
       - "examples/edge-rust/**"
+      - "examples/so101-edge/**"
       - ".github/workflows/edge.yml"
   pull_request:
     paths:
       - "examples/edge-rust/**"
+      - "examples/so101-edge/**"
       - ".github/workflows/edge.yml"
 
 permissions:
@@ -27,14 +29,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-defaults:
-  run:
-    working-directory: examples/edge-rust
-
 jobs:
   unit-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: examples/edge-rust
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@v1
@@ -46,3 +47,23 @@ jobs:
         run: rustc --version && cargo --version
       - name: Run the edge unit tests
         run: cargo test --release --target x86_64-unknown-linux-musl --locked
+
+  so101-unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: examples/so101-edge
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: "1.98"
+      - name: Show toolchain
+        run: rustc --version && cargo --version
+      - name: Run the so101-edge unit tests
+        run: cargo test --release --locked
+      - name: Verify Pi Zero W cross-build
+        run: |
+          rustup target add arm-unknown-linux-musleabihf
+          cargo build --release --target arm-unknown-linux-musleabihf --locked
