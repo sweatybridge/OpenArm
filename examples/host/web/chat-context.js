@@ -104,14 +104,14 @@
     const parsedArgs = typeof rawArgs === "string"
       ? safeParseJson(rawArgs)
       : (rawArgs && typeof rawArgs === "object" ? rawArgs : null);
-    const isPhysTool = name === "move_arm" || name === "run_library_item";
+    const isPhysTool = name === "move_arm" || name === "move_group" || name === "run_library_item";
     if (!parsed || typeof parsed !== "object") {
       const requestedExec = isPhysTool && Boolean(parsedArgs && parsedArgs.execute === true);
       return { ok: true, isExecution: requestedExec, label: name || "tool", effectStatus: "" };
     }
     const effectStatus = parsed.effect && typeof parsed.effect === "object"
       ? String(parsed.effect.status || "") : "";
-    // A physical turn is strictly a move_arm(execute=true) or run_library_item(..., execute=true)
+    // A physical turn is strictly a move_arm/move_group/run_library_item(execute=true)
     // execution (not planning, not read-only localization/capture, and not a pre-motion `adjusted: true`).
     const isExecution = isPhysTool && parsed.adjusted !== true && (
       Boolean(parsedArgs && parsedArgs.execute === true)
@@ -636,7 +636,7 @@
   function evaluateExecutionPolicy(toolName, args, mode) {
     const cleanMode = VALID_EXEC_MODES.has(mode) ? mode : "auto";
     const name = String(toolName || "");
-    const isPhysTool = name === "move_arm" || name === "run_library_item";
+    const isPhysTool = name === "move_arm" || name === "move_group" || name === "run_library_item";
     const wantsExec = isPhysTool && Boolean(args && args.execute === true);
     if (!wantsExec) {
       return { action: "allow", isPhysical: false, mode: cleanMode };

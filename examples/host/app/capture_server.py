@@ -42,6 +42,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+import urllib.parse
 from urllib.parse import urlparse
 
 import numpy as np
@@ -342,9 +343,9 @@ async def handle_live(request: web.Request) -> web.StreamResponse:
 
 WEB_JS_ASSETS = frozenset({
     "viewer.js", "api.js", "video.js", "reach-config.js", "geometry.js",
-    "arm-model.js", "reach.js", "aruco.js", "markers.js", "height.js",
-    "locate.js", "ekf.js", "stream.js", "chat-context.js", "trace.js",
-    "fused-view.js", "cad-renderer.js",
+    "arm-model.js", "so101-model.js", "reach.js", "aruco.js", "markers.js",
+    "height.js", "locate.js", "ekf.js", "stream.js", "chat-context.js",
+    "trace.js", "fused-view.js", "cad-renderer.js",
 })
 
 CAD_DIR = HERE / "cad"
@@ -845,9 +846,43 @@ def _serialize_calibration(calibration) -> dict:
     }
 
 
+DEFAULT_ARMS_FALLBACK = {
+    "b601": {
+        "kind": "b601",
+        "base_pose": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "ok": False,
+    }
+}
+
+
+async def _planner_arms(app, *, force: bool = False) -> dict:
+    """Query planner_server `/health` for registered arms (cached briefly)."""
+    now = time.monotonic()
+    cached = app.get("_arms_cache")
+    if not force and isinstance(cached, dict) and (now - float(cached.get("at", 0.0))) < 2.0:
+        return cached["arms"]
+    arms = None
+    if app.get("planner"):
+        try:
+            st, payload = await planner_call(app, "/health", None, timeout=2.0, method="GET")
+            if st == 200 and isinstance(payload, dict) and isinstance(payload.get("arms"), dict) and payload["arms"]:
+                arms = payload["arms"]
+        except Exception as exc:  # noqa: BLE001 - health must survive planner hiccup
+            logging.debug("planner /health arm discovery failed: %s", exc)
+    if not arms:
+        if isinstance(cached, dict) and isinstance(cached.get("arms"), dict):
+            arms = cached["arms"]
+        else:
+            arms = json.loads(json.dumps(DEFAULT_ARMS_FALLBACK))
+    app["_arms_cache"] = {"at": now, "arms": arms}
+    return arms
+
+
 async def handle_health(request: web.Request) -> web.Response:
     app = request.app
     await ensure_llm_context(app)
+    fresh = str(request.query.get("fresh") or "").strip().lower() in ("1", "true", "yes")
+    arms = await _planner_arms(app, force=fresh)
     store = app.get("pg_store")
     pg_summary = None
     if store is not None:
@@ -879,6 +914,8 @@ async def handle_health(request: web.Request) -> web.Response:
         "ok": True,
         "version": VERSION,
         "server_time": utc_now(),
+        "arms": arms,
+        "multi_arm": len(arms) > 1,
         "captures": cap_count,
         "latest": latest_cap,
         "whip": app["whip_url"],
@@ -1658,19 +1695,18 @@ async def _auto_orient_grasp_targets(app, planner_targets, raw_targets, sid=""):
     return applied
 
 
-async def handle_sequence(request: web.Request) -> web.Response:
-    """Plan one pass through the compact tip targets the phone collected.
+def _prepare_arm_sequence_body(
+    app,
+    body: dict,
+    *,
+    arm_id: str = "b601",
+    frame: str = "world",
+) -> tuple[dict | None, dict | None]:
+    """Validate targets/via/floor for one arm and assemble its planner request dict.
 
-    Targets are `{"tip": [x, y, z], "pixel": [u, v]}` in the arm base frame.
-    The host supplies the physical tip offset and the safety floor; the planner
-    only sees tip points.
+    Returns `(prepared, None)` on success or `(None, error_422_dict)` on floor refusal.
+    Raises `web.HTTPBadRequest` on malformed inputs.
     """
-    app = request.app
-    try:
-        body = await request.json()
-    except json.JSONDecodeError as exc:
-        raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
-
     targets = body.get("targets")
     if not isinstance(targets, list) or not targets:
         raise web.HTTPBadRequest(text="'targets' must be a non-empty list")
@@ -1679,16 +1715,22 @@ async def handle_sequence(request: web.Request) -> web.Response:
     if body.get("hover_m") is not None:
         raise web.HTTPBadRequest(text="hover_m is deprecated; send tip points")
 
-    min_z = app["vertical_min_z"] if _is_vertical_request(app, body) else app["min_z"]
+    is_b601 = (arm_id == "b601" or not arm_id)
+    if is_b601:
+        min_z = app["vertical_min_z"] if _is_vertical_request(app, body) else app["min_z"]
+    else:
+        raw_opt_min = (body.get("options") or {}).get("min_z") if isinstance(body.get("options"), dict) else None
+        min_z = float(raw_opt_min) if raw_opt_min is not None else (float(app["plane_z"]) + 0.005)
+
     tips = [target_tip(target, index) for index, target in enumerate(targets, start=1)]
     tap_heights = [tip[2] - float(app["plane_z"]) for tip in tips]
     for index, tip in enumerate(tips, start=1):
         if tip[2] < min_z - 1e-9:
-            return web.json_response({
-                "ok": False, "stage": "target",
+            return None, {
+                "ok": False, "stage": "target", "arm": arm_id or "b601",
                 "error": "marker %d: tip z %.3f m is below the minimum %.3f m"
                          % (index, tip[2], min_z),
-            }, status=422)
+            }
     # Via points: the same tip-space contract and the same height floor as the
     # markers they belong to. The planner re-checks reach and IK before motion.
     for index, target in enumerate(targets, start=1):
@@ -1713,11 +1755,11 @@ async def handle_sequence(request: web.Request) -> web.Response:
                 raise web.HTTPBadRequest(
                     text="marker %d via %d has a non-finite tip" % (index, via_index))
             if point[2] < min_z - 1e-9:
-                return web.json_response({
-                    "ok": False, "stage": "target",
+                return None, {
+                    "ok": False, "stage": "target", "arm": arm_id or "b601",
                     "error": "marker %d via %d: tip z %.3f m is below the minimum %.3f m"
                              % (index, via_index, point[2], min_z),
-                }, status=422)
+                }
 
     plan_options = {
         "tool_axis": app["tool_axis"],
@@ -1730,17 +1772,16 @@ async def handle_sequence(request: web.Request) -> web.Response:
                        for tip, target in zip(tips, targets)]
 
     # Automatic transit clearance arch for horizontal tabletop pick-and-place
-    # (Issue #12 #3): when moving low over the table (max z < 0.14 m) in
-    # horizontal front entry and an even (place) target did not supply explicit
-    # `via` points (including `via: []` or `transit_lift_m: 0` to opt out),
-    # insert two elevated via points so the arm lifts cleanly over neighboring
-    # objects instead of dragging across the mat.
+    # (Issue #12 #3): when moving low over the table in horizontal entry and an
+    # even (place) target did not supply explicit `via` points (including
+    # `via: []` or `transit_lift_m: 0` to opt out), insert elevated via points.
     raw_lift = body.get("transit_lift_m")
     if raw_lift is None:
         raw_lift = (body.get("options") or {}).get("transit_lift_m")
-    lift_z = 0.16 if raw_lift is None else float(raw_lift)
+    default_lift = 0.16 if is_b601 else 0.11
+    lift_z = default_lift if raw_lift is None else float(raw_lift)
     plan_options.pop("transit_lift_m", None)
-    if (not _is_vertical_request(app, body) and lift_z > 0.0 and len(planner_targets) >= 2):
+    if (is_b601 and not _is_vertical_request(app, body) and lift_z > 0.0 and len(planner_targets) >= 2):
         for idx in range(1, len(planner_targets)):
             raw_tgt = targets[idx] if isinstance(targets[idx], dict) else {}
             if "via" in raw_tgt:
@@ -1761,49 +1802,96 @@ async def handle_sequence(request: web.Request) -> web.Response:
                     [float(curr_tip[0]), float(curr_tip[1]), arch_z],
                 ]
 
-    sid = request.headers.get("X-Rebot-Session", "")
-    auto_oriented = []
-    if body.get("auto_orient", True) is not False and _is_vertical_request(app, body):
-        auto_oriented = await _auto_orient_grasp_targets(app, planner_targets, targets, sid=sid)
-    status, payload = await planner_call(app, "/plan", {
+    gripper = str(body.get("gripper") or "alternate")
+    plan_req = {
         "targets": planner_targets,
         "tip_offset_m": float(app["tip_m"]),
-        "gripper": "alternate",
+        "gripper": gripper,
         "options": plan_options,
-    }, timeout=300, sid=sid)
+    }
+    if not is_b601:
+        plan_req["arm"] = arm_id
+        plan_req["frame"] = str(body.get("frame") or frame)
+    elif body.get("arm"):
+        plan_req["arm"] = arm_id
+
+    return {
+        "plan_req": plan_req,
+        "planner_targets": planner_targets,
+        "raw_targets": targets,
+        "tips": tips,
+        "tap_heights": tap_heights,
+        "plan_options": plan_options,
+    }, None
+
+
+async def handle_sequence(request: web.Request) -> web.Response:
+    """Plan one pass through the compact tip targets the phone/live UI collected.
+
+    Targets are `{"tip": [x, y, z], "pixel": [u, v]}` in the shared world frame
+    (B601 base frame). Supply optional `arm` ("b601" | "so101") to target a
+    specific arm.
+    """
+    app = request.app
+    try:
+        body = await request.json()
+    except json.JSONDecodeError as exc:
+        raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
+
+    arm_id = str(body.get("arm") or "").strip() or "b601"
+    prepared, err_422 = _prepare_arm_sequence_body(
+        app, body, arm_id=arm_id, frame=str(body.get("frame") or "world")
+    )
+    if err_422 is not None:
+        return web.json_response(err_422, status=422)
+
+    planner_targets = prepared["planner_targets"]
+    targets = prepared["raw_targets"]
+    tips = prepared["tips"]
+    tap_heights = prepared["tap_heights"]
+    plan_options = prepared["plan_options"]
+    plan_req = prepared["plan_req"]
+
+    sid = request.headers.get("X-Rebot-Session", "")
+    auto_oriented = []
+    if arm_id == "b601" and body.get("auto_orient", True) is not False and _is_vertical_request(app, body):
+        auto_oriented = await _auto_orient_grasp_targets(app, planner_targets, targets, sid=sid)
+    status, payload = await planner_call(app, "/plan", plan_req, timeout=300, sid=sid)
     # plan_id <-> session: the page's sequence_result and the server's tape
     # meet on this id, so a failed plan is replayable from either side.
-    await trace_event(app, sid, "plan", plan_id=payload.get("id"),
+    await trace_event(app, sid, "plan", plan_id=payload.get("id"), arm=arm_id,
                       targets=planner_targets, summary=payload.get("summary"),
                       execute=bool(app["execute"] and payload.get("execute", True)),
                       status=status, ok=status == 200,
                       error=payload.get("error") if status != 200 else None)
     if status != 200:
-        err_body = {"ok": False, "stage": "plan",
+        err_body = {"ok": False, "stage": "plan", "arm": arm_id,
                     "error": payload.get("error", "sequence plan failed")}
         if isinstance(payload.get("advice"), dict):
             err_body["advice"] = payload["advice"]
         return web.json_response(err_body, status=status)
 
-    logging.info("sequence plan %s: %s markers at [%s] mm tap height",
-                 payload.get("id"), (payload.get("summary") or {}).get("markers"),
+    logging.info("sequence plan %s (arm=%s): %s markers at [%s] mm tap height",
+                 payload.get("id"), arm_id, (payload.get("summary") or {}).get("markers"),
                  ", ".join("%.0f" % (height * 1000) for height in tap_heights))
     # §7.4: targets in unvalidated accuracy cells get a WARNING in the plan
     # summary -- visible to the agent and the panel. The hard refusals (reach
     # band, min_z, IK) stay where they are; a missing or broken map degrades to
     # no warning, never to a failed plan (§8.4).
-    try:
-        map_doc = await asyncio.to_thread(_accuracy_map, app)
-        warnings = identify_mod.accuracy_warnings(map_doc, tips)
-    except Exception as exc:  # noqa: BLE001
-        logging.warning("accuracy map read failed: %s", exc)
-        warnings = []
-    if warnings and isinstance(payload.get("summary"), dict):
-        existing = payload["summary"].get("warnings")
-        payload["summary"]["warnings"] = (list(existing) if isinstance(existing, list)
-                                          else []) + warnings
+    if arm_id == "b601":
+        try:
+            map_doc = await asyncio.to_thread(_accuracy_map, app)
+            warnings = identify_mod.accuracy_warnings(map_doc, tips)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("accuracy map read failed: %s", exc)
+            warnings = []
+        if warnings and isinstance(payload.get("summary"), dict):
+            existing = payload["summary"].get("warnings")
+            payload["summary"]["warnings"] = (list(existing) if isinstance(existing, list)
+                                              else []) + warnings
     resp = {
         "ok": True,
+        "arm": arm_id,
         "plan": payload,
         # Both gates must agree: the host's --execute and the gateway's.
         "execute": bool(app["execute"] and payload.get("execute", True)),
@@ -1811,8 +1899,151 @@ async def handle_sequence(request: web.Request) -> web.Response:
     if auto_oriented:
         resp["auto_orient"] = auto_oriented
     if payload.get("id"):
-        _remember_plan(app, str(payload["id"]), planner_targets, plan_options)
+        _remember_plan(app, str(payload["id"]), planner_targets, plan_options, arm_id=arm_id)
     return web.json_response(resp)
+
+
+async def handle_sequence_group(request: web.Request) -> web.Response:
+    """Plan a coordinated multi-arm motion group with inter-arm collision sweep."""
+    app = request.app
+    try:
+        body = await request.json()
+    except json.JSONDecodeError as exc:
+        raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="body must be a JSON object")
+
+    arms_in = body.get("arms")
+    if not isinstance(arms_in, dict) or len(arms_in) < 2:
+        raise web.HTTPBadRequest(text="'arms' must be an object with at least two arms (e.g. b601 and so101)")
+    sync_mode = str(body.get("sync") or "simultaneous").strip().lower()
+    if sync_mode not in ("simultaneous", "rendezvous"):
+        raise web.HTTPBadRequest(text="'sync' must be 'simultaneous' or 'rendezvous'")
+    frame = str(body.get("frame") or "world").strip().lower()
+    if frame not in ("world", "arm"):
+        raise web.HTTPBadRequest(text="'frame' must be 'world' or 'arm'")
+
+    raw_clearance = body.get("min_clearance_m", 0.015)
+    try:
+        min_clearance_m = float(raw_clearance)
+    except (TypeError, ValueError) as exc:
+        raise web.HTTPBadRequest(text="'min_clearance_m' must be a number") from exc
+    if not math.isfinite(min_clearance_m) or min_clearance_m < 0.0:
+        raise web.HTTPBadRequest(text="'min_clearance_m' must be non-negative and finite")
+
+    sid = request.headers.get("X-Rebot-Session", "")
+    planner_arms = {}
+    prepared_by_arm = {}
+    for arm_id, arm_body in arms_in.items():
+        if not isinstance(arm_body, dict):
+            raise web.HTTPBadRequest(text="arms.%s must be a JSON object" % arm_id)
+        prepared, err_422 = _prepare_arm_sequence_body(
+            app, arm_body, arm_id=str(arm_id), frame=frame
+        )
+        if err_422 is not None:
+            return web.json_response(err_422, status=422)
+        if str(arm_id) == "b601" and arm_body.get("auto_orient", True) is not False and _is_vertical_request(app, arm_body):
+            await _auto_orient_grasp_targets(app, prepared["planner_targets"], prepared["raw_targets"], sid=sid)
+        planner_arms[str(arm_id)] = prepared["plan_req"]
+        prepared_by_arm[str(arm_id)] = prepared
+
+    group_req = {
+        "arms": planner_arms,
+        "sync": sync_mode,
+        "frame": frame,
+        "min_clearance_m": min_clearance_m,
+    }
+    if isinstance(body.get("base_poses"), dict):
+        group_req["base_poses"] = body["base_poses"]
+
+    status, payload = await planner_call(app, "/plan_group", group_req, timeout=300, sid=sid)
+    await trace_event(app, sid, "plan_group",
+                      group_id=payload.get("group_id"),
+                      sync=sync_mode,
+                      arms=list(planner_arms.keys()),
+                      summaries=payload.get("summaries"),
+                      inter_arm=payload.get("inter_arm"),
+                      execute=bool(app["execute"] and payload.get("execute", True)),
+                      status=status, ok=status == 200,
+                      error=payload.get("error") if status != 200 else None)
+    if status != 200:
+        err_body = {
+            "ok": False,
+            "stage": "plan_group",
+            "error": payload.get("error", "group plan failed"),
+        }
+        if isinstance(payload.get("inter_arm"), dict):
+            err_body["inter_arm"] = payload["inter_arm"]
+        if isinstance(payload.get("advice"), dict):
+            err_body["advice"] = payload["advice"]
+        return web.json_response(err_body, status=status)
+
+    group_id = str(payload.get("group_id") or "")
+    if group_id:
+        _remember_plan_group(app, group_id, sync_mode, frame, prepared_by_arm, payload)
+    return web.json_response({
+        "ok": True,
+        "group_id": group_id,
+        "sync": payload.get("sync", sync_mode),
+        "plans": payload.get("plans") or {},
+        "summaries": payload.get("summaries") or {},
+        "inter_arm": payload.get("inter_arm"),
+        "rendezvous_id": payload.get("rendezvous_id"),
+        "execute": bool(app["execute"] and payload.get("execute", True)),
+    })
+
+
+async def handle_execute_group(request: web.Request) -> web.Response:
+    """Execute a planned multi-arm group via `planner_server` `/execute_group`."""
+    app = request.app
+    if not app["execute"]:
+        raise web.HTTPForbidden(text="execution is disabled on this host (REBOT_EXECUTE=1 to allow it)")
+    try:
+        body = await request.json()
+    except json.JSONDecodeError as exc:
+        raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="body must be a JSON object")
+    group_id = str(body.get("group_id") or "").strip()
+    if not group_id:
+        raise web.HTTPBadRequest(text="'group_id' is required")
+
+    sid = request.headers.get("X-Rebot-Session", "")
+    status, payload = await planner_call(app, "/execute_group", body, timeout=360, sid=sid)
+    executed_ok = bool(status == 200 and payload.get("ok") and payload.get("executed"))
+    effect = oracle_vision.summarize_effect(None)
+    if isinstance(payload, dict):
+        payload = dict(payload)
+        payload.setdefault("effect", effect)
+    await trace_event(app, sid, "execute_group",
+                      group_id=group_id,
+                      sync=payload.get("sync") if isinstance(payload, dict) else None,
+                      status=status,
+                      ok=bool(payload.get("ok")) if isinstance(payload, dict) else False,
+                      executed=executed_ok,
+                      rendezvous_states=payload.get("rendezvous_states") if isinstance(payload, dict) else None,
+                      error=payload.get("error") if isinstance(payload, dict) else None)
+    _remember_execution(
+        app, group_id,
+        ok=bool(status == 200 and isinstance(payload, dict) and payload.get("ok")),
+        executed=executed_ok,
+        effect=effect,
+    )
+    return web.json_response(payload, status=status)
+
+
+async def handle_check_inter_arm(request: web.Request) -> web.Response:
+    """Proxy exact B601 <-> SO-101 clearance check to planner_server."""
+    app = request.app
+    try:
+        body = await request.json()
+    except json.JSONDecodeError as exc:
+        raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="body must be a JSON object")
+    sid = request.headers.get("X-Rebot-Session", "")
+    status, payload = await planner_call(app, "/check_inter_arm", body, timeout=30, sid=sid)
+    return web.json_response(payload, status=status)
 
 
 async def handle_plan(request: web.Request) -> web.Response:
@@ -3830,7 +4061,48 @@ async def _recorded_coverage_oracle(app, plan_id, episode, t_offset, sid):
 
 
 async def handle_pose(request: web.Request) -> web.Response:
-    status, payload = await planner_call(request.app, "/pose", {}, timeout=30, method="GET")
+    app = request.app
+    arm = str(request.query.get("arm") or "").strip()
+    if arm == "all":
+        arms_cfg = await _planner_arms(app)
+        arm_ids = list(arms_cfg.keys()) or ["b601"]
+
+        async def _fetch_one(aid: str):
+            q = "?" + urllib.parse.urlencode({"arm": aid})
+            st, pay = await planner_call(app, "/pose" + q, None, timeout=15, method="GET")
+            info = dict(arms_cfg.get(aid) or {})
+            if st == 200 and isinstance(pay, dict) and pay.get("ok"):
+                return aid, {
+                    "ok": True,
+                    "arm": aid,
+                    "kind": info.get("kind", "so101" if "so101" in aid else "b601"),
+                    "base_pose": info.get("base_pose"),
+                    "pose": pay.get("pose"),
+                }
+            return aid, {
+                "ok": False,
+                "arm": aid,
+                "kind": info.get("kind", "so101" if "so101" in aid else "b601"),
+                "base_pose": info.get("base_pose"),
+                "error": (pay.get("error") if isinstance(pay, dict) else None) or ("pose failed (%d)" % st),
+            }
+
+        pairs = await asyncio.gather(*(_fetch_one(aid) for aid in arm_ids))
+        arms_out = dict(pairs)
+        any_ok = any(v.get("ok") for v in arms_out.values())
+        primary = arms_out.get("b601") or next(iter(arms_out.values()), {})
+        return web.json_response({
+            "ok": any_ok,
+            "arms": arms_out,
+            "pose": primary.get("pose") if primary.get("ok") else None,
+        }, status=200 if any_ok else 502)
+
+    if arm:
+        q = "?" + urllib.parse.urlencode({"arm": arm})
+        status, payload = await planner_call(app, "/pose" + q, None, timeout=30, method="GET")
+        return web.json_response(payload, status=status)
+
+    status, payload = await planner_call(app, "/pose", {}, timeout=30, method="GET")
     return web.json_response(payload, status=status)
 
 
@@ -5062,7 +5334,7 @@ def _current_rig_fingerprint(app) -> str | None:
     return str(fp) if fp else None
 
 
-def _remember_plan(app, plan_id: str, targets, options) -> None:
+def _remember_plan(app, plan_id: str, targets, options, *, arm_id: str | None = None) -> None:
     cache = app.get("recent_plans")
     if cache is None:
         return
@@ -5070,7 +5342,31 @@ def _remember_plan(app, plan_id: str, targets, options) -> None:
         "targets": json.loads(json.dumps(targets)),
         "options": json.loads(json.dumps(options)),
         "rig_fingerprint": _current_rig_fingerprint(app),
-        "arm_id": app.get("arm_id", "b601"),
+        "arm_id": str(arm_id or app.get("arm_id", "b601")),
+    }
+    while len(cache) > 64:
+        cache.pop(next(iter(cache)))
+
+
+def _remember_plan_group(app, group_id: str, sync_mode: str, frame: str,
+                         prepared_by_arm: dict, payload: dict) -> None:
+    cache = app.get("recent_plan_groups")
+    if cache is None:
+        return
+    arms_spec = {}
+    for aid, prep in prepared_by_arm.items():
+        arms_spec[aid] = {
+            "targets": json.loads(json.dumps(prep["planner_targets"])),
+            "options": json.loads(json.dumps(prep["plan_options"])),
+            "gripper": prep["plan_req"].get("gripper", "alternate"),
+        }
+    cache[group_id] = {
+        "group_id": group_id,
+        "sync": sync_mode,
+        "frame": frame,
+        "arms": arms_spec,
+        "plans": dict(payload.get("plans") or {}),
+        "rig_fingerprint": _current_rig_fingerprint(app),
     }
     while len(cache) > 64:
         cache.pop(next(iter(cache)))
@@ -5195,62 +5491,32 @@ async def _replay_sequence_spec(
     *,
     execute: bool,
     sid: str = "",
+    arm_id: str = "b601",
 ) -> tuple[int, dict]:
-    """Re-plan a base-frame target spec via `/plan` and optionally execute it."""
-    body = {"targets": targets, "options": dict(options or {})}
-    min_z = app["vertical_min_z"] if _is_vertical_request(app, body) else app["min_z"]
-    tips = [target_tip(t, idx) for idx, t in enumerate(targets, start=1)]
-    for idx, tip in enumerate(tips, start=1):
-        if tip[2] < min_z - 1e-9:
-            return 422, {
-                "ok": False, "stage": "target",
-                "error": "marker %d: tip z %.3f m is below minimum %.3f m" % (idx, tip[2], min_z),
-            }
-    plan_options = {
-        "tool_axis": app["tool_axis"],
-        "yaw": float(body.get("yaw", app["yaw"])),
-        "min_z": min_z,
-    }
-    plan_options.update(body.get("options") or {})
-    plan_options["min_z"] = min_z
-    planner_targets = [compact_target(tip, t) for tip, t in zip(tips, targets)]
-    lift_z = float(plan_options.pop("transit_lift_m", 0.16))
-    if (not _is_vertical_request(app, body) and lift_z > 0.0 and len(planner_targets) >= 2):
-        for idx in range(1, len(planner_targets)):
-            raw_tgt = targets[idx] if isinstance(targets[idx], dict) else {}
-            if "via" in raw_tgt:
-                continue
-            prev_act = _resolved_marker_action(targets[idx - 1], idx)
-            curr_act = _resolved_marker_action(targets[idx], idx + 1)
-            if prev_act != "grasp" or curr_act != "release":
-                continue
-            prev_tip = planner_targets[idx - 1]["tip"]
-            curr_tip = planner_targets[idx]["tip"]
-            top_z = max(float(prev_tip[2]), float(curr_tip[2]))
-            horiz = math.hypot(float(curr_tip[0]) - float(prev_tip[0]),
-                               float(curr_tip[1]) - float(prev_tip[1]))
-            if top_z < 0.14 and horiz > 0.03:
-                arch_z = round(min(0.22, max(lift_z, top_z + 0.10)), 4)
-                planner_targets[idx]["via"] = [
-                    [float(prev_tip[0]), float(prev_tip[1]), arch_z],
-                    [float(curr_tip[0]), float(curr_tip[1]), arch_z],
-                ]
+    """Re-plan a world-frame target spec via `/plan` and optionally execute it."""
+    arm_id = str(arm_id or "b601").strip() or "b601"
+    body = {"targets": targets, "options": dict(options or {}), "arm": arm_id}
+    prepared, err_422 = _prepare_arm_sequence_body(app, body, arm_id=arm_id, frame="world")
+    if err_422 is not None:
+        return 422, err_422
 
-    p_status, plan_payload = await planner_call(app, "/plan", {
-        "targets": planner_targets,
-        "tip_offset_m": float(app["tip_m"]),
-        "gripper": "alternate",
-        "options": plan_options,
-    }, timeout=300, sid=sid)
+    planner_targets = prepared["planner_targets"]
+    plan_options = prepared["plan_options"]
+    plan_req = prepared["plan_req"]
+    if arm_id == "b601":
+        # Preserve exact legacy /plan payload shape for B601 single-arm replays.
+        plan_req.pop("arm", None)
+
+    p_status, plan_payload = await planner_call(app, "/plan", plan_req, timeout=300, sid=sid)
     if p_status != 200 or not plan_payload.get("id"):
         return p_status, {
-            "ok": False, "stage": "plan",
+            "ok": False, "stage": "plan", "arm": arm_id,
             "error": plan_payload.get("error", "replay plan failed"),
             **({"advice": plan_payload["advice"]} if isinstance(plan_payload.get("advice"), dict) else {}),
         }
 
     plan_id = str(plan_payload["id"])
-    _remember_plan(app, plan_id, planner_targets, plan_options)
+    _remember_plan(app, plan_id, planner_targets, plan_options, arm_id=arm_id)
     can_execute = bool(app["execute"] and plan_payload.get("execute", True))
     if not execute:
         return 200, {
@@ -5314,15 +5580,117 @@ async def _replay_sequence_spec(
     }
 
 
+async def _replay_group_spec(
+    app,
+    arms_spec: dict[str, dict],
+    *,
+    sync_mode: str = "simultaneous",
+    min_clearance_m: float = 0.015,
+    execute: bool,
+    sid: str = "",
+) -> tuple[int, dict]:
+    """Re-plan a multi-arm group spec via `/plan_group` and optionally execute it."""
+    planner_arms = {}
+    prepared_by_arm = {}
+    for arm_id, arm_spec in arms_spec.items():
+        prepared, err_422 = _prepare_arm_sequence_body(
+            app,
+            {
+                "targets": list(arm_spec.get("targets") or []),
+                "options": dict(arm_spec.get("options") or {}),
+                "gripper": arm_spec.get("gripper") or "alternate",
+                "arm": arm_id,
+            },
+            arm_id=str(arm_id),
+            frame="world",
+        )
+        if err_422 is not None:
+            return 422, err_422
+        planner_arms[str(arm_id)] = prepared["plan_req"]
+        prepared_by_arm[str(arm_id)] = prepared
+
+    p_status, plan_payload = await planner_call(app, "/plan_group", {
+        "arms": planner_arms,
+        "sync": sync_mode,
+        "frame": "world",
+        "min_clearance_m": float(min_clearance_m),
+    }, timeout=300, sid=sid)
+    if p_status != 200 or not plan_payload.get("group_id"):
+        out = {
+            "ok": False, "stage": "plan_group",
+            "error": plan_payload.get("error", "group replay plan failed"),
+        }
+        if isinstance(plan_payload.get("inter_arm"), dict):
+            out["inter_arm"] = plan_payload["inter_arm"]
+        return p_status, out
+
+    group_id = str(plan_payload["group_id"])
+    _remember_plan_group(app, group_id, sync_mode, "world", prepared_by_arm, plan_payload)
+    can_execute = bool(app["execute"] and plan_payload.get("execute", True))
+    if not execute:
+        return 200, {
+            "ok": True,
+            "group_id": group_id,
+            "sync": plan_payload.get("sync", sync_mode),
+            "plans": plan_payload.get("plans") or {},
+            "summaries": plan_payload.get("summaries") or {},
+            "inter_arm": plan_payload.get("inter_arm"),
+            "executed": False,
+            "can_execute": can_execute,
+        }
+    if not can_execute:
+        return 403, {
+            "ok": False,
+            "group_id": group_id,
+            "executed": False,
+            "error": "execution is disabled on this host (REBOT_EXECUTE=1 to allow it)",
+        }
+
+    e_status, e_payload = await planner_call(
+        app, "/execute_group", {"group_id": group_id}, timeout=360, sid=sid
+    )
+    executed_ok = bool(e_status == 200 and e_payload.get("ok") and e_payload.get("executed"))
+    effect = e_payload.get("effect") or oracle_vision.summarize_effect(None)
+    _remember_execution(app, group_id, ok=executed_ok, executed=executed_ok, effect=effect)
+    return (200 if executed_ok else (e_status if e_status >= 400 else 502)), {
+        "ok": executed_ok,
+        "group_id": group_id,
+        "sync": e_payload.get("sync", sync_mode),
+        "plans": plan_payload.get("plans") or {},
+        "summaries": plan_payload.get("summaries") or {},
+        "inter_arm": plan_payload.get("inter_arm"),
+        "arms": e_payload.get("arms"),
+        "rendezvous_states": e_payload.get("rendezvous_states"),
+        "executed": executed_ok,
+        "effect": effect,
+        "error": None if executed_ok else (e_payload.get("error") or "group execution failed"),
+    }
+
+
 async def handle_stop(request: web.Request) -> web.Response:
     """Abort any active library task runner AND forward `/stop` to planner/edge."""
     app = request.app
     stop_ev = app.get("task_stop_event")
     if stop_ev is not None:
         stop_ev.set()
+    body = {}
+    try:
+        raw = await request.text()
+        if raw.strip():
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                body = parsed
+    except (json.JSONDecodeError, ValueError):
+        body = {}
+    arm = str(body.get("arm") or "").strip()
+    if not arm:
+        arms_cfg = await _planner_arms(app)
+        if len(arms_cfg) > 1:
+            arm = "all"
+    stop_req = {"arm": arm} if arm else {}
     sid = request.headers.get("X-Rebot-Session", "")
-    status, payload = await planner_call(app, "/stop", {}, timeout=15, sid=sid)
-    return web.json_response({"ok": True, "planner_status": status, "planner": payload})
+    status, payload = await planner_call(app, "/stop", stop_req, timeout=15, sid=sid)
+    return web.json_response({"ok": True, "arm": arm or "b601", "planner_status": status, "planner": payload})
 
 
 async def handle_library_skills_list(request: web.Request) -> web.Response:
@@ -5509,8 +5877,9 @@ async def handle_library_skill_replay(request: web.Request) -> web.Response:
     spec = skill.get("spec") or {}
     opts = dict(spec.get("options") or {})
     opts.update(override)
+    skill_arm = str(skill.get("arm_id") or (spec.get("provenance") or {}).get("arm_id") or "b601")
     status, res = await _replay_sequence_spec(
-        app, list(spec.get("targets") or []), opts, execute=execute, sid=sid
+        app, list(spec.get("targets") or []), opts, execute=execute, sid=sid, arm_id=skill_arm
     )
     if execute:
         eff = res.get("effect") or {}
@@ -5520,6 +5889,7 @@ async def handle_library_skill_replay(request: web.Request) -> web.Response:
         await asyncio.to_thread(app["library"].record_skill_run, skill["skill_id"], ok=run_ok)
     res["skill_id"] = skill["skill_id"]
     res["skill_name"] = skill["name"]
+    res["arm_id"] = skill_arm
     res["rig_match"] = skill["rig_match"]
     return web.json_response(res, status=status)
 
@@ -5627,6 +5997,42 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
     stop_ev = app["task_stop_event"]
     stop_ev.clear()
 
+    # Multi-arm group mode (`simultaneous` or `rendezvous`): group step skills by arm_id
+    # and run through `/plan_group` + `/execute_group` with parry3d inter-arm checking.
+    if task["mode"] in ("simultaneous", "rendezvous"):
+        try:
+            grouped = library_mod.group_task_skills_by_arm(skills_map, task["steps"])
+        except (library_mod.LibraryError, library_mod.LibraryNotFound) as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=422)
+        status, res = await _replay_group_spec(
+            app,
+            grouped["arms"],
+            sync_mode=task["mode"],
+            min_clearance_m=float(body.get("min_clearance_m", 0.015)),
+            execute=execute,
+            sid=sid,
+        )
+        overall_ok = bool(res.get("ok"))
+        if execute:
+            overall_ok = bool(overall_ok and res.get("executed"))
+            await asyncio.to_thread(app["library"].record_task_run, task["task_id"], ok=overall_ok)
+        payload = {
+            "ok": overall_ok,
+            "task_id": task["task_id"],
+            "task_name": task["name"],
+            "mode": task["mode"],
+            "executed": bool(res.get("executed")),
+            "group_id": res.get("group_id"),
+            "plans": res.get("plans"),
+            "summaries": res.get("summaries"),
+            "inter_arm": res.get("inter_arm"),
+            "rendezvous_states": res.get("rendezvous_states"),
+            "arms": list(grouped["arms"].keys()),
+            "effect": res.get("effect"),
+            "error": res.get("error"),
+        }
+        return web.json_response(payload, status=status)
+
     # Chained mode: fuse all step targets into one continuous /sequence plan.
     if task["mode"] == "chained":
         try:
@@ -5692,6 +6098,7 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
             break
         skill = skills_map[str(step["skill_id"])]
         spec = skill.get("spec") or {}
+        skill_arm = str(skill.get("arm_id") or (spec.get("provenance") or {}).get("arm_id") or "b601")
         opts = dict(spec.get("options") or {})
         if isinstance(step.get("override_options"), dict):
             opts.update(step["override_options"])
@@ -5700,7 +6107,7 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
             label = f"{label} ({r_idx}/{rep})"
         await emit("step_start", {
             "index": run_idx, "total": total, "skill_id": skill["skill_id"],
-            "label": label, "execute": execute,
+            "arm_id": skill_arm, "label": label, "execute": execute,
         })
 
         on_fail = str(step.get("on_fail") or ("stop" if task.get("stop_on_error", True) else "skip"))
@@ -5713,7 +6120,7 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
                 stopped = True
                 break
             last_status, last_res = await _replay_sequence_spec(
-                app, list(spec.get("targets") or []), opts, execute=execute, sid=sid
+                app, list(spec.get("targets") or []), opts, execute=execute, sid=sid, arm_id=skill_arm
             )
             eff = last_res.get("effect") or {}
             step_ok = bool(
@@ -6060,6 +6467,7 @@ def build_app(args) -> web.Application:
     app["identify_last"] = None
     app["accuracy_map_path"] = app["calib"] / "accuracy-map.json"
     app["recent_plans"] = {}
+    app["recent_plan_groups"] = {}
     app["recent_executions"] = {}
     app["task_stop_event"] = asyncio.Event()
     app["library"] = library_mod.LibraryStore(
@@ -6077,7 +6485,10 @@ def build_app(args) -> web.Application:
     app.router.add_post("/orientation", handle_orientation)
     app.router.add_post("/plan", handle_plan)
     app.router.add_post("/sequence", handle_sequence)
+    app.router.add_post("/sequence_group", handle_sequence_group)
     app.router.add_post("/execute", handle_execute)
+    app.router.add_post("/execute_group", handle_execute_group)
+    app.router.add_post("/check_inter_arm", handle_check_inter_arm)
     app.router.add_post("/stop", handle_stop)
     app.router.add_get("/library/skills", handle_library_skills_list)
     app.router.add_post("/library/skills", handle_library_skill_create)

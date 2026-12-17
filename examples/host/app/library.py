@@ -30,7 +30,7 @@ from media_safety import atomic_write_bytes
 
 ITEM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 VALID_ACTIONS = frozenset({"grasp", "release", "press", "slide_to", "hover", "keep"})
-VALID_TASK_MODES = frozenset({"sequential", "chained"})
+VALID_TASK_MODES = frozenset({"sequential", "chained", "simultaneous", "rendezvous"})
 VALID_ON_FAIL = frozenset({"stop", "retry_once", "skip"})
 MAX_SKILL_TARGETS = 20
 MAX_TASK_STEPS = 20
@@ -295,6 +295,49 @@ def fuse_task_skills(
         "targets": fused_targets,
         "options": merged_options,
     }
+
+
+def group_task_skills_by_arm(
+    skills_by_id: Mapping[str, Mapping[str, Any]],
+    steps: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Group task steps by their skill's `arm_id` for `/sequence_group` replay.
+
+    Used by `simultaneous` and `rendezvous` multi-arm tasks: requires at least
+    two distinct arms across the task's steps, expands per-step `repeat`, and
+    caps each arm at `MAX_SKILL_TARGETS`.
+    """
+    arms_out: dict[str, dict[str, Any]] = {}
+    for idx, step in enumerate(steps, start=1):
+        sid = str(step["skill_id"])
+        skill = skills_by_id.get(sid)
+        if skill is None:
+            raise LibraryNotFound(f"unknown skill_id {sid!r} in step {idx}")
+        spec = skill.get("spec") or {}
+        prov = spec.get("provenance") if isinstance(spec.get("provenance"), Mapping) else {}
+        arm_id = str(skill.get("arm_id") or prov.get("arm_id") or "b601").strip().lower() or "b601"
+        s_opts = dict(spec.get("options") or {})
+        if isinstance(step.get("override_options"), Mapping):
+            s_opts.update(step["override_options"])
+        s_targets = list(spec.get("targets") or [])
+        if not s_targets:
+            raise LibraryError(f"step {idx} ({sid!r}) has no targets")
+        repeat = int(step.get("repeat") or 1)
+        bucket = arms_out.setdefault(arm_id, {"targets": [], "options": dict(s_opts)})
+        for _ in range(repeat):
+            for t in s_targets:
+                bucket["targets"].append(json.loads(json.dumps(t)))
+        if len(bucket["targets"]) > MAX_SKILL_TARGETS:
+            raise LibraryError(
+                f"arm {arm_id!r} has {len(bucket['targets'])} targets (max {MAX_SKILL_TARGETS})"
+            )
+
+    if len(arms_out) < 2:
+        raise LibraryError(
+            "simultaneous/rendezvous tasks require skills across at least two distinct arms "
+            f"(found: {', '.join(sorted(arms_out)) or 'none'})"
+        )
+    return {"arms": arms_out}
 
 
 def enrich_skill(

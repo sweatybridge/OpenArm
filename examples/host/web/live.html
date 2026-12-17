@@ -112,10 +112,18 @@
     text-shadow: 0 1px 2px rgba(0, 0, 0, .9);
   }
   .seq-pin.half { border-color: #f0b429; color: #f0b429; }
+  .seq-pin.arm-so101 { border-radius: 7px; border-color: #38bdf8; color: #38bdf8; font-size: 12.5px; }
+  .seq-pin.arm-so101.half { border-color: #c084fc; color: #c084fc; }
+  .seq-pin.arm-so101.via { border-color: #a78bfa; color: #a78bfa; }
   .seq-pin.far { outline: 2px solid #ff6b6b; outline-offset: 2px; }
   .seq-pin.adjusted { outline: 2px solid #56d4ff; outline-offset: 2px; }
   .seq-pin.via { border-color: #4ea1ff; color: #4ea1ff; border-style: dashed;
     width: 26px; height: 26px; margin: -13px 0 0 -13px; font-size: 11px; }
+  .arm-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+    background: #64748b; margin-right: 5px; vertical-align: middle; }
+  .arm-dot.ok { background: #45c98a; }
+  .arm-dot.busy { background: #f0b429; }
+  .arm-dot.bad { background: #ff6b6b; }
   .stage-hint { position: absolute; inset: 0; display: flex; align-items: center;
     justify-content: center; color: #9aa4b2; text-align: center; padding: 20px;
     pointer-events: none; font-size: 13.5px; }
@@ -127,11 +135,16 @@
   }
   #tapStatus { min-height: 18px; padding: 0 14px; color: #9aa4b2; font-size: 12.5px; }
   footer { display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid #262c34;
-    background: #14181d; flex-wrap: wrap; }
+    background: #14181d; flex-wrap: wrap; align-items: center; }
   footer button { font: inherit; font-weight: 600; padding: 10px 16px; border-radius: 10px;
     border: 1px solid #262c34; background: #1b2027; color: #e8eaed; cursor: pointer; }
   footer button.primary { background: #4ea1ff; border-color: #4ea1ff; color: #04121f; }
+  footer button.danger { background: #451218; border-color: #ff6b6b; color: #fca5a5; }
   footer button:disabled { opacity: .45; cursor: default; }
+  .clearance-badge { font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 8px;
+    border: 1px solid #262c34; background: #1b2027; color: #cbd5e1; }
+  .clearance-badge.ok { border-color: #2f7d58; background: #102a20; color: #86efac; }
+  .clearance-badge.bad { border-color: #ff6b6b; background: #451218; color: #fca5a5; }
 
   /* The chat is the right-hand column of the window, so it runs the full
      height; the header, video and footer stack beside it in #left. The video
@@ -387,6 +400,14 @@
       <button type="button" data-layout="cams" title="Dual cameras only">Cams</button>
       <button type="button" data-layout="fused" title="Full-size fused 3D / top-down view">3D</button>
     </span>
+    <span class="seg" id="armSeg" role="group" aria-label="Active arm for taps" hidden>
+      <button type="button" class="on" data-arm="b601" title="Route manual taps to B601-RS">
+        <span class="arm-dot" id="armDotB601"></span>B601
+      </button>
+      <button type="button" data-arm="so101" title="Route manual taps to SO-101">
+        <span class="arm-dot" id="armDotSo101"></span>SO-101
+      </button>
+    </span>
     <span class="pop-wrap">
       <button class="chip" id="armMenuBtn" type="button" aria-expanded="false"
               title="Gripper orientation, jaw width, reach band, and tap mode">Arm: horiz · 20 mm ▾</button>
@@ -459,10 +480,13 @@
 <footer>
   <button class="primary" id="connect" type="button">Connect</button>
   <button id="move" class="primary" type="button" hidden>Move arm</button>
+  <button id="syncMode" type="button" hidden title="Toggle multi-arm sync mode: simultaneous (start_at_ms) vs rendezvous (staged handover)">Sync: Simultaneous</button>
   <button id="undo" type="button" hidden>Undo</button>
   <button id="saveSkillFooter" type="button" hidden title="Save the last successful execution as a reusable skill">Save skill</button>
   <button id="viaMode" type="button" hidden>Via: off</button>
   <button id="clear" type="button" hidden disabled>Clear</button>
+  <span id="clearanceBadge" class="clearance-badge" hidden></span>
+  <button id="stopAll" class="danger" type="button" hidden title="Emergency stop all connected arms">Stop all</button>
 </footer>
 </div>
 <div id="chatResizer" role="separator" aria-orientation="vertical"
@@ -559,6 +583,7 @@
 <script src="/aruco.js"></script>
 <script src="/geometry.js"></script>
 <script src="/arm-model.js"></script>
+<script src="/so101-model.js"></script>
 <script src="/reach-config.js"></script>
 <script src="/reach.js"></script>
 <script src="/locate.js"></script>
@@ -588,8 +613,12 @@ const fitCam1Button = $("#fitCam1");
 const fitCam2Button = $("#fitCam2");
 const chatResizer = $("#chatResizer");
 const moveButton = $("#move");
+const syncModeButton = $("#syncMode");
+const clearanceBadge = $("#clearanceBadge");
+const stopAllButton = $("#stopAll");
 const undoButton = $("#undo");
 const layoutSeg = $("#layoutSeg");
+const armSeg = $("#armSeg");
 const armMenuBtn = $("#armMenuBtn");
 const armMenu = $("#armMenu");
 const fusedCanvas = $("#fusedCanvas");
@@ -652,11 +681,17 @@ const HINT_DISABLED = "live preview is disabled on the host (--no-whip)";
 const state = {
   token: "",
   health: null,
+  arms: { b601: { kind: "b601", base_pose: [0, 0, 0, 0, 0, 0], ok: false } },
+  multiArm: false,
+  activeArm: "b601",        // arm targeted by manual taps ("b601" | "so101")
+  syncMode: "simultaneous", // "simultaneous" | "rendezvous"
+  interArmReport: null,     // latest parry3d / capsule clearance report
   layout: "all",            // "all" (Dual+3D) | "cams" (Dual only) | "fused" (3D full pane)
   dualView: true,           // kept in sync with layout
   fusedMode: "3d",          // "3d" | "topdown"
   showHeightfield: true,    // live dual-camera 3D Visual Hull object heightfield
   armPoseQ: null,           // latest [q1..q6] from /pose for live 3D arm rendering
+  armPoses: {},             // per-arm latest q arrays from /pose?arm=all
   cam1Mode: "fixed",        // "fixed" | "handheld"
   cam2Mode: "handheld",     // "fixed" | "handheld"
   cam1ModeInit: false,
@@ -669,6 +704,65 @@ const state = {
   busyText: "",
   busyAction: "",
 };
+function normalizeArmId(raw, fallback) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s) return fallback || state.activeArm || "b601";
+  if (s === "so-101" || s === "so_101") return "so101";
+  if (s === "b601-rs" || s === "b601_rs") return "b601";
+  return s;
+}
+function configuredArmIds() {
+  const keys = state.arms && typeof state.arms === "object" ? Object.keys(state.arms) : [];
+  return keys.length ? keys : ["b601"];
+}
+function armPrefixFor(armId) {
+  const id = normalizeArmId(armId, "b601");
+  return id === "b601" ? "B" : (id === "so101" ? "S" : id.slice(0, 1).toUpperCase());
+}
+function renderArmSeg() {
+  if (!armSeg) return;
+  const ids = configuredArmIds();
+  state.multiArm = ids.length > 1;
+  armSeg.hidden = !state.multiArm;
+  if (!state.multiArm) return;
+  if (!state.arms[state.activeArm]) state.activeArm = ids[0];
+  armSeg.innerHTML = "";
+  ids.forEach((aid) => {
+    const spec = state.arms[aid] || {};
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.dataset.arm = aid;
+    btn.className = aid === state.activeArm ? "on" : "";
+    btn.title = "Route manual taps to " + aid.toUpperCase()
+      + (spec.ok ? " (online)" : " (offline)");
+    const dotSpan = document.createElement("span");
+    dotSpan.className = "arm-dot " + (spec.playing ? "busy" : (spec.ok ? "ok" : "bad"));
+    btn.appendChild(dotSpan);
+    btn.appendChild(document.createTextNode(aid === "so101" ? "SO-101" : aid.toUpperCase()));
+    armSeg.appendChild(btn);
+  });
+}
+function renderClearanceBadge() {
+  if (!clearanceBadge) return;
+  const rep = state.interArmReport;
+  if (!rep || typeof rep !== "object" || !Number.isFinite(Number(rep.min_clearance_m))) {
+    clearanceBadge.hidden = true;
+    clearanceBadge.textContent = "";
+    clearanceBadge.className = "clearance-badge";
+    return;
+  }
+  const mm = Number(rep.min_clearance_m) * 1000;
+  const safe = Boolean(rep.safe);
+  clearanceBadge.hidden = false;
+  clearanceBadge.className = "clearance-badge " + (safe ? "ok" : "bad");
+  clearanceBadge.textContent = safe
+    ? ("Clearance: " + mm.toFixed(1) + " mm ✓")
+    : ("Collision @ " + Number(rep.worst_t_s || 0).toFixed(2) + "s (" + mm.toFixed(1) + " mm) ✕");
+  clearanceBadge.title = safe
+    ? ("Closest links: " + (rep.b601_link || "b601") + " ↔ " + (rep.so101_link || "so101")
+       + " via " + (rep.backend || "parry3d"))
+    : ((rep.b601_link || "b601") + " ↔ " + (rep.so101_link || "so101") + " violated min clearance");
+}
 function currentToolAxis() {
   return state.topDown ? "x+" : "current";
 }
@@ -697,7 +791,7 @@ function api(path, options) {
   const opts = Object.assign({ cache: "no-store" }, options || {});
   // The session header links the server's model_turn/gateway tape to this
   // page's event log; only the chat's own routes carry it (§4.3).
-  if (/^\/(agent|sequence|execute|trace)(\?|$)/.test(path)) {
+  if (/^\/(agent|sequence|sequence_group|execute|execute_group|check_inter_arm|stop|trace)(\?|$)/.test(path)) {
     opts.headers = Object.assign({}, opts.headers, { "X-Rebot-Session": CHAT.sessionId });
   }
   return RebotApi.request(path, opts, () => state.token);
@@ -734,6 +828,16 @@ async function healthLoop() {
     if (!response.ok) throw new Error("health " + response.status);
     const data = await response.json();
     state.health = data;
+    if (data && data.arms && typeof data.arms === "object" && Object.keys(data.arms).length) {
+      state.arms = data.arms;
+      state.multiArm = Boolean(data.multi_arm || Object.keys(data.arms).length > 1);
+      if (typeof reachOverlay !== "undefined" && reachOverlay && reachOverlay.setArms) {
+        reachOverlay.setArms(state.arms);
+      }
+      if (typeof reachOverlay2 !== "undefined" && reachOverlay2 && reachOverlay2.setArms) {
+        reachOverlay2.setArms(state.arms);
+      }
+    }
     const cams = data.cameras || {};
     if (!state.cam1ModeInit) {
       state.cam1ModeInit = true;
@@ -767,7 +871,9 @@ async function healthLoop() {
     state.health = null;
   }
   renderHost();
+  renderArmSeg();
   renderCamBadges();
+  renderAction();
   renderAgent();
   setTimeout(healthLoop, 5000);
 }
@@ -927,24 +1033,33 @@ function renderMarkersOnCam2(entries, disabled, calibrating) {
   markersContainer2.hidden = lastMarkersCalibrating;
   markersContainer2.classList.toggle("disabled", lastMarkersDisabled);
   if (!video2.videoWidth || !video2.videoHeight || !lastRenderedMarkers.length) return;
-  lastRenderedMarkers.forEach((marker, index) => {
+  const prefixed = Boolean(
+    state.multiArm || lastRenderedMarkers.some((m) => m && m.arm && m.arm !== "b601")
+  );
+  const armOrds = {};
+  lastRenderedMarkers.forEach((marker) => {
     const tip = marker && marker.target && marker.target.tip;
     if (!Array.isArray(tip) || tip.length < 3) return;
+    const arm = normalizeArmId(marker.arm || (marker.target && marker.target.arm), "b601");
+    armOrds[arm] = (armOrds[arm] || 0) + 1;
+    const armOrd = armOrds[arm];
+    const lbl = prefixed ? (armPrefixFor(arm) + armOrd) : String(armOrd);
+    const armClass = arm !== "b601" ? (" arm-" + arm.replace(/[^a-z0-9_-]/g, "")) : " arm-b601";
     const pixel = reachOverlay2.projectPoint(tip);
     if (!pixel || !Number.isFinite(pixel[0]) || !Number.isFinite(pixel[1])) return;
     const pt = RebotVideo.screenPoint(video2, stage2, pixel[0], pixel[1]);
     if (!pt) return;
     const pin = document.createElement("div");
     const act = (marker.target && marker.target.action)
-      || ((index + 1) % 2 === 1 ? "grasp" : "release");
+      || (armOrd % 2 === 1 ? "grasp" : "release");
     const pinTone = (act === "grasp" || act === "press") ? "half"
       : (act === "release" ? "open" : "via");
-    pin.className = "seq-pin " + pinTone
-      + (marker.radius > 0.75 ? " far" : "")
+    pin.className = "seq-pin " + pinTone + armClass
+      + (arm === "b601" && marker.radius > 0.75 ? " far" : "")
       + (marker.adjusted ? " adjusted" : "");
     pin.style.left = pt.x + "px";
     pin.style.top = pt.y + "px";
-    pin.textContent = String(index + 1);
+    pin.textContent = lbl;
     markersContainer2.appendChild(pin);
     (marker.vias || []).forEach((via, viaIndex) => {
       const viaPx = reachOverlay2.projectPoint(via.tip);
@@ -952,10 +1067,10 @@ function renderMarkersOnCam2(entries, disabled, calibrating) {
       const viaPt = RebotVideo.screenPoint(video2, stage2, viaPx[0], viaPx[1]);
       if (!viaPt) return;
       const viaPin = document.createElement("div");
-      viaPin.className = "seq-pin via";
+      viaPin.className = "seq-pin via" + armClass;
       viaPin.style.left = viaPt.x + "px";
       viaPin.style.top = viaPt.y + "px";
-      viaPin.textContent = (index + 1) + String.fromCharCode(97 + viaIndex);
+      viaPin.textContent = lbl + String.fromCharCode(97 + viaIndex);
       markersContainer2.appendChild(viaPin);
     });
   });
@@ -1005,7 +1120,7 @@ const heightControl2 = window.HeightControl.create({
       try {
         const res = await locateInCamera("cam2", tapped, heightControl.height);
         if (markersOverlay.viaMode) markersOverlay.addViaTip(res.tip);
-        else markersOverlay.addTip(res.tip, { camera: "cam2" });
+        else markersOverlay.addTip(res.tip, { camera: "cam2", arm: state.activeArm });
       } catch (err) {
         status("Cam 2 marker not added: " + err.message, "bad");
       }
@@ -1027,8 +1142,14 @@ const markersOverlay = window.MarkerSequence.create({
   video: video,
   stage: stage,
   pins: markersContainer,
+  defaultArm: "b601",
+  isMultiArm: () => state.multiArm,
   onStatus: status,
-  onChange: () => renderAction(),
+  onChange: () => {
+    state.interArmReport = null;
+    renderClearanceBadge();
+    renderAction();
+  },
   onRender: (entries, disabled, calibrating) => renderMarkersOnCam2(entries, disabled, calibrating),
   project: (point) => reachOverlay.projectPoint(point),
   height: () => heightControl.height,
@@ -1186,13 +1307,30 @@ function renderArmSummary() {
 function renderAction() {
   const markers = state.tapMode === "markers";
   const hasMarkers = markersOverlay.count > 0;
+  const activeArms = markersOverlay.activeArms || [];
+  const isGroup = activeArms.length >= 2;
   const cantRun = state.busy || markersOverlay.busy || !hasMarkers;
+  const anyPlaying = state.busy || Object.values(state.arms || {}).some((a) => a && a.playing);
   moveButton.hidden = !markers;
-  undoButton.hidden = !markers;
+  if (syncModeButton) {
+    syncModeButton.hidden = !(markers && isGroup);
+    syncModeButton.textContent = "Sync: " + (state.syncMode === "rendezvous" ? "Rendezvous" : "Simultaneous");
+    syncModeButton.disabled = state.busy;
+  }
+  undoButton.hidden = !(markers && !isGroup);
   viaModeButton.hidden = !markers;
   clearButton.hidden = !markers;
+  if (stopAllButton) {
+    stopAllButton.hidden = !anyPlaying;
+  }
+  let moveLabel = "Move arm";
+  if (isGroup) {
+    moveLabel = "Move both (" + (state.syncMode === "rendezvous" ? "Rendezvous" : "Sync") + ")";
+  } else if (state.multiArm && activeArms.length === 1) {
+    moveLabel = "Move " + (activeArms[0] === "so101" ? "SO-101" : activeArms[0].toUpperCase());
+  }
   moveButton.textContent = (state.busy && state.busyAction !== "undo")
-    ? (state.busyText || "Planning...") : "Move arm";
+    ? (state.busyText || "Planning...") : moveLabel;
   moveButton.disabled = cantRun;
   undoButton.textContent = (state.busy && state.busyAction === "undo")
     ? (state.busyText || "Planning...") : "Undo";
@@ -1200,6 +1338,7 @@ function renderAction() {
   clearButton.disabled = state.busy || !hasMarkers;
   tapModeButton.disabled = state.busy;
   viaModeButton.disabled = state.busy;
+  renderClearanceBadge();
   renderArmSummary();
 }
 
@@ -1309,12 +1448,18 @@ function applySequenceAdvice(advice) {
 async function runSequence(execute, options) {
   const willExecute = execute !== false;
   const reverse = Boolean(options && options.reverse);
-  const prefix = reverse ? "undo: " : "";
-  const targets = reverse ? markersOverlay.reversedTargets : markersOverlay.targets;
-  const result = { ok: false, markers: markersOverlay.count, reversed: reverse };
-  if (state.busy) return { ok: false, error: "the arm is busy", markers: markersOverlay.count };
-  if (markersOverlay.count === 0) {
-    return { ok: false, error: "no markers yet: add at least one", markers: 0 };
+  const requestedArm = options && options.arm ? normalizeArmId(options.arm) : "";
+  const activeArms = markersOverlay.activeArms || [];
+  const armId = requestedArm || (activeArms.length === 1 ? activeArms[0] : "b601");
+  const rawTargets = requestedArm || activeArms.length > 1
+    ? markersOverlay.targetsForArm(armId)
+    : markersOverlay.targets;
+  const targets = reverse ? window.MarkerSequence.reverseTargets(rawTargets) : rawTargets;
+  const prefix = (reverse ? "undo: " : "") + (state.multiArm ? (armId + ": ") : "");
+  const result = { ok: false, arm: armId, markers: targets.length, reversed: reverse };
+  if (state.busy) return { ok: false, arm: armId, error: "the arm is busy", markers: targets.length };
+  if (targets.length === 0) {
+    return { ok: false, arm: armId, error: "no markers queued for " + armId + ": add at least one", markers: 0 };
   }
   state.busy = true;
   state.busyAction = reverse ? "undo" : "move";
@@ -1323,17 +1468,22 @@ async function runSequence(execute, options) {
   heightControl.setEnabled(false);
   renderAction();
   try {
+    const reqBody = {
+      targets: targets,
+      options: gripperPlanOptions(),
+    };
+    if (armId && armId !== "b601") {
+      reqBody.arm = armId;
+      reqBody.frame = "world";
+    }
     const response = await api("/sequence", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        targets: targets,
-        options: gripperPlanOptions(),
-      }),
+      body: JSON.stringify(reqBody),
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.ok) {
-      if (!reverse && data.advice) {
+      if (!reverse && armId === "b601" && data.advice) {
         const applied = applySequenceAdvice(data.advice);
         if (applied && applied.applied) {
           status(applied.summary, "warn");
@@ -1351,7 +1501,7 @@ async function runSequence(execute, options) {
     result.plan = plan;
     result.planId = plan.id;
     result.summary = summary;
-    status(prefix + "planned " + (summary.markers || markersOverlay.count)
+    status(prefix + "planned " + (summary.markers || targets.length)
       + (reverse ? " markers in reverse · " : " markers · ")
       + (summary.waypoints || 0) + " waypoints · "
       + Number(summary.duration_s || 0).toFixed(1) + " s", "good");
@@ -1370,11 +1520,13 @@ async function runSequence(execute, options) {
     }
     state.busyText = "Moving...";
     renderAction();
-    status(prefix + "starting " + plan.id + " on the arm", "warn");
+    status(prefix + "starting " + plan.id + " on " + armId, "warn");
+    const execBody = { id: plan.id };
+    if (armId && armId !== "b601") execBody.arm = armId;
     const answer = await api("/execute", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: plan.id }),
+      body: JSON.stringify(execBody),
     });
     const body = await answer.json().catch(() => ({}));
     if (!answer.ok || body.ok === false) {
@@ -1382,10 +1534,10 @@ async function runSequence(execute, options) {
     }
     const effect = body.effect || null;
     if (effect && effect.status === "contradicted") {
-      status((reverse ? "undo finished: " : "arm finished: ") + plan.id
+      status((reverse ? "undo finished: " : (armId + " finished: ")) + plan.id
         + " · visual check contradicted (" + (effect.reason || "miss") + ")", "warn");
     } else {
-      status((reverse ? "undo finished: " : "arm finished: ") + plan.id, "good");
+      status((reverse ? "undo finished: " : (armId + " finished: ")) + plan.id, "good");
     }
     result.ok = true;
     result.executed = true;
@@ -1402,13 +1554,161 @@ async function runSequence(execute, options) {
     result.error = error.message;
     return result;
   } finally {
-    // The in-page-solved targets exactly as posted: the server's plan event
-    // links the same plan_id, so either side alone can seed a replay.
     RebotTrace.trace("sequence_result", {
+      arm: armId,
       plan_id: result.planId || null,
       targets: targets,
       reversed: reverse,
       summary: result.summary || null,
+      executed: Boolean(result.executed),
+      error: result.error || null,
+    });
+    state.busy = false;
+    state.busyAction = "";
+    state.busyText = "";
+    markersOverlay.setEnabled(state.tapMode === "markers");
+    heightControl.setEnabled(true);
+    renderAction();
+  }
+}
+
+async function runSequenceGroup(execute, options) {
+  const willExecute = execute !== false;
+  const opts = options || {};
+  const syncMode = (opts.sync === "rendezvous" || opts.sync === "simultaneous")
+    ? opts.sync : state.syncMode;
+  const minClearanceM = Number.isFinite(Number(opts.min_clearance_m))
+    ? Number(opts.min_clearance_m) : 0.015;
+  const startLeadMs = Number.isFinite(Number(opts.start_lead_ms))
+    ? Math.max(0, Math.min(15000, Math.round(Number(opts.start_lead_ms)))) : 350;
+
+  const grouped = markersOverlay.markersByArm();
+  const requestedList = Array.isArray(opts.arms) && opts.arms.length
+    ? opts.arms.map((a) => normalizeArmId(a))
+    : Object.keys(grouped);
+  const armsPayload = {};
+  const counts = {};
+  requestedList.forEach((aid) => {
+    const tlist = grouped[aid] || [];
+    if (tlist.length) {
+      armsPayload[aid] = {
+        targets: tlist,
+        options: gripperPlanOptions(),
+        gripper: "alternate",
+      };
+      counts[aid] = tlist.length;
+    }
+  });
+  const armIds = Object.keys(armsPayload);
+  const result = {
+    ok: false,
+    sync: syncMode,
+    arms: armIds,
+    counts: counts,
+    markers: armIds.reduce((acc, aid) => acc + counts[aid], 0),
+  };
+  if (state.busy) {
+    result.error = "an arm sequence is already running";
+    return result;
+  }
+  if (armIds.length < 2) {
+    result.error = "move_group requires queued markers on at least two arms (currently: "
+      + (armIds.length ? armIds.join(", ") : "none") + ")";
+    return result;
+  }
+
+  state.busy = true;
+  state.busyAction = "group";
+  state.busyText = "Planning group...";
+  markersOverlay.setEnabled(false);
+  heightControl.setEnabled(false);
+  renderAction();
+  try {
+    const response = await api("/sequence_group", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        arms: armsPayload,
+        sync: syncMode,
+        frame: "world",
+        min_clearance_m: minClearanceM,
+      }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (data && data.inter_arm) {
+      state.interArmReport = data.inter_arm;
+      renderClearanceBadge();
+    }
+    if (!response.ok || !data.ok) {
+      if (data && data.inter_arm) result.inter_arm = data.inter_arm;
+      throw new Error(data.error || ("group plan failed: " + response.status));
+    }
+    result.groupId = data.group_id;
+    result.plans = data.plans || {};
+    result.summaries = data.summaries || {};
+    result.inter_arm = data.inter_arm || null;
+    result.rendezvousId = data.rendezvous_id || null;
+
+    const clrMm = result.inter_arm && Number.isFinite(Number(result.inter_arm.min_clearance_m))
+      ? (" · clearance " + (Number(result.inter_arm.min_clearance_m) * 1000).toFixed(1) + " mm")
+      : "";
+    const durMax = Math.max(0, ...Object.values(result.summaries).map((s) => Number((s && s.duration_s) || 0)));
+    status("group planned (" + syncMode + "): " + armIds.join(" + ")
+      + " · " + durMax.toFixed(1) + " s" + clrMm, "good");
+
+    if (!willExecute) {
+      result.ok = true;
+      result.executed = false;
+      result.note = "group planned only; nothing moved";
+      return result;
+    }
+    if (!data.execute) {
+      status("execution is off on the host; group trajectories written to out/ only", "warn");
+      result.ok = true;
+      result.executed = false;
+      result.note = "execution is off on the host (REBOT_EXECUTE=0)";
+      return result;
+    }
+
+    state.busyText = syncMode === "rendezvous" ? "Rendezvous..." : "Moving both...";
+    renderAction();
+    status("executing group " + data.group_id + " (" + syncMode + ")", "warn");
+    const execResp = await api("/execute_group", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        group_id: data.group_id,
+        start_lead_ms: startLeadMs,
+      }),
+    });
+    const execData = await execResp.json().catch(() => ({}));
+    if (!execResp.ok || execData.ok === false) {
+      result.arm_results = execData.arms || null;
+      result.rendezvous_states = execData.rendezvous_states || null;
+      throw new Error(execData.error || ("group execute failed: " + execResp.status));
+    }
+    result.ok = true;
+    result.executed = Boolean(execData.executed);
+    result.arm_results = execData.arms || null;
+    result.rendezvous_states = execData.rendezvous_states || null;
+    result.start_at_ms = execData.start_at_ms || null;
+    result.effect = execData.effect || null;
+    const rvNote = Array.isArray(result.rendezvous_states) && result.rendezvous_states.length
+      ? (" · " + result.rendezvous_states.join("→")) : "";
+    status("group finished: " + data.group_id + rvNote, "good");
+    return result;
+  } catch (error) {
+    status("group failed: " + error.message, "bad");
+    result.error = error.message;
+    return result;
+  } finally {
+    RebotTrace.trace("sequence_group_result", {
+      group_id: result.groupId || null,
+      sync: syncMode,
+      arms: armIds,
+      counts: counts,
+      inter_arm: result.inter_arm || null,
+      rendezvous_states: result.rendezvous_states || null,
       executed: Boolean(result.executed),
       error: result.error || null,
     });
@@ -1528,6 +1828,7 @@ const AGENT_TOOLS = [
           action: { type: "string", enum: ["grasp", "release", "press", "slide_to", "hover", "keep"], description: "optional per-marker action: grasp (stage + close), release (open), press (close above + vertical press down + lift), slide_to (direct lateral move keeping gripper), hover/keep (move without changing gripper). Omit for default odd=grasp, even=release." },
           yaw_deg: { type: "number", description: "optional tool yaw in base-frame degrees (e.g. grasp_yaw_deg from measure_object); omit for natural radial azimuth" },
           close_width_mm: { type: "number", description: "optional jaw closing width in mm for grasp or press (e.g. suggested_close_width_mm from measure_object); omit for default" },
+          arm: { type: "string", enum: ["b601", "so101"], description: "which arm owns this marker when multiple arms are configured; default b601" },
         },
         required: ["u", "v"],
       },
@@ -1537,7 +1838,7 @@ const AGENT_TOOLS = [
     type: "function",
     function: {
       name: "add_via",
-      description: "Attach a pass-through point to the last queued marker, at an image pixel in cam1 (default) or cam2. The arm travels through it without stopping on the way to that marker, gripper unchanged. Up to 5 per marker.",
+      description: "Attach a pass-through point to the last queued marker (optionally scoped to a specific arm), at an image pixel in cam1 (default) or cam2. The arm travels through it without stopping on the way to that marker, gripper unchanged. Up to 5 per marker.",
       parameters: {
         type: "object",
         properties: {
@@ -1545,6 +1846,7 @@ const AGENT_TOOLS = [
           v: { type: "number", description: "image row in pixels" },
           height_m: { type: "number", description: "pass-through height above the worktop, metres; omit for the page's badge height" },
           camera: { type: "string", enum: ["cam1", "cam2"], description: "which camera (u, v) came from; default cam1" },
+          arm: { type: "string", enum: ["b601", "so101"], description: "which arm's last marker this via attaches to; omit for active/last marker" },
         },
         required: ["u", "v"],
       },
@@ -1554,19 +1856,44 @@ const AGENT_TOOLS = [
     type: "function",
     function: {
       name: "clear_markers",
-      description: "Drop every queued marker.",
-      parameters: { type: "object", properties: {}, additionalProperties: false },
+      description: "Drop queued markers (all arms by default, or pass arm='b601'|'so101' to clear only that arm's queue).",
+      parameters: {
+        type: "object",
+        properties: {
+          arm: { type: "string", enum: ["b601", "so101"], description: "optional arm to clear; omit to clear every arm" },
+        },
+        additionalProperties: false,
+      },
     },
   },
   {
     type: "function",
     function: {
       name: "move_arm",
-      description: "Plan the queued markers into one trajectory. execute=false plans only and returns the summary -- do that first. execute=true also moves the arm when the host allows it, and returns visual effect verification (effect.status: supported | contradicted | unknown, pick_departed, place_arrived, confidence, reason). If planning fails with verified IK advice, the page automatically updates the marker pin or gripper mode in place (without moving the arm) and returns adjusted: true, advice, and adjusted_pixel (in image pixels).",
+      description: "Plan one arm's queued markers into a trajectory. execute=false plans only and returns the summary -- do that first. execute=true also moves the arm when the host allows it, and returns visual effect verification (effect.status: supported | contradicted | unknown, pick_departed, place_arrived, confidence, reason). If planning fails with verified IK advice, the page automatically updates the marker pin or gripper mode in place (without moving the arm) and returns adjusted: true, advice, and adjusted_pixel (in image pixels).",
       parameters: {
         type: "object",
         properties: {
           execute: { type: "boolean", description: "false to plan without moving" },
+          arm: { type: "string", enum: ["b601", "so101"], description: "which arm to plan/move; omit for single-arm or the only arm with queued markers" },
+        },
+        required: ["execute"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "move_group",
+      description: "Plan and optionally execute a coordinated multi-arm group (e.g. b601 + so101) with exact parry3d inter-arm collision checking. Queue markers on each arm with add_marker(..., arm='b601'|'so101') first, dry-run with execute=false to inspect per-arm summaries and inter_arm min_clearance_m, then call execute=true. sync='simultaneous' time-aligns and launches both arms together with synchronized start_at_ms; sync='rendezvous' runs staged handover with partner abort safety.",
+      parameters: {
+        type: "object",
+        properties: {
+          execute: { type: "boolean", description: "false to dry-run plan and check inter-arm clearance; true to move all arms" },
+          sync: { type: "string", enum: ["simultaneous", "rendezvous"], description: "'simultaneous' (default) for synchronized concurrent motion, or 'rendezvous' for staged handover" },
+          arms: { type: "array", items: { type: "string", enum: ["b601", "so101"] }, description: "optional subset of arms to coordinate; defaults to all arms with queued markers" },
+          min_clearance_m: { type: "number", description: "minimum inter-arm clearance in metres (default 0.015)" },
+          start_lead_ms: { type: "number", description: "synchronized start lead time in ms for simultaneous mode (default 350)" },
         },
         required: ["execute"],
       },
@@ -2720,29 +3047,41 @@ function systemPrompt() {
       : "the size rig() reports";
     viewIntro = "You are shown a still from Cam 1 (" + size + ", " + state.cam1Mode + ") looking at the workbench.";
   }
+  const armIds = configuredArmIds();
+  const isMultiArm = armIds.length > 1;
   const lines = [
-    "You operate a B601 arm through a workstation page; the engineer watches the same view.",
+    isMultiArm
+      ? ("You operate a multi-arm workbench (" + armIds.join(" + ") + ") sharing one world frame (B601 base frame); the engineer watches the same view.")
+      : "You operate a B601 arm through a workstation page; the engineer watches the same view.",
     viewIntro,
     "Image coordinates are pixels: u grows right, v grows down, origin at the top-left.",
     "A labeled pixel grid is overlaid on each image (u along the top, v along the left) — read coordinates directly from it.",
     "Arm coordinates are metres in the robot base frame: x and y on the worktop, z up.",
     "",
     "Tools:",
-    "- rig(): active cameras (cam1, cam2, fixed or handheld), base tags, camera matrix, worktop plane, height floor, reach band, queued markers.",
+    "- rig(): active cameras (cam1, cam2, fixed or handheld), configured arms (base_pose, reach, online status), base tags, camera matrix, worktop plane, height floor, reach band, queued markers.",
     "- measure_object(u, v, height_m?, search_radius_px?, camera?): classical CV sub-pixel measurement around a rough object pixel; returns lower_third_uv, centroid_uv, minor_width_mm, major_length_mm, base-frame grasp_yaw_deg, suggested_close_width_mm, and (when both cameras are active) automatic dual-camera 3D object_height_mm, top_z_m, suggested_grasp_height_m, cam1_center_uv / cam2_center_uv, and cam1_grasp_uv / cam2_grasp_uv.",
-    "- pixel_to_arm(u, v, height_m?, camera?): read-only check of the tool-tip point for a pixel in cam1 or cam2, whether it is reachable, and if out of range, suggested_height_m / suggested_pixel.",
-    "- triangulate_pixel(u1, v1, u2, v2): when BOTH Cam 1 and Cam 2 have active poses, triangulate the object's center seen in both views to exact parallax-free 3D (x, y, z) and height_m without guessing height.",
+    "- pixel_to_arm(u, v, height_m?, camera?): read-only check of the tool-tip point for a pixel in cam1 or cam2, whether it is reachable (including per-arm reachability in arms_reach when multi-arm), and if out of range, suggested_height_m / suggested_pixel.",
+    "- triangulate_pixel(u1, v1, u2, v2): when BOTH Cam 1 and Cam 2 have active poses, triangulate the object's center seen in both views to exact parallax-free 3D (x, y, z) and height_m without guessing height, plus per-arm reachability.",
     "- arm_to_pixel(x, y, z, camera?): where an arm point lands in Cam 1 (and Cam 2 when active); use it to check yourself.",
-    "- add_marker(u, v, height_m?, action?, yaw_deg?, close_width_mm?, camera?, u2?, v2?): queue a numbered target; defaults to odd=grasp, even=release. When the object is visible in both cameras, pass its center in Cam 1 as (u, v) AND its center in Cam 2 as (u2, v2) to triangulate the exact 3D center across both views. Pass action='press' for closed-gripper vertical presses (buttons/bells/staplers), action='slide_to' for direct lateral slides, or action='hover'/'keep' to move without changing the gripper.",
-    "- add_via(u, v, height_m?, camera?): attach a pass-through point to the last marker; the arm",
-    "  crosses it without stopping on the way to that marker (max 5 per marker).",
-    "- clear_markers(): drop the queued targets.",
-    "- move_arm(execute): plan the markers; execute=false plans without moving. execute=true moves the arm and returns visual effect verification (effect.status: supported | contradicted | unknown). On a reachable-advice refusal, may return adjusted: true with advice and adjusted_pixel after updating the queued marker or gripper mode in place.",
+    "- add_marker(u, v, height_m?, action?, yaw_deg?, close_width_mm?, camera?, u2?, v2?, arm?): queue a numbered target (pass arm='b601'|'so101' in multi-arm mode; defaults to odd=grasp, even=release per arm). When the object is visible in both cameras, pass its center in Cam 1 as (u, v) AND its center in Cam 2 as (u2, v2) to triangulate the exact 3D center across both views. Pass action='press' for closed-gripper vertical presses (buttons/bells/staplers), action='slide_to' for direct lateral slides, or action='hover'/'keep' to move without changing the gripper.",
+    "- add_via(u, v, height_m?, camera?, arm?): attach a pass-through point to the last marker (optionally scoped to arm); the arm crosses it without stopping on the way to that marker (max 5 per marker).",
+    "- clear_markers(arm?): drop queued targets (all arms by default, or pass arm='b601'|'so101' to clear just one arm).",
+    "- move_arm(execute, arm?): plan one arm's queued markers; execute=false plans without moving. execute=true moves the arm and returns visual effect verification (effect.status: supported | contradicted | unknown). On a reachable-advice refusal, may return adjusted: true with advice and adjusted_pixel after updating the queued marker or gripper mode in place.",
+    ...(isMultiArm ? [
+      "- move_group(execute, sync?, arms?, min_clearance_m?, start_lead_ms?): plan and optionally execute a coordinated multi-arm group with exact parry3d inter-arm collision checking. Use sync='simultaneous' for concurrent motion (time-aligned + synchronized start_at_ms) or sync='rendezvous' for staged handover. Always dry-run with execute=false first; if inter_arm reports a clearance violation, read worst_t_s / b601_link / so101_link, add an elevated add_via(..., arm=...) or switch to sync='rendezvous', and re-plan.",
+    ] : []),
     "- capture_view(): get fresh camera frame(s) (Cam 1 and Cam 2 when connected, with pixel grids and queued marker pins), delivered in the next user message.",
     "- list_library(): inspect saved reusable skills and composed multi-step tasks (names, IDs, rig_match, pass rates).",
     "- run_library_item(kind, id_or_name, execute): dry-run (execute=false) or execute (execute=true) a saved skill or composed task; combine with capture_view() between saved skills when visual checks are needed.",
     "",
     "Grasping, geometry & closed-loop rules:",
+    ...(isMultiArm ? [
+      "- MULTI-ARM ORCHESTRATION (" + armIds.join(" + ") + "):",
+      "  * All cameras and world coordinates share B601's base frame; read arms_reach from pixel_to_arm / triangulate_pixel to pick which arm can reach each object (and which points lie in the shared handover overlap).",
+      "  * Tag every marker with arm='b601' or arm='so101'; pins render as B1/B2 (circles) and S1/S2 (squares) so you can verify ownership in capture_view().",
+      "  * For single-arm steps use move_arm(false/true, arm='...'); for coordinated bimanual moves or handovers queue both arms and use move_group(false, sync=...) then move_group(true, sync=...).",
+    ] : []),
     ...(hasDual ? [
       "- DUAL-CAMERA TARGETING (preferred whenever an object is visible in BOTH Cam 1 and Cam 2):",
       "  * Place grasp markers on the CENTER of the object as seen from BOTH cameras — pass Cam 1's object center (u, v) AND Cam 2's object center (u2, v2) to triangulate_pixel(u1, v1, u2, v2) and add_marker(u, v, u2=..., v2=...) (omit height_m so triangulation resolves the true 3D height with zero parallax; do NOT shift down to the bottom edge when triangulating across both views).",
@@ -2763,13 +3102,13 @@ function systemPrompt() {
     "- For multi-object tasks (stacking, sorting in a row), execute one object at a time and call capture_view() / measure_object() after each placement so the next object aligns to where the previous one actually landed.",
     "",
     hasDual
-      ? "Work in this order: call rig() if needed, check object centers across both views with triangulate_pixel (and measure_object for width/yaw/height), add the markers with (u, v, u2, v2), optionally call capture_view() to confirm pins sit centered on the object in BOTH views, plan with move_arm(false) and read the summary, then move with move_arm(true)."
-      : "Work in this order: call rig() if needed, check target pixels with pixel_to_arm (adjusting height autonomously if inside_band is false), add the markers, optionally call capture_view() to visually verify pins sit on the lower part of the object, plan with move_arm(false) and read the summary, then move with move_arm(true).",
+      ? "Work in this order: call rig() if needed, check object centers across both views with triangulate_pixel (and measure_object for width/yaw/height), add the markers with (u, v, u2, v2), optionally call capture_view() to confirm pins sit centered on the object in BOTH views, plan with move_arm(false) or move_group(false) and read the summary, then move with execute=true."
+      : "Work in this order: call rig() if needed, check target pixels with pixel_to_arm (adjusting height autonomously if inside_band is false), add the markers, optionally call capture_view() to visually verify pins sit on the lower part of the object, plan with move_arm(false) or move_group(false) and read the summary, then move with execute=true.",
     "If move_arm returns adjusted: true, do NOT call clear_markers() — the page already applied the planner's advice without moving the arm:",
     "- When advice.kind is \"tool_axis\" (only gripper orientation changed), call move_arm(false) to confirm the plan, then move_arm(true).",
     "- When advice.kind is \"tip\" (marker snapped to adjusted_pixel), check advice.distance_mm and adjusted_pixel (or call capture_view() to inspect the moved pin): if it still lands on the target object, call move_arm(false) then move_arm(true); if it shifted off the object, tell the user it is unreachable instead of executing a miss.",
     "If a plan or a move fails without adjusted: true, read the error, change the marker or the height, and try again if you have a concrete fix.",
-    "Use your own judgment on repeated physical failures: if physical arm moves (move_arm(true)) fail or miss 2-3 times in a row on the same target without clear progress, stop, explain what you saw in the frames, and ask the engineer instead of retrying blindly. Read-only checks and dry-run plans (move_arm(false)) do not count as physical failures, and once a physical move succeeds, move on cleanly to the next step.",
+    "Use your own judgment on repeated physical failures: if physical arm moves (move_arm(true) or move_group(true)) fail or miss 2-3 times in a row on the same target without clear progress, stop, explain what you saw in the frames, and ask the engineer instead of retrying blindly. Read-only checks and dry-run plans (execute=false) do not count as physical failures, and once a physical move succeeds, move on cleanly to the next step.",
     "Never say the arm moved unless a tool result says executed: true.",
     "Heights are metres above the worktop, clamped to the floor; the badge height is the default.",
     "Keep replies to a few sentences: the engineer is watching the arm, not reading an essay.",
@@ -2828,17 +3167,28 @@ function drawFrameAnnotations(context, width, height, overlay, camTag) {
   }
 
   // Queued marker pins + exact pixel crosshairs so capture_view() lets the
-  // model verify whether a marker landed on the lower part of the object.
+  // model verify placement (with B#/S# arm prefixes when multi-arm is active).
   const targets = markersOverlay && Array.isArray(markersOverlay.targets)
     ? markersOverlay.targets : [];
+  const prefixed = Boolean(
+    state.multiArm || targets.some((t) => t && t.arm && t.arm !== "b601")
+  );
+  const armOrds = {};
   const radius = Math.max(12, Math.round(fontPx * 0.95));
-  targets.forEach((target, index) => {
+  targets.forEach((target) => {
+    const arm = normalizeArmId(target && target.arm, "b601");
+    armOrds[arm] = (armOrds[arm] || 0) + 1;
+    const armOrd = armOrds[arm];
+    const lbl = prefixed ? (armPrefixFor(arm) + armOrd) : ("#" + armOrd);
+    const viaPrefix = prefixed ? (armPrefixFor(arm) + armOrd) : String(armOrd);
     const projected = (projector && target && Array.isArray(target.tip))
       ? projector.projectPoint(target.tip) : null;
     const px = (projected && Number.isFinite(projected[0]) && Number.isFinite(projected[1]))
       ? projected : (!isCam2 && target && Array.isArray(target.pixel) ? target.pixel : null);
     if (!px || !Number.isFinite(px[0]) || !Number.isFinite(px[1])) return;
-    const color = (index + 1) % 2 === 1 ? "#f0b429" : "#45c98a";
+    const color = arm !== "b601"
+      ? (armOrd % 2 === 1 ? "#c084fc" : "#38bdf8")
+      : (armOrd % 2 === 1 ? "#f0b429" : "#45c98a");
     const cx = px[0], cy = px[1];
     // Crosshair + center dot on the exact target pixel.
     context.strokeStyle = "rgba(0, 0, 0, 0.85)";
@@ -2850,7 +3200,11 @@ function drawFrameAnnotations(context, width, height, overlay, camTag) {
     context.strokeStyle = color;
     context.lineWidth = 2;
     context.beginPath();
-    context.arc(cx, cy, radius, 0, Math.PI * 2);
+    if (arm !== "b601") {
+      context.rect(cx - radius, cy - radius, radius * 2, radius * 2);
+    } else {
+      context.arc(cx, cy, radius, 0, Math.PI * 2);
+    }
     context.moveTo(cx - radius - 4, cy); context.lineTo(cx + radius + 4, cy);
     context.moveTo(cx, cy - radius - 4); context.lineTo(cx, cy + radius + 4);
     context.stroke();
@@ -2858,7 +3212,7 @@ function drawFrameAnnotations(context, width, height, overlay, camTag) {
     context.beginPath();
     context.arc(cx, cy, 3, 0, Math.PI * 2);
     context.fill();
-    labelPill("#" + (index + 1), cx + radius + 4, cy - radius, "left");
+    labelPill(lbl, cx + radius + 4, cy - radius, "left");
 
     // Any pass-through via points attached to this marker.
     const vias = target && Array.isArray(target.via) ? target.via : [];
@@ -2867,13 +3221,13 @@ function drawFrameAnnotations(context, width, height, overlay, camTag) {
       if (!viaPx || !Number.isFinite(viaPx[0]) || !Number.isFinite(viaPx[1])) return;
       context.save();
       context.setLineDash([5, 4]);
-      context.strokeStyle = "#4ea1ff";
+      context.strokeStyle = arm !== "b601" ? "#a78bfa" : "#4ea1ff";
       context.lineWidth = 2;
       context.beginPath();
       context.arc(viaPx[0], viaPx[1], Math.round(radius * 0.75), 0, Math.PI * 2);
       context.stroke();
       context.restore();
-      labelPill((index + 1) + String.fromCharCode(97 + viaIndex),
+      labelPill(viaPrefix + String.fromCharCode(97 + viaIndex),
         viaPx[0] + radius, viaPx[1] - radius * 0.7, "left");
     });
   });
@@ -2994,10 +3348,11 @@ const TOOL_ALLOWED_ARGS = {
   pixel_to_arm: ["u", "v", "height_m", "camera"],
   arm_to_pixel: ["x", "y", "z", "camera"],
   triangulate_pixel: ["u1", "v1", "u2", "v2"],
-  add_marker: ["u", "v", "height_m", "action", "yaw_deg", "close_width_mm", "camera", "u2", "v2"],
-  add_via: ["u", "v", "height_m", "camera"],
-  clear_markers: [],
-  move_arm: ["execute"],
+  add_marker: ["u", "v", "height_m", "action", "yaw_deg", "close_width_mm", "camera", "u2", "v2", "arm"],
+  add_via: ["u", "v", "height_m", "camera", "arm"],
+  clear_markers: ["arm"],
+  move_arm: ["execute", "arm"],
+  move_group: ["execute", "sync", "arms", "min_clearance_m", "start_lead_ms"],
   capture_view: [],
   list_library: [],
   run_library_item: ["kind", "id_or_name", "execute", "stop_on_contradicted"],
@@ -3212,6 +3567,30 @@ async function findReachableHeight(config, tip, pixel, width, tall, turn, camCtx
   return { reachable_heights_m: null, suggested_height_m: null, suggested_pixel: null };
 }
 
+function perArmReachReport(tip, b601Reach) {
+  const armsMap = state.arms || {};
+  const ids = Object.keys(armsMap);
+  if (ids.length <= 1) return null;
+  const out = {};
+  ids.forEach((aid) => {
+    const spec = armsMap[aid] || {};
+    if (spec.kind === "so101" && window.So101Model) {
+      const chk = window.So101Model.checkWorldPoint(tip, spec.base_pose);
+      out[aid] = {
+        inside_band: Boolean(chk.inside_band),
+        dist_m: round3(chk.dist_m),
+        local_m: chk.local_m.map(round3),
+      };
+    } else if (aid === "b601") {
+      out[aid] = {
+        inside_band: Boolean(b601Reach.insideBand && b601Reach.aboveFloor),
+        dist_m: round3(b601Reach.radius),
+      };
+    }
+  });
+  return out;
+}
+
 function tipReport(config, tip, height, pixel) {
   const band = reachBandFor(config, height);
   const floor = heightFloor(config);
@@ -3228,6 +3607,8 @@ function tipReport(config, tip, height, pixel) {
     above_floor: reach.aboveFloor,
   };
   if (reach.reason) report.reason = reach.reason;
+  const armsReach = perArmReachReport([Number(tip[0]), Number(tip[1]), z], reach);
+  if (armsReach) report.arms_reach = armsReach;
   return report;
 }
 
@@ -3250,10 +3631,33 @@ async function toolRig() {
   const c1 = (config.cameras && config.cameras.cam1) || config;
   const c2 = (config.cameras && config.cameras.cam2) || {};
   const activeCam = defaultCameraKey();
+  const b601Band = reachBandFor(config, height);
+  const armsSummary = {};
+  Object.keys(state.arms || {}).forEach((aid) => {
+    const spec = state.arms[aid] || {};
+    const entry = {
+      kind: spec.kind || (aid === "so101" ? "so101" : "b601"),
+      ok: Boolean(spec.ok),
+      playing: Boolean(spec.playing),
+      base_pose: Array.isArray(spec.base_pose) ? spec.base_pose.map(round3) : [0, 0, 0, 0, 0, 0],
+    };
+    if (entry.kind === "so101" && window.So101Model) {
+      const sb = window.So101Model.computeReachBand(Number(config.plane_z) + height, spec.base_pose);
+      entry.reach_band_m = sb ? { inner: round3(sb.inner), outer: round3(sb.outer) } : null;
+      entry.max_reach_m = window.So101Model.MAX_REACH_M;
+    } else if (aid === "b601") {
+      entry.reach_band_m = b601Band;
+      entry.max_reach_m = 0.75;
+    }
+    armsSummary[aid] = entry;
+  });
   return {
     ok: true,
     active_camera: activeCam,
     mode: activeCam === "cam2" ? state.cam2Mode : state.cam1Mode,
+    multi_arm: Object.keys(armsSummary).length > 1,
+    active_arm: state.activeArm,
+    arms: armsSummary,
     image_size: (activeCam === "cam2" && c2.calibration ? c2.calibration.image_size : config.calibration.image_size),
     K: config.calibration.K,
     dist: config.calibration.dist,
@@ -3264,8 +3668,9 @@ async function toolRig() {
       : Number(config.hover_m)),
     height_floor_m: round3(heightFloor(config)),
     badge_height_m: round3(height),
-    reach_band_m: reachBandFor(config, height),
+    reach_band_m: b601Band,
     markers: markersOverlay.count,
+    markers_by_arm: markersOverlay.armCounts(),
     vias: markersOverlay.viaCount,
     base_tags: Array.isArray(config.markers) ? config.markers : (config.marker ? [config.marker] : []),
     cameras: {
@@ -3426,7 +3831,8 @@ async function toolAddMarker(args) {
   if (markersOverlay.count >= limit) {
     return { ok: false, error: "at most " + limit + " markers; clear them first" };
   }
-  const meta = {};
+  const armId = args.arm ? normalizeArmId(args.arm) : "b601";
+  const meta = { arm: armId };
   if (args.action !== undefined && args.action !== null && args.action !== "") {
     const act = String(args.action).trim().toLowerCase();
     const allowed = ["grasp", "release", "press", "slide_to", "hover", "keep"];
@@ -3465,7 +3871,7 @@ async function toolAddMarker(args) {
       c2.calibration, c2.T, Number(args.u2), Number(args.v2), c2.width, c2.height, c2.turn,
       config.plane_z
     );
-    const floor = heightFloor(config);
+    const floor = armId === "b601" ? heightFloor(config) : 0.005;
     const hasExplicitH = args.height_m !== undefined && args.height_m !== null && args.height_m !== "";
     usedHeight = hasExplicitH ? Math.max(floor, heightFrom(args)) : Math.max(floor, triInfo.height_m);
     tip = [triInfo.tip[0], triInfo.tip[1], Number(config.plane_z) + usedHeight];
@@ -3488,10 +3894,16 @@ async function toolAddMarker(args) {
       count: markersOverlay.count };
   }
   const report = tipReport(config, placed.marker.target.tip, usedHeight, { u: u, v: v });
-  await attachReachDiagnostics(report, config, placed.marker.target.tip,
-    { u: u, v: v }, diagCtx.width, diagCtx.height, diagCtx.turn, diagCtx);
+  if (armId === "b601") {
+    await attachReachDiagnostics(report, config, placed.marker.target.tip,
+      { u: u, v: v }, diagCtx.width, diagCtx.height, diagCtx.turn, diagCtx);
+  }
+  report.arm = armId;
+  report.label = placed.label || String(placed.index);
+  report.arm_index = placed.armIndex || placed.index;
   report.index = placed.index;
   report.count = markersOverlay.count;
+  report.markers_by_arm = markersOverlay.armCounts();
   report.camera = camKey;
   if (triInfo) {
     report.skew_mm = round3(triInfo.skew_mm);
@@ -3501,6 +3913,7 @@ async function toolAddMarker(args) {
   if (meta.yaw_deg !== undefined) report.yaw_deg = round3(meta.yaw_deg);
   if (meta.close_width_mm !== undefined) report.close_width_mm = round3(meta.close_width_mm);
   RebotTrace.trace("marker_solved", {
+    arm: armId,
     camera: camKey,
     u: round3(u), v: round3(v),
     height_m: report.height_m, tip_m: report.tip_m,
@@ -3513,12 +3926,13 @@ async function toolAddMarker(args) {
   });
   markersOverlay.redraw();
   const extraLabel = [
+    state.multiArm || armId !== "b601" ? armId : null,
     camKey !== "cam1" ? camKey : null,
     meta.action ? meta.action : null,
     meta.yaw_deg !== undefined ? ("yaw=" + Math.round(meta.yaw_deg) + "°") : null,
     meta.close_width_mm !== undefined ? ("width=" + round3(meta.close_width_mm) + "mm") : null,
   ].filter(Boolean).join(" · ");
-  pushChat("meta", "marker " + placed.index + " pinned at ("
+  pushChat("meta", "marker " + (placed.label || placed.index) + " pinned at ("
     + round3(u) + ", " + round3(v) + ")" + (extraLabel ? " · " + extraLabel : ""));
   return report;
 }
@@ -3533,24 +3947,30 @@ async function toolAddVia(args) {
     return { ok: false, error: "place a marker first: vias attach to the last marker",
       count: 0 };
   }
+  const armId = args.arm ? normalizeArmId(args.arm) : "";
   const height = heightFrom(args);
   ensureMarkersMode();
   const located = window.BrowserLocate.tipTarget(ctx.calibration, ctx.T,
     u, v, ctx.config.plane_z, height, ctx.width, ctx.height, ctx.turn);
-  const placed = markersOverlay.addViaTip(located.tip, camKey === "cam1" ? [u, v] : null);
+  const placed = markersOverlay.addViaTip(located.tip, camKey === "cam1" ? [u, v] : null, armId || undefined);
   if (!placed || !placed.ok) {
     return { ok: false, error: (placed && placed.error) || "the via was refused",
       count: markersOverlay.count };
   }
   const viaTip = placed.marker.target.via[placed.via - 1];
   const report = tipReport(ctx.config, viaTip, height, { u: u, v: v });
-  await attachReachDiagnostics(report, ctx.config, viaTip,
-    { u: u, v: v }, ctx.width, ctx.height, ctx.turn, ctx);
+  if ((placed.arm || "b601") === "b601") {
+    await attachReachDiagnostics(report, ctx.config, viaTip,
+      { u: u, v: v }, ctx.width, ctx.height, ctx.turn, ctx);
+  }
+  report.arm = placed.arm || "b601";
+  report.label = placed.label || String(placed.index);
   report.index = placed.index;
   report.via = placed.via;
   report.count = markersOverlay.count;
   report.camera = camKey;
   RebotTrace.trace("via_solved", {
+    arm: report.arm,
     camera: camKey,
     u: round3(u), v: round3(v),
     height_m: report.height_m, tip_m: report.tip_m,
@@ -3559,7 +3979,7 @@ async function toolAddVia(args) {
     inside_band: report.inside_band, above_floor: report.above_floor,
   });
   markersOverlay.redraw();
-  pushChat("meta", "via " + placed.via + " to reach marker " + placed.index
+  pushChat("meta", "via " + placed.via + " to reach " + (placed.label || ("marker " + placed.index))
     + " pinned at (" + round3(u) + ", " + round3(v) + ")" + (camKey !== "cam1" ? " · " + camKey : ""));
   return report;
 }
@@ -3577,9 +3997,10 @@ async function toolMoveArm(args) {
     };
   }
   const execute = args.execute === true;
-  const result = await runSequence(execute);
+  const armOpt = args.arm ? normalizeArmId(args.arm) : "";
+  const result = await runSequence(execute, armOpt ? { arm: armOpt } : undefined);
   if (!result.ok) {
-    const out = { ok: false, error: result.error || "the plan failed", markers: result.markers };
+    const out = { ok: false, arm: result.arm || armOpt || "b601", error: result.error || "the plan failed", markers: result.markers };
     if (result.adjusted) {
       out.adjusted = true;
       out.advice = result.advice || null;
@@ -3596,6 +4017,7 @@ async function toolMoveArm(args) {
   const summary = result.summary || {};
   const out = {
     ok: true,
+    arm: result.arm || armOpt || "b601",
     executed: Boolean(result.executed),
     plan_id: result.planId || null,
     markers: result.markers,
@@ -3614,7 +4036,55 @@ async function toolMoveArm(args) {
   return out;
 }
 
-// One wrapper covers all eight tools: the page executes them, so the server
+async function toolMoveGroup(args) {
+  if (!args || typeof args.execute !== "boolean") {
+    return {
+      ok: false,
+      error: "execute must be a boolean (true or false), got "
+        + JSON.stringify(args ? args.execute : undefined),
+      markers: markersOverlay.count,
+    };
+  }
+  const execute = args.execute === true;
+  const syncMode = (args.sync === "rendezvous" || args.sync === "simultaneous")
+    ? args.sync : state.syncMode;
+  const result = await runSequenceGroup(execute, {
+    sync: syncMode,
+    arms: Array.isArray(args.arms) ? args.arms : undefined,
+    min_clearance_m: args.min_clearance_m,
+    start_lead_ms: args.start_lead_ms,
+  });
+  if (!result.ok) {
+    const out = {
+      ok: false,
+      sync: result.sync,
+      arms: result.arms,
+      counts: result.counts,
+      error: result.error || "group plan/execute failed",
+    };
+    if (result.inter_arm) out.inter_arm = result.inter_arm;
+    if (result.rendezvous_states) out.rendezvous_states = result.rendezvous_states;
+    return out;
+  }
+  const out = {
+    ok: true,
+    executed: Boolean(result.executed),
+    group_id: result.groupId || null,
+    sync: result.sync,
+    arms: result.arms,
+    counts: result.counts,
+    plans: result.plans || {},
+    summaries: result.summaries || {},
+    inter_arm: result.inter_arm || null,
+    note: result.note || "",
+  };
+  if (result.rendezvous_states) out.rendezvous_states = result.rendezvous_states;
+  if (result.start_at_ms) out.start_at_ms = result.start_at_ms;
+  if (result.executed && result.effect) out.effect = result.effect;
+  return out;
+}
+
+// One wrapper covers all tools: the page executes them, so the server
 // never sees a tool result -- the trace is the only record of what ran (§4.4).
 async function runTool(name, args) {
   const started = performance.now();
@@ -3644,7 +4114,8 @@ async function runToolWithPolicy(name, args) {
   const policy = window.RebotChatContext
     ? window.RebotChatContext.evaluateExecutionPolicy(name, args, CHAT.execMode)
     : { action: "allow", isPhysical: false };
-  const execFn = name === "move_arm" ? toolMoveArm : toolRunLibraryItem;
+  const execFn = name === "move_arm" ? toolMoveArm
+    : (name === "move_group" ? toolMoveGroup : toolRunLibraryItem);
   if (policy.action === "dry_block") {
     const dryRes = await execFn(Object.assign({}, args, { execute: false }));
     pushChat("meta", "dry-run lock blocked physical execution of " + name + " (previewed only)");
@@ -3663,11 +4134,22 @@ async function runToolWithPolicy(name, args) {
     const summaryParts = [];
     if (name === "move_arm") {
       const s = dryRes.summary || {};
+      if (dryRes.arm && state.multiArm) summaryParts.push(dryRes.arm.toUpperCase());
       summaryParts.push((dryRes.markers || 0) + " marker(s)");
       if (Number.isFinite(s.duration_s) && s.duration_s > 0) summaryParts.push(s.duration_s.toFixed(1) + "s");
       if (Number.isFinite(s.worst_ik_m)) summaryParts.push("IK " + (s.worst_ik_m * 1000).toFixed(1) + "mm");
-      if (Number.isFinite(s.peak_tau_nm)) summaryParts.push("peak " + s.peak_tau_nm.toFixed(2) + " N·m");
+      if (Number.isFinite(s.peak_tau_nm) && s.peak_tau_nm > 0) summaryParts.push("peak " + s.peak_tau_nm.toFixed(2) + " N·m");
       if (dryRes.plan_id) summaryParts.push("plan " + dryRes.plan_id);
+    } else if (name === "move_group") {
+      summaryParts.push((dryRes.arms || []).map((a) => a.toUpperCase()).join(" + "));
+      summaryParts.push("sync=" + (dryRes.sync || "simultaneous"));
+      const durs = Object.values(dryRes.summaries || {}).map((s) => Number((s && s.duration_s) || 0));
+      const maxDur = Math.max(0, ...durs);
+      if (maxDur > 0) summaryParts.push(maxDur.toFixed(1) + "s");
+      if (dryRes.inter_arm && Number.isFinite(Number(dryRes.inter_arm.min_clearance_m))) {
+        summaryParts.push("clearance " + (Number(dryRes.inter_arm.min_clearance_m) * 1000).toFixed(1) + " mm");
+      }
+      if (dryRes.group_id) summaryParts.push("group " + dryRes.group_id);
     } else {
       summaryParts.push((args.kind || "item") + " '" + (args.id_or_name || "") + "'");
       if (dryRes.note) summaryParts.push(String(dryRes.note));
@@ -3704,10 +4186,13 @@ async function runToolDispatch(name, args) {
     case "triangulate_pixel": return toolTriangulatePixel(args);
     case "add_marker": return toolAddMarker(args);
     case "add_via": return toolAddVia(args);
-    case "clear_markers":
-      markersOverlay.clear();
-      return { ok: true, count: 0 };
+    case "clear_markers": {
+      const armId = args && args.arm ? normalizeArmId(args.arm) : "";
+      markersOverlay.clear(armId || undefined);
+      return { ok: true, cleared: armId || "all", count: markersOverlay.count, markers_by_arm: markersOverlay.armCounts() };
+    }
     case "move_arm": return runToolWithPolicy("move_arm", args);
+    case "move_group": return runToolWithPolicy("move_group", args);
     case "capture_view":
       return { ok: true, note: "fresh camera frame(s) arrive in the next user message" };
     case "list_library": return toolListLibrary();
@@ -4228,7 +4713,7 @@ async function runAgent() {
           ? window.RebotChatContext.classifyToolOutcome(toolName, result, args)
           : {
             ok: result.ok !== false,
-            isExecution: toolName === "move_arm" && args && args.execute === true && result.adjusted !== true,
+            isExecution: (toolName === "move_arm" || toolName === "move_group") && args && args.execute === true && result.adjusted !== true,
           };
         if (outcome.isExecution) {
           if (outcome.ok) {
@@ -5039,8 +5524,54 @@ if (connect2InlineButton) {
 if (fitCam1Button) fitCam1Button.addEventListener("click", () => fitCamRig("cam1"));
 fitCam2Button.addEventListener("click", () => fitCamRig("cam2"));
 initSidebarResizer();
-moveButton.addEventListener("click", () => { runSequence(true); });
-undoButton.addEventListener("click", () => { runSequence(true, { reverse: true }); });
+moveButton.addEventListener("click", () => {
+  const activeArms = markersOverlay.activeArms || [];
+  if (activeArms.length >= 2) {
+    runSequenceGroup(true, { sync: state.syncMode });
+  } else {
+    runSequence(true, activeArms.length === 1 ? { arm: activeArms[0] } : undefined);
+  }
+});
+undoButton.addEventListener("click", () => {
+  const activeArms = markersOverlay.activeArms || [];
+  runSequence(true, Object.assign({ reverse: true }, activeArms.length === 1 ? { arm: activeArms[0] } : {}));
+});
+if (armSeg) {
+  armSeg.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-arm]");
+    if (!btn || state.busy) return;
+    const aid = normalizeArmId(btn.dataset.arm);
+    state.activeArm = aid;
+    markersOverlay.setActiveArm(aid);
+    renderArmSeg();
+    status("active arm for taps: " + (aid === "so101" ? "SO-101" : aid.toUpperCase()), "good");
+  });
+}
+if (syncModeButton) {
+  syncModeButton.addEventListener("click", () => {
+    if (state.busy) return;
+    state.syncMode = state.syncMode === "simultaneous" ? "rendezvous" : "simultaneous";
+    renderAction();
+    status("multi-arm sync mode: " + state.syncMode, "good");
+  });
+}
+if (stopAllButton) {
+  stopAllButton.addEventListener("click", async () => {
+    status("sending emergency /stop to all arms…", "bad");
+    try {
+      const resp = await api("/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ arm: "all" }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      status(resp.ok && data.ok !== false ? "emergency stop acknowledged" : ("stop error: " + (data.error || resp.status)),
+        resp.ok && data.ok !== false ? "warn" : "bad");
+    } catch (err) {
+      status("stop request failed: " + err.message, "bad");
+    }
+  });
+}
 layoutSeg.addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-layout]");
   if (!btn) return;
@@ -5149,6 +5680,9 @@ const fusedView = window.FusedView ? window.FusedView.create({
   getHeight: () => heightControl.height,
   getToolAxis: () => currentToolAxis(),
   getArmJoints: () => state.armPoseQ,
+  getArms: () => state.arms,
+  getArmPoses: () => state.armPoses,
+  getInterArmReport: () => state.interArmReport,
   onPick: async (picked) => {
     if (!picked || !Array.isArray(picked.tip)) return;
     let tip = picked.tip.slice(0, 3);
@@ -5163,18 +5697,23 @@ const fusedView = window.FusedView ? window.FusedView.create({
     }
     if (state.tapMode === "markers") {
       if (markersOverlay.viaMode) markersOverlay.addViaTip(tip);
-      else markersOverlay.addTip(tip, { camera: "fused" });
-      if (objNote) status("pinned marker from 3D object" + objNote, "good");
+      else markersOverlay.addTip(tip, { camera: "fused", arm: state.activeArm });
+      if (objNote) status("pinned marker (" + state.activeArm + ") from 3D object" + objNote, "good");
       return;
     }
     try {
+      const reqBody = {
+        targets: [{ tip: tip, action: "hover" }],
+        options: gripperPlanOptions(),
+      };
+      if (state.activeArm && state.activeArm !== "b601") {
+        reqBody.arm = state.activeArm;
+        reqBody.frame = "world";
+      }
       const resp = await api("/sequence", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          targets: [{ tip: tip, action: "hover" }],
-          options: gripperPlanOptions(),
-        }),
+        body: JSON.stringify(reqBody),
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok || !data.ok) throw new Error(data.error || ("plan failed: " + resp.status));
@@ -5280,11 +5819,22 @@ fusedResetBtn.addEventListener("click", () => {
 async function posePollLoop() {
   if (isFusedVisible() && document.visibilityState === "visible") {
     try {
-      const resp = await api("/pose");
+      const resp = await api(state.multiArm ? "/pose?arm=all" : "/pose");
       if (resp.ok) {
         const data = await resp.json();
         const q = data && data.pose && Array.isArray(data.pose.q) ? data.pose.q : null;
         if (q && q.length >= 6) state.armPoseQ = q.slice(0, 7);
+        if (data && data.arms && typeof data.arms === "object") {
+          Object.keys(data.arms).forEach((aid) => {
+            const entry = data.arms[aid];
+            const aq = entry && entry.ok && entry.pose && Array.isArray(entry.pose.q)
+              ? entry.pose.q : null;
+            if (aq && aq.length >= 5) {
+              state.armPoses[aid] = aq.slice(0, 7);
+              if (aid === "b601" && aq.length >= 6) state.armPoseQ = aq.slice(0, 7);
+            }
+          });
+        }
       }
     } catch (_err) {
       // Edge/planner offline; keep last pose or omit arm rendering cleanly.

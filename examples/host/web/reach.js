@@ -71,6 +71,7 @@
       : () => (options.cameraKey || "cam1");
     const trackWhenHidden = Boolean(options.trackWhenHidden);
     const onPose = typeof options.onPose === "function" ? options.onPose : function () {};
+    const getArms = typeof options.getArms === "function" ? options.getArms : null;
     const isFixed = () => mode() === "fixed";
     const context = canvas.getContext("2d");
     const useEkf = POSE_FILTER !== "tag" && Boolean(window.RebotEkf);
@@ -81,6 +82,8 @@
     let config = null;              // /reach.json
     let band = null;                // computed annulus, cached by flange height + orientation
     let bandKey = "";
+    let extraArms = null;
+    let so101BandCache = {};
     let heightM = null;             // page override of hover_m, metres above the worktop
     let toolAxis = null;            // page override of tool_axis ("current" | "x+")
     let heightTimer = 0;            // coalesces band recomputes during a height drag
@@ -92,6 +95,15 @@
     let liveTagId = null;
     let liveTagMode = "";
     let liveAt = 0;
+
+    function resolvedArms() {
+      if (extraArms && typeof extraArms === "object") return extraArms;
+      if (getArms) {
+        const res = getArms();
+        if (res && typeof res === "object") return res;
+      }
+      return null;
+    }
 
     function camConfig() {
       if (!config) return null;
@@ -435,6 +447,51 @@
         context.arc(base.u, base.v, 4, 0, Math.PI * 2);
         context.fillStyle = "rgba(" + (nom ? COLOR : COLOR_EXT) + ", 0.95)";
         context.fill();
+      }
+
+      // Secondary SO-101 arm reach envelope(s) in translucent cyan so the
+      // handover overlap zone with B601 is immediately visible on both views.
+      const armsMap = resolvedArms();
+      if (armsMap && window.So101Model) {
+        const COLOR_SO101 = "56, 189, 248";
+        Object.keys(armsMap).forEach((armId) => {
+          const spec = armsMap[armId];
+          if (!spec || spec.kind !== "so101") return;
+          const bp = window.So101Model.parseBasePose(spec.base_pose);
+          const ck = armId + "|" + band.tipHeight.toFixed(3) + "|" + bp.map((v) => v.toFixed(3)).join(",");
+          if (!Object.prototype.hasOwnProperty.call(so101BandCache, ck)) {
+            so101BandCache[ck] = window.So101Model.computeReachBand(band.tipHeight, bp);
+          }
+          const sBand = so101BandCache[ck];
+          if (!sBand) return;
+          const sMin = sBand.sector[0];
+          const sMax = sBand.sector[1];
+          const sampleArmRing = (radius) => {
+            const pts = [];
+            for (let i = 0; i <= 72; i += 1) {
+              const a = sMin + ((sMax - sMin) * i) / 72;
+              const worldPt = window.So101Model.transformArmToWorld(
+                [radius * Math.cos(a), radius * Math.sin(a), sBand.localZ], bp
+              );
+              const p = toCanvas(projectToFrame(camera, pose, worldPt), box);
+              if (p) pts.push(p);
+            }
+            return pts;
+          };
+          const sOuter = sampleArmRing(sBand.outer);
+          const sInner = sampleArmRing(sBand.inner);
+          fillAnnulus(sOuter, sInner, COLOR_SO101, 0.14);
+          strokeRing(sOuter, COLOR_SO101);
+          strokeRing(sInner, COLOR_SO101);
+          const sBaseWorld = window.So101Model.transformArmToWorld([0, 0, sBand.localZ], bp);
+          const sBase = toCanvas(projectToFrame(camera, pose, sBaseWorld), box);
+          if (sBase) {
+            context.beginPath();
+            context.arc(sBase.u, sBase.v, 4, 0, Math.PI * 2);
+            context.fillStyle = "rgba(" + COLOR_SO101 + ", 0.95)";
+            context.fill();
+          }
+        });
       }
 
       // A two-line legend in the top-left of the *video*, not of the letterbox.
@@ -1030,6 +1087,11 @@
       projectPointLoaded: projectPointLoaded,
       setHeight: setHeight,
       setToolAxis: setToolAxis,
+      setArms: function (armsMap) {
+        extraArms = armsMap || null;
+        so101BandCache = {};
+        if (visible) apply();
+      },
       get height() { return heightM; },
       get toolAxis() { return effectiveToolAxis(); },
       get visible() { return visible; },
