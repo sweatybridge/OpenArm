@@ -442,6 +442,10 @@
     const getHeight = options.getHeight || (() => 0.04);
     const getToolAxis = options.getToolAxis || (() => "current");
     const getArmJoints = options.getArmJoints || (() => null);
+    const getArms = typeof options.getArms === "function" ? options.getArms : (() => null);
+    const getArmPoses = typeof options.getArmPoses === "function" ? options.getArmPoses : (() => null);
+    const getInterArmReport = typeof options.getInterArmReport === "function"
+      ? options.getInterArmReport : (() => null);
     const token = typeof options.token === "function" ? options.token : (() => "");
     const onCadStatus = typeof options.onCadStatus === "function" ? options.onCadStatus : function () {};
     const onPick = typeof options.onPick === "function" ? options.onPick : null;
@@ -458,8 +462,35 @@
     let hoverPoint = null;
     let bandCacheKey = "";
     let bandCache = null;
+    let so101BandCache = {};
 
     const STANDBY_Q = [0, 2.02, 0.52, 1.5, 0, 0, 2.0];
+    const SO101_STANDBY_Q = [0.0, -0.35, 0.65, 0.75, 0.0, 0.2];
+
+    function activeBounds() {
+      const b = { xMin: BOUNDS.xMin, xMax: BOUNDS.xMax, yMin: BOUNDS.yMin, yMax: BOUNDS.yMax };
+      const armsMap = getArms();
+      if (armsMap && typeof armsMap === "object") {
+        Object.keys(armsMap).forEach((aid) => {
+          if (aid === "b601") return;
+          const spec = armsMap[aid];
+          const bp = spec && Array.isArray(spec.base_pose) && spec.base_pose.length >= 2
+            ? spec.base_pose : null;
+          if (!bp) return;
+          const bx = Number(bp[0]), by = Number(bp[1]);
+          if (Number.isFinite(bx)) {
+            if (bx + 0.25 > b.xMax) b.xMax = Math.ceil((bx + 0.25) * 10) / 10;
+            if (bx - 0.25 < b.xMin) b.xMin = Math.floor((bx - 0.25) * 10) / 10;
+          }
+          if (Number.isFinite(by)) {
+            if (by + 0.30 > b.yMax) b.yMax = Math.ceil((by + 0.30) * 10) / 10;
+            if (by - 0.30 < b.yMin) b.yMin = Math.floor((by - 0.30) * 10) / 10;
+          }
+        });
+      }
+      return b;
+    }
+
     const cadRenderer = (typeof window !== "undefined" && window.CadRenderer)
       ? window.CadRenderer.create({
         token: token,
@@ -542,15 +573,17 @@
         try {
           sc.ctx.drawImage(cam.video, 0, 0, sw, sh);
           const pixels = sc.ctx.getImageData(0, 0, sw, sh).data;
+          const curBounds = activeBounds();
           const lutKey = [
             poseSignature(cam.T), vw, vh, sw, sh,
             Number.isFinite(Number(cam.turn)) ? cam.turn : "u",
             planeZ.toFixed(4),
             cam.calibration.fingerprint || "",
+            curBounds.xMin, curBounds.xMax, curBounds.yMin, curBounds.yMax,
           ].join("|");
           if (sc.lutKey !== lutKey || !sc.lut) {
             sc.lut = buildTableLut(
-              cam.calibration, cam.T, vw, vh, sw, sh, cam.turn, planeZ, BOUNDS
+              cam.calibration, cam.T, vw, vh, sw, sh, cam.turn, planeZ, curBounds
             );
             sc.lutKey = lutKey;
           }
@@ -646,7 +679,8 @@
           unproject: (sx, sy, z) => unprojectOrbitToPlane(cam, sx, sy, z),
         };
       }
-      const view = makeTopDownView(BOUNDS, topPan, topZoom, size.width, size.height);
+      const curBounds = activeBounds();
+      const view = makeTopDownView(curBounds, topPan, topZoom, size.width, size.height);
       return {
         mode: "topdown",
         view: view,
@@ -656,9 +690,10 @@
     }
 
     function drawTablePlane(proj, planeZ) {
+      const b = activeBounds();
       if (proj.mode === "topdown") {
-        const tl = proj.project([BOUNDS.xMax, BOUNDS.yMax, planeZ]);
-        const br = proj.project([BOUNDS.xMin, BOUNDS.yMin, planeZ]);
+        const tl = proj.project([b.xMax, b.yMax, planeZ]);
+        const br = proj.project([b.xMin, b.yMin, planeZ]);
         ctx.imageSmoothingEnabled = true;
         ctx.drawImage(tableCanvas, tl.x, tl.y, br.x - tl.x, br.y - tl.y);
         return;
@@ -666,17 +701,17 @@
       // 3D mode: 10x8 subdivided perspective-correct textured mesh.
       const nx = 8;
       const ny = 10;
-      const spanX = BOUNDS.xMax - BOUNDS.xMin;
-      const spanY = BOUNDS.yMax - BOUNDS.yMin;
+      const spanX = b.xMax - b.xMin;
+      const spanY = b.yMax - b.yMin;
       const grid = [];
       for (let ix = 0; ix <= nx; ix += 1) {
         const row = [];
         const fx = ix / nx;
-        const wx = BOUNDS.xMax - fx * spanX;
+        const wx = b.xMax - fx * spanX;
         const vTex = fx * TEX_H;
         for (let iy = 0; iy <= ny; iy += 1) {
           const fy = iy / ny;
-          const wy = BOUNDS.yMax - fy * spanY;
+          const wy = b.yMax - fy * spanY;
           const uTex = fy * TEX_W;
           const sp = proj.project([wx, wy, planeZ]);
           row.push(sp ? { x: sp.x, y: sp.y, u: uTex, v: vTex } : null);
@@ -686,13 +721,13 @@
       for (let ix = 0; ix < nx; ix += 1) {
         for (let iy = 0; iy < ny; iy += 1) {
           const a = grid[ix][iy];
-          const b = grid[ix][iy + 1];
+          const bPt = grid[ix][iy + 1];
           const c = grid[ix + 1][iy + 1];
           const d = grid[ix + 1][iy];
-          if (!a || !b || !c || !d) continue;
+          if (!a || !bPt || !c || !d) continue;
           drawTexturedTriangle(ctx, tableCanvas,
-            a.x, a.y, b.x, b.y, c.x, c.y,
-            a.u, a.v, b.u, b.v, c.u, c.v);
+            a.x, a.y, bPt.x, bPt.y, c.x, c.y,
+            a.u, a.v, bPt.u, bPt.v, c.u, c.v);
           drawTexturedTriangle(ctx, tableCanvas,
             a.x, a.y, c.x, c.y, d.x, d.y,
             a.u, a.v, c.u, c.v, d.u, d.v);
@@ -716,24 +751,27 @@
     }
 
     function drawGridAndAxes(proj, planeZ) {
+      const b = activeBounds();
       // 10 cm metric grid on the worktop plane.
-      for (let x = -0.1; x <= 0.651; x = Math.round((x + 0.1) * 100) / 100) {
+      const xStart = Math.ceil(b.xMin * 10) / 10;
+      const yStart = Math.ceil(b.yMin * 10) / 10;
+      for (let x = xStart; x <= b.xMax + 0.001; x = Math.round((x + 0.1) * 100) / 100) {
         const major = Math.abs(x) < 1e-6;
-        drawLine3D(proj, [x, BOUNDS.yMin, planeZ], [x, BOUNDS.yMax, planeZ],
+        drawLine3D(proj, [x, b.yMin, planeZ], [x, b.yMax, planeZ],
           major ? "rgba(255,255,255,0.28)" : "rgba(255,255,255,0.11)",
           major ? 1.4 : 1);
       }
-      for (let y = -0.5; y <= 0.501; y = Math.round((y + 0.1) * 100) / 100) {
+      for (let y = yStart; y <= b.yMax + 0.001; y = Math.round((y + 0.1) * 100) / 100) {
         const major = Math.abs(y) < 1e-6;
-        drawLine3D(proj, [BOUNDS.xMin, y, planeZ], [BOUNDS.xMax, y, planeZ],
+        drawLine3D(proj, [b.xMin, y, planeZ], [b.xMax, y, planeZ],
           major ? "rgba(255,255,255,0.28)" : "rgba(255,255,255,0.11)",
           major ? 1.4 : 1);
       }
       // Subtle table border.
-      const c0 = [BOUNDS.xMin, BOUNDS.yMin, planeZ];
-      const c1 = [BOUNDS.xMax, BOUNDS.yMin, planeZ];
-      const c2 = [BOUNDS.xMax, BOUNDS.yMax, planeZ];
-      const c3 = [BOUNDS.xMin, BOUNDS.yMax, planeZ];
+      const c0 = [b.xMin, b.yMin, planeZ];
+      const c1 = [b.xMax, b.yMin, planeZ];
+      const c2 = [b.xMax, b.yMax, planeZ];
+      const c3 = [b.xMin, b.yMax, planeZ];
       drawLine3D(proj, c0, c1, "rgba(148,163,184,0.35)", 1.2);
       drawLine3D(proj, c1, c2, "rgba(148,163,184,0.35)", 1.2);
       drawLine3D(proj, c2, c3, "rgba(148,163,184,0.35)", 1.2);
@@ -742,7 +780,7 @@
       // Metric ticks along +X axis.
       ctx.font = "500 10.5px ui-monospace, SFMono-Regular, Consolas, monospace";
       ctx.fillStyle = "rgba(203, 213, 225, 0.72)";
-      for (let r = 0.2; r <= 0.61; r = Math.round((r + 0.2) * 10) / 10) {
+      for (let r = 0.2; r <= b.xMax + 0.01; r = Math.round((r + 0.2) * 10) / 10) {
         const sp = proj.project([r, 0, planeZ]);
         if (sp) ctx.fillText(Math.round(r * 100) + " cm", sp.x + 4, sp.y - 3);
       }
@@ -1031,6 +1069,38 @@
       if (nom && band.inner < nom.inner - 0.005) {
         strokePoly(sampleArc(band.inner, z), "rgba(240, 180, 41, 0.72)", [4, 4]);
       }
+
+      // Draw secondary SO-101 reach envelope(s) in cyan so handover overlap is clear.
+      const armsMap = getArms();
+      if (armsMap && window.So101Model) {
+        Object.keys(armsMap).forEach((armId) => {
+          const spec = armsMap[armId];
+          if (!spec || spec.kind !== "so101") return;
+          const bp = window.So101Model.parseBasePose(spec.base_pose);
+          const ck = armId + "|" + z.toFixed(3) + "|" + bp.map((v) => v.toFixed(3)).join(",");
+          if (!Object.prototype.hasOwnProperty.call(so101BandCache, ck)) {
+            so101BandCache[ck] = window.So101Model.computeReachBand(z, bp);
+          }
+          const sBand = so101BandCache[ck];
+          if (!sBand) return;
+          const sMin = sBand.sector[0];
+          const sMax = sBand.sector[1];
+          const sampleArmArc = (radius) => {
+            const pts = [];
+            for (let i = 0; i <= 72; i += 1) {
+              const a = sMin + ((sMax - sMin) * i) / 72;
+              const worldPt = window.So101Model.transformArmToWorld(
+                [radius * Math.cos(a), radius * Math.sin(a), sBand.localZ], bp
+              );
+              const sp = proj.project(worldPt);
+              if (sp) pts.push(sp);
+            }
+            return pts;
+          };
+          strokePoly(sampleArmArc(sBand.outer), "rgba(56, 189, 248, 0.85)", [6, 4]);
+          strokePoly(sampleArmArc(sBand.inner), "rgba(56, 189, 248, 0.70)", [4, 4]);
+        });
+      }
     }
 
     function drawCameraFrustums(proj, cams, planeZ) {
@@ -1196,27 +1266,149 @@
       drawRobotArmUrdf(proj, q, planeZ, isLive);
     }
 
+    function drawSecondaryArms(proj, planeZ) {
+      const armsMap = getArms();
+      if (!armsMap || typeof armsMap !== "object" || !window.So101Model) return;
+      const posesMap = getArmPoses() || {};
+      Object.keys(armsMap).forEach((armId) => {
+        if (armId === "b601") return;
+        const spec = armsMap[armId];
+        if (!spec || spec.kind !== "so101") return;
+        const bp = window.So101Model.parseBasePose(spec.base_pose);
+        const liveQ = Array.isArray(posesMap[armId]) && posesMap[armId].length >= 5
+          ? posesMap[armId] : null;
+        const q = liveQ || SO101_STANDBY_Q;
+        const isLive = Boolean(liveQ);
+
+        // Base footprint disc + label
+        const baseCenter = [bp[0], bp[1], planeZ + 0.002];
+        const disc = [];
+        for (let i = 0; i <= 20; i += 1) {
+          const a = (i / 20) * Math.PI * 2;
+          const sp = proj.project([bp[0] + 0.036 * Math.cos(a), bp[1] + 0.036 * Math.sin(a), planeZ + 0.002]);
+          if (sp) disc.push(sp);
+        }
+        if (disc.length > 2) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.moveTo(disc[0].x, disc[0].y);
+          for (let i = 1; i < disc.length; i += 1) ctx.lineTo(disc[i].x, disc[i].y);
+          ctx.closePath();
+          ctx.fillStyle = "rgba(30, 27, 75, 0.78)";
+          ctx.strokeStyle = "rgba(167, 139, 250, 0.85)";
+          ctx.lineWidth = 1.5;
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
+        const baseSp = proj.project(baseCenter);
+        if (baseSp) {
+          ctx.save();
+          ctx.font = "700 10px ui-monospace, SFMono-Regular, Consolas, monospace";
+          ctx.fillStyle = "#c4b5fd";
+          ctx.fillText(armId.toUpperCase(), baseSp.x + 8, baseSp.y + 4);
+          ctx.restore();
+        }
+
+        const fk = window.So101Model.forwardWorld(q.slice(0, 5), bp);
+        const pts = fk.links;
+        if (proj.mode === "3d") {
+          for (let i = 0; i < pts.length - 1; i += 1) {
+            drawLine3D(proj,
+              [pts[i][0], pts[i][1], planeZ + 0.001],
+              [pts[i + 1][0], pts[i + 1][1], planeZ + 0.001],
+              "rgba(0, 0, 0, 0.36)", 2.5);
+          }
+        }
+        const dash = isLive ? null : [4, 4];
+        for (let i = 0; i < pts.length - 1; i += 1) {
+          const w = i < 2 ? 4.0 : (i < 4 ? 3.2 : 2.4);
+          drawLine3D(proj, pts[i], pts[i + 1], "#0b1220", w + 2.0, dash);
+          drawLine3D(proj, pts[i], pts[i + 1],
+            i === pts.length - 2 ? "#38bdf8" : (isLive ? "#c4b5fd" : "#8b7fb8"), w, dash);
+        }
+        for (let i = 1; i < pts.length; i += 1) {
+          const sp = proj.project(pts[i]);
+          if (!sp) continue;
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(sp.x, sp.y, i === pts.length - 1 ? 4.2 : 3.2, 0, Math.PI * 2);
+          ctx.fillStyle = i === pts.length - 1 ? "#38bdf8" : "#ddd6fe";
+          ctx.strokeStyle = "#0f172a";
+          ctx.lineWidth = 1.3;
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
+        if (proj.mode === "3d") {
+          const tip = pts[pts.length - 1];
+          drawLine3D(proj, tip, [tip[0], tip[1], planeZ], "rgba(196, 181, 253, 0.55)", 1.2, [3, 3]);
+        }
+      });
+    }
+
     function drawMarkers(proj, targets, planeZ) {
       if (!Array.isArray(targets) || !targets.length) return;
-      // Draw sequential dashed trajectory connecting vias and markers.
-      let prev = null;
+      const armsMap = getArms();
+      const multiArm = Boolean(
+        (armsMap && Object.keys(armsMap).length > 1)
+        || targets.some((t) => t && t.arm && t.arm !== "b601")
+      );
+      const armPrefix = (arm) => (arm === "b601" ? "B" : (arm === "so101" ? "S" : arm.slice(0, 1).toUpperCase()));
+
+      // Group sequential dashed trajectories per arm so B601 and SO-101 paths never cross-link.
+      const prevByArm = {};
       targets.forEach((t) => {
         if (!t || !Array.isArray(t.tip) || t.tip.length < 3) return;
+        const arm = (t.arm || "b601").toLowerCase();
+        const pathColor = arm === "b601" ? "rgba(248, 250, 252, 0.58)" : "rgba(196, 181, 253, 0.72)";
+        let prev = prevByArm[arm] || null;
         const vias = Array.isArray(t.via) ? t.via : [];
         for (const v of vias) {
           if (prev) drawLine3D(proj, prev, v, "rgba(78, 161, 255, 0.72)", 1.6, [5, 4]);
           prev = v;
         }
-        if (prev) drawLine3D(proj, prev, t.tip, "rgba(248, 250, 252, 0.55)", 1.5, [4, 4]);
-        prev = t.tip;
+        if (prev) drawLine3D(proj, prev, t.tip, pathColor, 1.6, [4, 4]);
+        prevByArm[arm] = t.tip;
       });
 
+      // Highlight handover pairs when a B601 target and an SO-101 target sit within 5 cm.
+      if (multiArm) {
+        const bList = targets.filter((t) => t && Array.isArray(t.tip) && (t.arm || "b601") === "b601");
+        const sList = targets.filter((t) => t && Array.isArray(t.tip) && t.arm && t.arm !== "b601");
+        bList.forEach((bt) => {
+          sList.forEach((st) => {
+            const d = Math.hypot(bt.tip[0] - st.tip[0], bt.tip[1] - st.tip[1], bt.tip[2] - st.tip[2]);
+            if (d <= 0.05) {
+              const mid = [(bt.tip[0] + st.tip[0]) * 0.5, (bt.tip[1] + st.tip[1]) * 0.5, (bt.tip[2] + st.tip[2]) * 0.5];
+              const mp = proj.project(mid);
+              if (mp) {
+                ctx.save();
+                ctx.beginPath();
+                ctx.arc(mp.x, mp.y, 17, 0, Math.PI * 2);
+                ctx.strokeStyle = "rgba(250, 204, 21, 0.9)";
+                ctx.setLineDash([4, 3]);
+                ctx.lineWidth = 1.8;
+                ctx.stroke();
+                ctx.restore();
+              }
+            }
+          });
+        });
+      }
+
       // Draw each marker pin + vertical stalk down to table plane.
-      targets.forEach((t, idx) => {
+      const ordByArm = {};
+      targets.forEach((t) => {
         if (!t || !Array.isArray(t.tip) || t.tip.length < 3) return;
-        const act = t.action || ((idx + 1) % 2 === 1 ? "grasp" : "release");
-        const color = (act === "grasp" || act === "press") ? "#f0b429"
-          : (act === "release" ? "#45c98a" : "#4ea1ff");
+        const arm = (t.arm || "b601").toLowerCase();
+        ordByArm[arm] = (ordByArm[arm] || 0) + 1;
+        const ord = ordByArm[arm];
+        const pinLabel = multiArm ? (armPrefix(arm) + ord) : String(ord);
+        const act = t.action || (ord % 2 === 1 ? "grasp" : "release");
+        const color = arm !== "b601"
+          ? ((act === "grasp" || act === "press") ? "#c084fc" : (act === "release" ? "#38bdf8" : "#818cf8"))
+          : ((act === "grasp" || act === "press") ? "#f0b429" : (act === "release" ? "#45c98a" : "#4ea1ff"));
         if (proj.mode === "3d") {
           drawLine3D(proj, t.tip, [t.tip[0], t.tip[1], planeZ], color, 1.5, [2, 2]);
           const foot = proj.project([t.tip[0], t.tip[1], planeZ]);
@@ -1231,17 +1423,22 @@
         if (sp) {
           ctx.save();
           ctx.beginPath();
-          ctx.arc(sp.x, sp.y, 11, 0, Math.PI * 2);
-          ctx.fillStyle = "rgba(11, 13, 16, 0.78)";
+          if (arm !== "b601") {
+            if (ctx.roundRect) ctx.roundRect(sp.x - 11, sp.y - 11, 22, 22, 5);
+            else ctx.rect(sp.x - 11, sp.y - 11, 22, 22);
+          } else {
+            ctx.arc(sp.x, sp.y, 11, 0, Math.PI * 2);
+          }
+          ctx.fillStyle = "rgba(11, 13, 16, 0.82)";
           ctx.strokeStyle = color;
           ctx.lineWidth = 2;
           ctx.fill();
           ctx.stroke();
           ctx.fillStyle = color;
-          ctx.font = "700 11px system-ui, -apple-system, sans-serif";
+          ctx.font = "700 10.5px system-ui, -apple-system, sans-serif";
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
-          ctx.fillText(String(idx + 1), sp.x, sp.y + 0.5);
+          ctx.fillText(pinLabel, sp.x, sp.y + 0.5);
           ctx.restore();
         }
         (Array.isArray(t.via) ? t.via : []).forEach((v, vi) => {
@@ -1251,16 +1448,16 @@
           ctx.beginPath();
           ctx.arc(vp.x, vp.y, 8, 0, Math.PI * 2);
           ctx.fillStyle = "rgba(11, 13, 16, 0.78)";
-          ctx.strokeStyle = "#4ea1ff";
+          ctx.strokeStyle = arm !== "b601" ? "#a78bfa" : "#4ea1ff";
           ctx.setLineDash([3, 2]);
           ctx.lineWidth = 1.6;
           ctx.fill();
           ctx.stroke();
-          ctx.fillStyle = "#4ea1ff";
+          ctx.fillStyle = arm !== "b601" ? "#a78bfa" : "#4ea1ff";
           ctx.font = "700 9.5px system-ui, -apple-system, sans-serif";
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
-          ctx.fillText((idx + 1) + String.fromCharCode(97 + vi), vp.x, vp.y + 0.5);
+          ctx.fillText(pinLabel + String.fromCharCode(97 + vi), vp.x, vp.y + 0.5);
           ctx.restore();
         });
       });
@@ -1304,6 +1501,37 @@
       ctx.restore();
     }
 
+    function drawClearanceHud(size) {
+      const report = getInterArmReport();
+      if (!report || typeof report !== "object") return;
+      const mm = Number(report.min_clearance_m) * 1000;
+      if (!Number.isFinite(mm)) return;
+      const safe = Boolean(report.safe);
+      const text = safe
+        ? ("Inter-arm clearance: " + mm.toFixed(1) + " mm ✓")
+        : ("COLLISION @ " + Number(report.worst_t_s || 0).toFixed(2) + "s: "
+           + (report.b601_link || "b601") + " ↔ " + (report.so101_link || "so101")
+           + " (" + mm.toFixed(1) + " mm)");
+      ctx.save();
+      ctx.font = "600 11px ui-monospace, SFMono-Regular, Consolas, monospace";
+      const tw = ctx.measureText(text).width;
+      const pw = tw + 16;
+      const ph = 22;
+      const x = Math.max(10, size.width - pw - 10);
+      const y = Math.max(10, size.height - ph - 26);
+      ctx.fillStyle = safe ? "rgba(16, 42, 32, 0.88)" : "rgba(69, 18, 24, 0.92)";
+      ctx.strokeStyle = safe ? "rgba(69, 201, 138, 0.75)" : "rgba(255, 107, 107, 0.85)";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(x, y, pw, ph, 6);
+      else ctx.rect(x, y, pw, ph);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = safe ? "#86efac" : "#fca5a5";
+      ctx.fillText(text, x + 8, y + 14.5);
+      ctx.restore();
+    }
+
     function render(now) {
       rafId = 0;
       if (!active) return;
@@ -1332,9 +1560,11 @@
       drawReachBand(proj, config, height);
       drawCameraFrustums(proj, cams, planeZ);
       drawRobotArm(proj, getArmJoints(), planeZ, size);
+      drawSecondaryArms(proj, planeZ);
       drawHeightfieldLabels(proj);
       drawMarkers(proj, getMarkers(), planeZ);
       drawHoverReticle(proj, planeZ);
+      drawClearanceHud(size);
 
       // Subtle footer legend inside the fused canvas.
       const modeText = viewMode === "3d"
@@ -1403,7 +1633,7 @@
               orbit.pitch = clamp(orbit.pitch + dy * 0.008, 0.12, 1.50);
             }
           } else {
-            const view = makeTopDownView(BOUNDS, topPan, topZoom, rect.width, rect.height);
+            const view = makeTopDownView(activeBounds(), topPan, topZoom, rect.width, rect.height);
             topPan.y += dx / view.scale;
             topPan.x += dy / view.scale;
           }
@@ -1416,8 +1646,9 @@
       const z = planeZ + Number(getHeight() || 0);
       const proj = currentProjector({ width: rect.width, height: rect.height });
       const pt = proj.unproject(sx, sy, z);
-      if (pt && pt[0] >= BOUNDS.xMin && pt[0] <= BOUNDS.xMax
-          && pt[1] >= BOUNDS.yMin && pt[1] <= BOUNDS.yMax) {
+      const b = activeBounds();
+      if (pt && pt[0] >= b.xMin && pt[0] <= b.xMax
+          && pt[1] >= b.yMin && pt[1] <= b.yMax) {
         hoverPoint = pt;
         if (onHover) onHover(pt);
       } else {
@@ -1438,8 +1669,9 @@
         const z = planeZ + Number(getHeight() || 0);
         const proj = currentProjector({ width: rect.width, height: rect.height });
         const pt = proj.unproject(sx, sy, z);
-        if (pt && pt[0] >= BOUNDS.xMin && pt[0] <= BOUNDS.xMax
-            && pt[1] >= BOUNDS.yMin && pt[1] <= BOUNDS.yMax) {
+        const b = activeBounds();
+        if (pt && pt[0] >= b.xMin && pt[0] <= b.xMax
+            && pt[1] >= b.yMin && pt[1] <= b.yMax) {
           let objH = showHeightfield ? sampleHeightAt(heightfield, pt[0], pt[1]) : 0;
           if (!objH && showHeightfield && heightfield) {
             const pt0 = proj.unproject(sx, sy, planeZ);

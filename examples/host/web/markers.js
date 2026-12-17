@@ -17,8 +17,21 @@
   "use strict";
 
   const videoTools = (typeof window !== "undefined" && window.RebotVideo) || null;
-  const MAX_MARKERS = 10;
+  const MAX_MARKERS = 20;
+  const MAX_PER_ARM = 10;
   const MAX_VIAS = 5;
+
+  function normArmId(raw) {
+    const s = String(raw || "").trim().toLowerCase();
+    return s || "b601";
+  }
+
+  function armPrefix(armId) {
+    const id = normArmId(armId);
+    if (id === "b601") return "B";
+    if (id === "so101") return "S";
+    return id.slice(0, 1).toUpperCase();
+  }
 
   function reverseTargets(targets) {
     if (!Array.isArray(targets) || !targets.length) return [];
@@ -52,14 +65,60 @@
     const projectPoint = options.project || null;
     const heightAt = options.height || null;
     const locate = options.locate || null;
+    const isMultiArmMode = typeof options.isMultiArm === "function"
+      ? options.isMultiArm : function () { return false; };
 
     const markers = [];
+    let activeArm = normArmId(options.defaultArm || "b601");
     let busy = false;
     let enabled = true;
     let calibrating = false;
     let viaMode = false;            // taps attach vias to the last marker
     let generation = 0;             // invalidates a locate that a clear overtook
     let projectionTimer = 0;
+
+    function markerArm(marker) {
+      return normArmId((marker && (marker.arm || (marker.target && marker.target.arm))) || "b601");
+    }
+
+    function showArmPrefix() {
+      if (isMultiArmMode()) return true;
+      for (let i = 0; i < markers.length; i += 1) {
+        if (markerArm(markers[i]) !== "b601") return true;
+      }
+      return false;
+    }
+
+    function perArmIndexOf(markerIdx) {
+      const arm = markerArm(markers[markerIdx]);
+      let k = 0;
+      for (let i = 0; i <= markerIdx; i += 1) {
+        if (markerArm(markers[i]) === arm) k += 1;
+      }
+      return k;
+    }
+
+    function countForArm(armId) {
+      const arm = normArmId(armId);
+      let n = 0;
+      for (let i = 0; i < markers.length; i += 1) {
+        if (markerArm(markers[i]) === arm) n += 1;
+      }
+      return n;
+    }
+
+    function lastMarkerIndexForArm(armId) {
+      if (!armId) return markers.length - 1;
+      const arm = normArmId(armId);
+      for (let i = markers.length - 1; i >= 0; i -= 1) {
+        if (markerArm(markers[i]) === arm) return i;
+      }
+      return -1;
+    }
+
+    function labelFor(armId, armOrdinal) {
+      return showArmPrefix() ? (armPrefix(armId) + armOrdinal) : String(armOrdinal);
+    }
 
     function pixelOf(entry, tip) {
       if (projectPoint) {
@@ -93,44 +152,49 @@
     function render() {
       if (!container) return;
       container.innerHTML = "";
-      markers.forEach((marker, index) => {
+      const prefixed = showArmPrefix();
+      const armOrdinals = {};
+      markers.forEach((marker) => {
+        const arm = markerArm(marker);
+        armOrdinals[arm] = (armOrdinals[arm] || 0) + 1;
+        const armOrd = armOrdinals[arm];
+        const pinLabel = prefixed ? (armPrefix(arm) + armOrd) : String(armOrd);
         const pixel = projectedPixel(marker);
         const point = videoTools.screenPoint(video, stage, pixel[0], pixel[1]);
         if (!point) return;
         const pin = document.createElement("div");
         const act = (marker.target && marker.target.action)
-          || ((index + 1) % 2 === 1 ? "grasp" : "release");
+          || (armOrd % 2 === 1 ? "grasp" : "release");
         const pinTone = (act === "grasp" || act === "press") ? "half"
           : (act === "release" ? "open" : "via");
+        const armClass = arm !== "b601" ? (" arm-" + arm.replace(/[^a-z0-9_-]/g, "")) : " arm-b601";
         // Amber for grasp/press, green for release, blue for slide/hover/keep;
-        // a red outline marks a target outside the planner's reach gate.
-        pin.className = "seq-pin " + pinTone
-          + (marker.radius > 0.75 ? " far" : "")
+        // a red outline marks a B601 target outside the planner's reach gate.
+        pin.className = "seq-pin " + pinTone + armClass
+          + (arm === "b601" && marker.radius > 0.75 ? " far" : "")
           + (marker.adjusted ? " adjusted" : "");
         pin.style.left = point.x + "px";
         pin.style.top = point.y + "px";
-        pin.textContent = String(index + 1);
-        const defaultLabel = (index + 1) % 2 === 1 ? "close" : "open";
+        pin.textContent = pinLabel;
+        const defaultLabel = armOrd % 2 === 1 ? "close" : "open";
         const actLabel = (marker.target && marker.target.action) ? marker.target.action : defaultLabel;
         const yawNote = (marker.target && Number.isFinite(marker.target.yaw_deg))
           ? (" · yaw " + Math.round(marker.target.yaw_deg) + "°") : "";
-        pin.title = (index + 1) + " · " + actLabel + yawNote
+        pin.title = pinLabel + " (" + arm + ") · " + actLabel + yawNote
           + (marker.adjusted ? " · adjusted to reachable point" : "");
         container.appendChild(pin);
-        // Via pins: dashed blue, lettered after their marker (1a, 1b, ...).
-        // The arm passes through them without stopping, on the way to that
-        // marker; they never change the gripper parity.
+        // Via pins: dashed blue, lettered after their marker (1a / B1a / S1a).
         (marker.vias || []).forEach((via, viaIndex) => {
           const viaPixel = pixelOf(via, via.tip);
           const viaPoint = videoTools.screenPoint(video, stage, viaPixel[0], viaPixel[1]);
           if (!viaPoint) return;
           const viaPin = document.createElement("div");
-          viaPin.className = "seq-pin via";
+          viaPin.className = "seq-pin via" + armClass;
           viaPin.style.left = viaPoint.x + "px";
           viaPin.style.top = viaPoint.y + "px";
-          viaPin.textContent = (index + 1) + String.fromCharCode(97 + viaIndex);
+          viaPin.textContent = pinLabel + String.fromCharCode(97 + viaIndex);
           viaPin.title = "via " + String.fromCharCode(97 + viaIndex)
-            + " to reach marker " + (index + 1) + " · pass-through";
+            + " to reach " + pinLabel + " (" + arm + ") · pass-through";
           container.appendChild(viaPin);
         });
       });
@@ -144,9 +208,10 @@
       if (!enabled) return { ok: false, error: "markers are off: switch the page to markers" };
       if (calibrating) return { ok: false, error: "calibration mode is on" };
       if (busy) return { ok: false, error: "a marker is still being located" };
-      if (markers.length >= MAX_MARKERS) {
-        status("10 markers is the limit; clear one first", "warn");
-        return { ok: false, error: MAX_MARKERS + " markers is the limit" };
+      const arm = normArmId((meta && meta.arm) || activeArm);
+      if (markers.length >= MAX_MARKERS || countForArm(arm) >= MAX_PER_ARM) {
+        status(MAX_PER_ARM + " markers per arm is the limit; clear one first", "warn");
+        return { ok: false, error: MAX_PER_ARM + " markers per arm is the limit" };
       }
       if (!Array.isArray(tip) || tip.length !== 3 || !tip.every((v) => Number.isFinite(Number(v)))) {
         return { ok: false, error: "tip must be finite [x, y, z]" };
@@ -159,7 +224,7 @@
           if (p && Number.isFinite(p[0]) && Number.isFinite(p[1])) px = p;
         } catch (_err) { /* no projection in primary cam */ }
       }
-      const target = { tip: cleanTip };
+      const target = { tip: cleanTip, arm: arm };
       if (px) target.pixel = px.slice();
       if (meta && typeof meta === "object") {
         if (meta.action) target.action = String(meta.action);
@@ -172,32 +237,38 @@
       }
       const radius = Math.hypot(cleanTip[0], cleanTip[1]);
       markers.push({
+        arm: arm,
         u: px ? px[0] : NaN,
         v: px ? px[1] : NaN,
         pixel: px,
         target: target,
         radius: radius,
       });
+      const armOrd = countForArm(arm);
+      const lbl = labelFor(arm, armOrd);
       const ptStr = cleanTip.map((v) => v.toFixed(3)).join(", ");
       const actNote = target.action
         ? (" · " + target.action)
-        : (markers.length % 2 === 1 ? " · gripper will close" : " · gripper will open");
-      status("marker " + markers.length + " at tip [" + ptStr + "] m" + actNote,
-        (target.action === "press" || (!target.action && markers.length % 2 === 1) || target.action === "grasp")
+        : (armOrd % 2 === 1 ? " · gripper will close" : " · gripper will open");
+      status("marker " + lbl + " (" + arm + ") at tip [" + ptStr + "] m" + actNote,
+        (target.action === "press" || (!target.action && armOrd % 2 === 1) || target.action === "grasp")
           ? "warn" : "good");
       render();
       onChange();
-      return { ok: true, index: markers.length, marker: markers[markers.length - 1] };
+      return { ok: true, index: markers.length, arm: arm, armIndex: armOrd, label: lbl, marker: markers[markers.length - 1] };
     }
 
-    function addViaTip(tip, pixelHint) {
+    function addViaTip(tip, pixelHint, armId) {
       if (!enabled) return { ok: false, error: "markers are off: switch the page to markers" };
       if (calibrating) return { ok: false, error: "calibration mode is on" };
       if (busy) return { ok: false, error: "a marker is still being located" };
-      if (!markers.length) {
+      const ownerIdx = armId ? lastMarkerIndexForArm(armId) : lastMarkerIndexForArm(activeArm);
+      const idx = ownerIdx >= 0 ? ownerIdx : (markers.length - 1);
+      if (idx < 0) {
         return { ok: false, error: "place a marker first: vias attach to the last marker" };
       }
-      const owner = markers[markers.length - 1];
+      const owner = markers[idx];
+      const ownerArm = markerArm(owner);
       if ((owner.vias || []).length >= MAX_VIAS) {
         status(MAX_VIAS + " vias per marker is the limit", "warn");
         return { ok: false, error: MAX_VIAS + " vias per marker is the limit" };
@@ -216,17 +287,16 @@
       if (!owner.vias) owner.vias = [];
       owner.vias.push({ u: px ? px[0] : NaN, v: px ? px[1] : NaN, pixel: px, tip: cleanTip });
       owner.target.via = owner.vias.map((via) => via.tip);
+      const armOrd = perArmIndexOf(idx);
+      const lbl = labelFor(ownerArm, armOrd);
       const ptStr = cleanTip.map((v) => v.toFixed(3)).join(", ");
-      status("via " + owner.vias.length + " to reach marker " + markers.length
-        + " at tip [" + ptStr + "] m · pass-through", "good");
+      status("via " + owner.vias.length + " to reach " + lbl + " (" + ownerArm + ") at tip [" + ptStr + "] m · pass-through", "good");
       render();
       onChange();
-      return { ok: true, index: markers.length, via: owner.vias.length, marker: owner };
+      return { ok: true, index: idx + 1, arm: ownerArm, armIndex: armOrd, label: lbl, via: owner.vias.length, marker: owner };
     }
 
     async function addAt(clientX, clientY, meta) {
-      // Returns {ok, error?, index?, marker?} so a caller that is not a finger
-      // -- the chat sidebar -- can tell the model why a marker was refused.
       if (!enabled) return { ok: false, error: "markers are off: switch the page to markers" };
       if (calibrating) return { ok: false, error: "calibration mode is on" };
       if (busy) return { ok: false, error: "a marker is still being located" };
@@ -234,14 +304,13 @@
         status("marker locate is not available in this page", "bad");
         return { ok: false, error: "this page has no locator" };
       }
-      if (markers.length >= MAX_MARKERS) {
-        status("10 markers is the limit; clear one first", "warn");
-        return { ok: false, error: MAX_MARKERS + " markers is the limit" };
+      const arm = normArmId((meta && meta.arm) || activeArm);
+      if (markers.length >= MAX_MARKERS || countForArm(arm) >= MAX_PER_ARM) {
+        status(MAX_PER_ARM + " markers per arm is the limit; clear one first", "warn");
+        return { ok: false, error: MAX_PER_ARM + " markers per arm is the limit" };
       }
       const tapped = videoTools.videoPoint(video, clientX, clientY);
       if (!tapped) return { ok: false, error: "that point is outside the video frame" };
-      // Freeze the badge height at the instant of the tap: the marker must
-      // remember the height it was tapped at, not wherever the badge is later.
       const tapHeight = typeof heightAt === "function" ? Number(heightAt()) : NaN;
 
       const current = generation;
@@ -253,6 +322,7 @@
         if (!target || !Array.isArray(target.tip) || target.tip.length !== 3) {
           throw new Error("the locator returned no [x, y, z] tip point");
         }
+        target.arm = arm;
         if (meta && typeof meta === "object") {
           if (meta.action) target.action = String(meta.action);
           if (Number.isFinite(Number(meta.yaw_deg))) target.yaw_deg = Number(meta.yaw_deg);
@@ -263,20 +333,22 @@
         }
         const pixel = Array.isArray(target.pixel) ? target.pixel : [tapped.u, tapped.v];
         const radius = Math.hypot(Number(target.tip[0]), Number(target.tip[1]));
-        markers.push({ u: tapped.u, v: tapped.v, pixel: pixel, target: target,
+        markers.push({ arm: arm, u: tapped.u, v: tapped.v, pixel: pixel, target: target,
           radius: radius });
+        const armOrd = countForArm(arm);
+        const lbl = labelFor(arm, armOrd);
         const point = target.tip.map((value) => Number(value).toFixed(3)).join(", ");
         const heightText = Number.isFinite(tapHeight)
           ? " · " + Math.round(tapHeight * 1000) + " mm up" : "";
         const actNote = target.action
           ? (" · " + target.action)
-          : (markers.length % 2 === 1 ? " · gripper will close" : " · gripper will open");
-        status("marker " + markers.length + " at tip [" + point + "] m" + heightText + actNote,
-          (target.action === "press" || (!target.action && markers.length % 2 === 1) || target.action === "grasp")
+          : (armOrd % 2 === 1 ? " · gripper will close" : " · gripper will open");
+        status("marker " + lbl + " (" + arm + ") at tip [" + point + "] m" + heightText + actNote,
+          (target.action === "press" || (!target.action && armOrd % 2 === 1) || target.action === "grasp")
             ? "warn" : "good");
         render();
         onChange();
-        return { ok: true, index: markers.length, marker: markers[markers.length - 1] };
+        return { ok: true, index: markers.length, arm: arm, armIndex: armOrd, label: lbl, marker: markers[markers.length - 1] };
       } catch (error) {
         status("marker not added: " + error.message, "bad");
         return { ok: false, error: error.message };
@@ -287,22 +359,21 @@
       }
     }
 
-    async function addViaAt(clientX, clientY) {
-      // A via attaches to the last placed marker as its destination: the arm
-      // passes through it, without stopping, on the leg into that marker
-      // (from the previous marker, or the start pose for marker 1). Same
-      // locate and frozen tap height as a marker; it never counts as one.
+    async function addViaAt(clientX, clientY, armId) {
       if (!enabled) return { ok: false, error: "markers are off: switch the page to markers" };
       if (calibrating) return { ok: false, error: "calibration mode is on" };
       if (busy) return { ok: false, error: "a marker is still being located" };
-      if (!markers.length) {
+      const ownerIdx = armId ? lastMarkerIndexForArm(armId) : lastMarkerIndexForArm(activeArm);
+      const idx = ownerIdx >= 0 ? ownerIdx : (markers.length - 1);
+      if (idx < 0) {
         return { ok: false, error: "place a marker first: vias attach to the last marker" };
       }
       if (!locate) {
         status("marker locate is not available in this page", "bad");
         return { ok: false, error: "this page has no locator" };
       }
-      const owner = markers[markers.length - 1];
+      const owner = markers[idx];
+      const ownerArm = markerArm(owner);
       if ((owner.vias || []).length >= MAX_VIAS) {
         status(MAX_VIAS + " vias per marker is the limit", "warn");
         return { ok: false, error: MAX_VIAS + " vias per marker is the limit" };
@@ -323,16 +394,16 @@
         const pixel = Array.isArray(target.pixel) ? target.pixel : [tapped.u, tapped.v];
         if (!owner.vias) owner.vias = [];
         owner.vias.push({ u: tapped.u, v: tapped.v, pixel: pixel, tip: target.tip });
-        // The wire form rides on the marker's own target object.
         owner.target.via = owner.vias.map((via) => via.tip);
+        const armOrd = perArmIndexOf(idx);
+        const lbl = labelFor(ownerArm, armOrd);
         const point = target.tip.map((value) => Number(value).toFixed(3)).join(", ");
         const heightText = Number.isFinite(tapHeight)
           ? " · " + Math.round(tapHeight * 1000) + " mm up" : "";
-        status("via " + owner.vias.length + " to reach marker " + markers.length
-          + " at tip [" + point + "] m" + heightText + " · pass-through", "good");
+        status("via " + owner.vias.length + " to reach " + lbl + " (" + ownerArm + ") at tip [" + point + "] m" + heightText + " · pass-through", "good");
         render();
         onChange();
-        return { ok: true, index: markers.length, via: owner.vias.length, marker: owner };
+        return { ok: true, index: idx + 1, arm: ownerArm, armIndex: armOrd, label: lbl, via: owner.vias.length, marker: owner };
       } catch (error) {
         status("via not added: " + error.message, "bad");
         return { ok: false, error: error.message };
@@ -351,10 +422,22 @@
       new ResizeObserver(render).observe(stage);
     }
 
-    function updateTip(markerNumber, newTip) {
-      // Snap a 1-based marker to a planner-verified reachable [x, y, z] tip.
-      // Preserves `original` so Clear/Undo restores the user's tap first.
-      const idx = Number(markerNumber) - 1;
+    function updateTip(markerNumber, newTip, armId) {
+      // Snap a 1-based marker (optionally scoped to `armId`) to a planner-verified reachable [x, y, z] tip.
+      let idx = -1;
+      const ord = Number(markerNumber);
+      if (armId) {
+        const targetArm = normArmId(armId);
+        let seen = 0;
+        for (let i = 0; i < markers.length; i += 1) {
+          if (markerArm(markers[i]) === targetArm) {
+            seen += 1;
+            if (seen === ord) { idx = i; break; }
+          }
+        }
+      } else {
+        idx = ord - 1;
+      }
       if (!Number.isInteger(idx) || idx < 0 || idx >= markers.length) {
         return { ok: false, error: "marker " + markerNumber + " does not exist" };
       }
@@ -396,19 +479,20 @@
       return {
         ok: true,
         index: idx + 1,
+        arm: markerArm(marker),
         previousTip: previousTip,
         tip: tip,
         pixel: projected || marker.pixel,
       };
     }
 
-    function clearLast() {
-      // Undo in reverse order: if a marker was auto-adjusted to match IK advice,
-      // restore its original tap first; otherwise remove the last via or marker.
+    function clearLast(armId) {
       if (busy) return false;
       if (!markers.length) return false;
       generation += 1;
+      const targetArm = armId ? normArmId(armId) : "";
       for (let i = markers.length - 1; i >= 0; i -= 1) {
+        if (targetArm && markerArm(markers[i]) !== targetArm) continue;
         if (markers[i].adjusted && markers[i].original) {
           const orig = markers[i].original;
           markers[i].target.tip = orig.tip.slice();
@@ -426,22 +510,64 @@
           return "adjustment on marker " + (i + 1);
         }
       }
-      const owner = markers[markers.length - 1];
+      const idx = targetArm ? lastMarkerIndexForArm(targetArm) : (markers.length - 1);
+      if (idx < 0) return false;
+      const owner = markers[idx];
+      const ownerArm = markerArm(owner);
+      const armOrd = perArmIndexOf(idx);
+      const lbl = labelFor(ownerArm, armOrd);
       let removed;
       if (owner.vias && owner.vias.length) {
         const viaIndex = owner.vias.length - 1;
         owner.vias.pop();
         if (owner.vias.length) owner.target.via = owner.vias.map((via) => via.tip);
         else delete owner.target.via;
-        removed = "via " + String.fromCharCode(97 + viaIndex)
-          + " of marker " + markers.length;
+        removed = "via " + String.fromCharCode(97 + viaIndex) + " of " + lbl;
       } else {
-        markers.pop();
-        removed = "marker " + (markers.length + 1);
+        markers.splice(idx, 1);
+        removed = "marker " + lbl;
       }
       render();
       onChange();
       return removed;
+    }
+
+    function clear(armId) {
+      generation += 1;
+      if (armId) {
+        const targetArm = normArmId(armId);
+        for (let i = markers.length - 1; i >= 0; i -= 1) {
+          if (markerArm(markers[i]) === targetArm) markers.splice(i, 1);
+        }
+      } else {
+        markers.length = 0;
+      }
+      render();
+      onChange();
+    }
+
+    function targetsForArm(armId) {
+      const arm = normArmId(armId);
+      return markers.filter((m) => markerArm(m) === arm).map((m) => m.target);
+    }
+
+    function markersByArm() {
+      const grouped = {};
+      markers.forEach((m) => {
+        const arm = markerArm(m);
+        if (!grouped[arm]) grouped[arm] = [];
+        grouped[arm].push(m.target);
+      });
+      return grouped;
+    }
+
+    function armCounts() {
+      const counts = {};
+      markers.forEach((m) => {
+        const arm = markerArm(m);
+        counts[arm] = (counts[arm] || 0) + 1;
+      });
+      return counts;
     }
 
     return {
@@ -451,12 +577,16 @@
       addViaTip: addViaTip,
       updateTip: updateTip,
       clearLast: clearLast,
-      clear: function () {
-        generation += 1;
-        markers.length = 0;
+      clear: clear,
+      targetsForArm: targetsForArm,
+      markersByArm: markersByArm,
+      armCounts: armCounts,
+      setActiveArm: function (armId) {
+        activeArm = normArmId(armId);
         render();
-        onChange();
       },
+      get activeArm() { return activeArm; },
+      get activeArms() { return Object.keys(armCounts()); },
       setEnabled: function (value) {
         enabled = Boolean(value);
         render();
@@ -468,8 +598,6 @@
       setViaMode: function (value) {
         viaMode = Boolean(value);
       },
-      // A caller that adds a marker without a gesture (the chat sidebar) can ask
-      // for the pins to be laid out again once its own state has settled.
       redraw: function () { render(); },
       get count() { return markers.length; },
       get viaCount() {
