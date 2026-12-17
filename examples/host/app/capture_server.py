@@ -5303,9 +5303,6 @@ async def on_startup(app: web.Application):
 
 
 async def on_cleanup(app: web.Application):
-    active_ws = app.get("teleop_ws")
-    if active_ws is not None and not active_ws.closed:
-        await active_ws.close(code=1001, message=b"server shutdown")
     active_rtc = app.get("teleop_rtc")
     if active_rtc is not None:
         await active_rtc.close()
@@ -5679,9 +5676,6 @@ async def handle_stop(request: web.Request) -> web.Response:
     stop_ev = app.get("task_stop_event")
     if stop_ev is not None:
         stop_ev.set()
-    active_ws = app.get("teleop_ws")
-    if active_ws is not None and not active_ws.closed:
-        await active_ws.close(code=1001, message=b"stopped")
     active_rtc = app.get("teleop_rtc")
     if active_rtc is not None:
         await active_rtc.close()
@@ -5709,18 +5703,12 @@ def _teleop_token_ok(request: web.Request) -> bool:
     expected = request.app.get("token") or ""
     if not expected:
         return True
-    provided = request.headers.get("X-Rebot-Token") or request.query.get("token") or ""
+    provided = request.headers.get("X-Rebot-Token") or ""
     return hmac.compare_digest(provided, expected)
 
 
 def _teleop_busy(app: web.Application) -> bool:
-    if app.get("teleop_starting"):
-        return True
-    if app.get("teleop_ws") is not None and not app["teleop_ws"].closed:
-        return True
-    if app.get("teleop_rtc") is not None:
-        return True
-    return False
+    return bool(app.get("teleop_starting") or app.get("teleop_rtc") is not None)
 
 
 async def _read_json_dict(request: web.Request, *, allow_empty: bool = False) -> dict:
@@ -5790,9 +5778,6 @@ async def handle_teleop_stop(request: web.Request) -> web.Response:
     if not _teleop_token_ok(request):
         return web.json_response({"ok": False, "error": "missing or wrong X-Rebot-Token"}, status=401)
     body = await _read_json_dict(request, allow_empty=True)
-    active_ws = request.app.get("teleop_ws")
-    if active_ws is not None and not active_ws.closed:
-        await active_ws.close(code=1000, message=b"stopped")
     active_rtc = request.app.get("teleop_rtc")
     if active_rtc is not None:
         await active_rtc.close()
@@ -5882,75 +5867,6 @@ async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
         "sdp": answer["sdp"],
         "type": answer["type"],
     })
-
-
-async def handle_teleop_ws(request: web.Request) -> web.WebSocketResponse:
-    """Internet WebSocket endpoint for 30-50 Hz SO-101 leader teleoperation."""
-    if not _teleop_token_ok(request):
-        raise web.HTTPUnauthorized(text="missing or wrong X-Rebot-Token")
-
-    app = request.app
-    if _teleop_busy(app):
-        raise web.HTTPConflict(text="another teleop session is already active")
-
-    start_body = _build_teleop_start_body(app, request.query)
-
-    import teleop_webrtc
-
-    ws = web.WebSocketResponse(heartbeat=10.0)
-    await ws.prepare(request)
-    app["teleop_ws"] = ws
-
-    status, started = await planner_call(app, "/teleop/start", start_body, timeout=15)
-    if status != 200 or not started.get("ok"):
-        await ws.send_json({"ok": False, "error": started.get("error", f"planner returned {status}")})
-        await ws.close()
-        if app.get("teleop_ws") is ws:
-            app["teleop_ws"] = None
-        return ws
-
-    session_id = started["session_id"]
-    await ws.send_json(started)
-
-    bg_tasks: set[asyncio.Task] = set()
-
-    def _reply(payload: dict) -> None:
-        if ws.closed:
-            return
-        task = asyncio.create_task(ws.send_json(payload))
-        bg_tasks.add(task)
-        task.add_done_callback(bg_tasks.discard)
-
-    async def _forward(frame_payload: dict):
-        return await planner_call(app, "/teleop/frame", frame_payload, timeout=3)
-
-    forwarder = teleop_webrtc.LatestWinsForwarder(session_id, _forward, _reply)
-    forwarder.start()
-
-    try:
-        async for msg in ws:
-            if msg.type == web.WSMsgType.TEXT:
-                try:
-                    frame = json.loads(msg.data)
-                except json.JSONDecodeError:
-                    await ws.send_json({"ok": False, "error": "invalid JSON frame"})
-                    continue
-                if not isinstance(frame, dict):
-                    await ws.send_json({"ok": False, "error": "frame must be a JSON object"})
-                    continue
-                if frame.get("type") == "stop":
-                    break
-                forwarder.submit(frame)
-            elif msg.type in (web.WSMsgType.ERROR, web.WSMsgType.CLOSE):
-                break
-    finally:
-        await forwarder.close()
-        if bg_tasks:
-            await asyncio.gather(*bg_tasks, return_exceptions=True)
-        if app.get("teleop_ws") is ws:
-            app["teleop_ws"] = None
-        await planner_call(app, "/teleop/stop", {"session_id": session_id}, timeout=10)
-    return ws
 
 
 async def handle_library_skills_list(request: web.Request) -> web.Response:
@@ -6751,7 +6667,6 @@ def build_app(args) -> web.Application:
     app.router.add_post("/check_inter_arm", handle_check_inter_arm)
     app.router.add_post("/stop", handle_stop)
     app.router.add_post("/teleop/webrtc/offer", handle_teleop_webrtc_offer)
-    app.router.add_get("/teleop/ws", handle_teleop_ws)
     app.router.add_get("/teleop/status", handle_teleop_status)
     app.router.add_get("/teleop/ice", handle_teleop_ice)
     app.router.add_post("/teleop/start", handle_teleop_start)

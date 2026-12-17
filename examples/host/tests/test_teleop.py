@@ -551,7 +551,7 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
 
         app = {"token": "client-secret", "planner_token": "different-backend-secret"}
         self.assertTrue(capture_server._teleop_token_ok(_FakeReq(app, headers={"X-Rebot-Token": "client-secret"})))
-        self.assertTrue(capture_server._teleop_token_ok(_FakeReq(app, query={"token": "client-secret"})))
+        self.assertFalse(capture_server._teleop_token_ok(_FakeReq(app, query={"token": "client-secret"})))
         self.assertFalse(capture_server._teleop_token_ok(_FakeReq(app, headers={"X-Rebot-Token": "different-backend-secret"})))
         self.assertFalse(capture_server._teleop_token_ok(_FakeReq(app)))
 

@@ -399,13 +399,6 @@
         }),
       });
       const answer = await resp.json().catch(() => ({}));
-      if (resp.status === 501) {
-        closed = true;
-        pc.close();
-        return connectWebSocketTeleop({
-          arm, mode, hz, watchdogMs, posScale, relativeClutch, token, onTelemetry, onClose,
-        });
-      }
       if (!resp.ok || !answer.ok) {
         throw new Error(answer.error || `teleop offer failed (${resp.status})`);
       }
@@ -468,98 +461,10 @@
     }
   }
 
-  async function connectWebSocketTeleop({
-    arm = "b601",
-    mode = "",
-    hz = 50,
-    watchdogMs = 250,
-    posScale = 1.2,
-    relativeClutch = false,
-    token = "",
-    onTelemetry = () => {},
-    onClose = () => {},
-  } = {}) {
-    const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-    const params = new URLSearchParams({
-      arm,
-      hz: String(hz),
-      watchdog_ms: String(watchdogMs),
-      pos_scale: String(posScale),
-    });
-    if (mode) params.set("mode", mode);
-    if (relativeClutch) params.set("relative_clutch", "1");
-    if (token) params.set("token", token);
-    const ws = new WebSocket(`${scheme}//${location.host}/teleop/ws?${params.toString()}`);
-
-    const ready = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        ws.close();
-        reject(new Error("teleop WebSocket timeout"));
-      }, 10000);
-      ws.onerror = () => {
-        clearTimeout(timer);
-        reject(new Error("teleop WebSocket connection failed"));
-      };
-      ws.onclose = (ev) => {
-        clearTimeout(timer);
-        reject(new Error(ev.reason || `teleop WebSocket closed (${ev.code})`));
-      };
-      ws.onmessage = (ev) => {
-        clearTimeout(timer);
-        try {
-          resolve(JSON.parse(ev.data));
-        } catch {
-          reject(new Error("malformed teleop WebSocket handshake"));
-        }
-      };
-    });
-    if (!ready.ok) {
-      ws.close();
-      throw new Error(ready.error || "teleop WebSocket rejected");
-    }
-
-    let closed = false;
-    const fireClose = () => {
-      if (closed) return;
-      closed = true;
-      onClose();
-    };
-    ws.onmessage = (ev) => {
-      try {
-        onTelemetry(JSON.parse(ev.data));
-      } catch {
-        // ignore
-      }
-    };
-    ws.onerror = fireClose;
-    ws.onclose = fireClose;
-
-    let seq = 0;
-    return {
-      transport: "ws",
-      sessionId: ready.session_id,
-      arm: ready.arm,
-      mode: ready.mode,
-      sendPose(q, clutch = true) {
-        if (ws.readyState !== WebSocket.OPEN) return false;
-        seq += 1;
-        ws.send(JSON.stringify({ seq, t_ms: Date.now(), q, clutch }));
-        return true;
-      },
-      stop() {
-        closed = true;
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "stop" }));
-        }
-        ws.close();
-      },
-    };
-  }
-
   /**
    * High-level browser teleop loop:
    * 1. Opens the USB-connected SO-101 leader via Web Serial (disabling torque)
-   * 2. Connects an unordered WebRTC DataChannel (falling back to WSS if host lacks aiortc)
+   * 2. Connects an unordered WebRTC DataChannel
    * 3. Streams 50 Hz poses while `getClutch()` returns true
    */
   async function startWebSerialTeleop({
@@ -648,7 +553,6 @@
     ticksToRadians,
     WebSerialFeetechBus,
     connectWebRTCTeleop,
-    connectWebSocketTeleop,
     startWebSerialTeleop,
   };
 });
