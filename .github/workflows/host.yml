@@ -106,12 +106,24 @@ jobs:
           PY
       - name: Run chat-context JS unit tests
         run: node tests/test_chat_context.mjs
+      - name: Run multi-arm UI JS unit tests
+        run: node tests/test_multi_arm_ui.mjs
       - name: Run P0/P1 hardening unit tests
         run: python tests/test_hflow_hardening.py
       - name: Run saved library unit tests
         run: python tests/test_library.py
       - name: Run pingpong P0/P1 adaptation unit tests
         run: python tests/test_pingpong_p0_p1.py
+      - name: Run dual-camera tag calibration unit tests
+        run: python -m unittest tests/test_dual_camera_tags.py -v
+      - name: Run dual-camera height reconstruction unit tests
+        run: python -m unittest tests/test_dual_height.py -v
+      - name: Run Pixel Code Policy P0 unit tests
+        run: python -m unittest tests/test_pcp_p0.py -v
+      - name: Run SO-101 kinematics and dual-arm mock-edge tests
+        run: python -m unittest tests/test_so101_multi_arm.py -v
+      - name: Run multi-arm orchestration unit tests
+        run: python -m unittest tests/test_multi_arm_orchestration.py -v
       - name: Run the offline selftest
         run: python tests/selftest.py
 
