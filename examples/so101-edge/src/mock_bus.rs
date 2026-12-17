@@ -35,8 +35,6 @@ struct MockMotor {
     present_voltage: i64,
     present_temperature: i64,
     status: i64,
-    /// Optional single-shot transient voltage glitch: `(skip_reads, voltage_tenths)`.
-    one_shot_voltage_glitch: Option<(usize, i64)>,
     /// Optional simulated mechanical stop (e.g., object caught in gripper jaws):
     /// position cannot move below `blocked_below` when closing.
     blocked_below: Option<i64>,
@@ -71,7 +69,6 @@ impl MockMotor {
             present_voltage: nominal_voltage_tenths,
             present_temperature: 32,
             status: 0,
-            one_shot_voltage_glitch: None,
             blocked_below: None,
         }
     }
@@ -129,18 +126,6 @@ impl MockServoBus {
         }
     }
 
-    #[cfg(test)]
-    pub fn inject_one_shot_voltage_glitch(
-        &mut self,
-        motor_id: u8,
-        skip_reads: usize,
-        voltage_tenths: i64,
-    ) {
-        if let Some(m) = self.motors.get_mut(&motor_id) {
-            m.one_shot_voltage_glitch = Some((skip_reads, voltage_tenths));
-        }
-    }
-
     fn motor(&self, id: u8) -> anyhow::Result<&MockMotor> {
         self.motors
             .get(&id)
@@ -158,24 +143,13 @@ impl ServoBus for MockServoBus {
     fn read_state_block(&mut self, ids: &[u8]) -> anyhow::Result<Vec<StateBlock>> {
         let mut out = Vec::with_capacity(ids.len());
         for &id in ids {
-            let m = self.motor_mut(id)?;
-            let (voltage, status) = match m.one_shot_voltage_glitch {
-                Some((0, v_glitch)) => {
-                    m.one_shot_voltage_glitch = None;
-                    (v_glitch, m.status | 0x01)
-                }
-                Some((rem, v_glitch)) => {
-                    m.one_shot_voltage_glitch = Some((rem - 1, v_glitch));
-                    (m.present_voltage, m.status)
-                }
-                None => (m.present_voltage, m.status),
-            };
+            let m = self.motor(id)?;
             out.push(StateBlock {
                 position: m.present_position,
                 load: m.present_load,
-                voltage,
+                voltage: m.present_voltage,
                 temperature: m.present_temperature,
-                status,
+                status: m.status,
                 packet_status: 0,
             });
         }

@@ -279,22 +279,6 @@ fn dump_pose_from_servos<B: ServoBus>(servos: &mut Servos<B>) -> anyhow::Result<
     }))
 }
 
-fn is_voltage_only_fault(fault: &str) -> bool {
-    let lower = fault.to_ascii_lowercase();
-    lower.contains("voltage")
-        && ![
-            "encoder",
-            "temperature",
-            "overheat",
-            "current",
-            "load",
-            "torque",
-            "unknown",
-        ]
-        .iter()
-        .any(|kw| lower.contains(kw))
-}
-
 fn play_trajectory_on_servos<B: ServoBus>(
     servos: &mut Servos<B>,
     traj: &Trajectory,
@@ -333,7 +317,6 @@ fn play_trajectory_on_servos<B: ServoBus>(
     let mut prev_gripper_cmd: Option<f64> = None;
     let mut max_err_rad: f64 = 0.0;
     let mut ticks: usize = 0;
-    let mut transient_voltage_glitches: usize = 0;
 
     let sample_stride = (traj.raw.waypoints.len() / 120).max(1);
 
@@ -378,35 +361,13 @@ fn play_trajectory_on_servos<B: ServoBus>(
             prev_gripper_cmd = Some(raw_grip);
         }
 
-        let mut fb = match servos.read_feedback() {
+        let fb = match servos.read_feedback() {
             Ok(fb) => fb,
             Err(err) => {
                 abort_reason = Some(format!("feedback failed at waypoint {idx}: {err:#}"));
                 break;
             }
         };
-        // STS3215 servos occasionally emit a single-tick corrupted voltage ADC
-        // sample (even with torque off). Confirm voltage-only faults on one
-        // immediate re-read; real brownouts persist and still abort right away.
-        if let Some(ref fault) = fb.fault
-            && is_voltage_only_fault(fault)
-        {
-            match servos.read_feedback() {
-                Ok(confirm) if confirm.fault.is_none() => {
-                    transient_voltage_glitches += 1;
-                    fb = confirm;
-                }
-                Ok(confirm) => {
-                    fb = confirm;
-                }
-                Err(err) => {
-                    abort_reason = Some(format!(
-                        "voltage fault confirmation read failed at waypoint {idx}: {err:#}"
-                    ));
-                    break;
-                }
-            }
-        }
         if let Some(ref fault) = fb.fault {
             let mut q_meas = fb.positions.clone();
             if let Some(g) = fb.gripper_angle {
@@ -492,7 +453,6 @@ fn play_trajectory_on_servos<B: ServoBus>(
         "max_error_rad": max_err_rad,
         "abort": abort_reason.as_ref().map(|r| serde_json::json!({ "reason": r })),
         "stopped": stopped,
-        "transient_voltage_glitches": transient_voltage_glitches,
         "gripper_contacts": gripper_contacts,
         "samples": samples,
     });
@@ -508,13 +468,12 @@ fn play_trajectory_on_servos<B: ServoBus>(
     }
 
     let output = format!(
-        "so101-edge played {} waypoints ({} ticks, {:.2} s, max_err {:.4} rad, contacts={}, v_glitches={})",
+        "so101-edge played {} waypoints ({} ticks, {:.2} s, max_err {:.4} rad, contacts={})",
         traj.raw.waypoints.len(),
         ticks,
         elapsed_s,
         max_err_rad,
-        gripper_contacts.len(),
-        transient_voltage_glitches
+        gripper_contacts.len()
     );
     Ok(PlayOutcome {
         executed: !stopped,
@@ -1368,44 +1327,5 @@ mod tests {
         servos
             .preflight()
             .expect("preflight must pass after calibrate EEPROM + JSON commit");
-    }
-
-    #[test]
-    fn transient_voltage_glitch_confirms_clean_while_sustained_voltage_fault_aborts() {
-        assert!(is_voltage_only_fault("6: voltage 34C"));
-        assert!(is_voltage_only_fault(
-            "6: supply voltage 3.2V outside configured limits, 6: voltage 30C"
-        ));
-        assert!(!is_voltage_only_fault("2: temperature 70C"));
-        assert!(!is_voltage_only_fault("5: voltage+load 35C"));
-
-        let hw = HardwareArgs {
-            mock: true,
-            ..HardwareArgs::default()
-        };
-        let cfg = build_feetech_config(&hw).unwrap();
-        let traj = parse_trajectory(&sample_traj_json()).unwrap();
-        let stop = AtomicBool::new(false);
-
-        // Single-tick transient glitch on waypoint 1 (skip preflight's 1 read + waypoint 0's 1 read)
-        // must be confirmed clean on immediate re-read without aborting playback.
-        let mut bus_transient = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.8]);
-        bus_transient.inject_one_shot_voltage_glitch(6, 2, 32);
-        let mut servos = Servos::new(bus_transient, cfg.clone()).unwrap();
-        let ok_res =
-            play_trajectory_on_servos(&mut servos, &traj, &hw, &stop, 1.0, false, None).unwrap();
-        assert!(ok_res.abort_reason.is_none(), "unexpected abort: {:?}", ok_res.abort_reason);
-        assert!(ok_res.executed);
-        assert_eq!(ok_res.telemetry["transient_voltage_glitches"], 1);
-
-        // Sustained voltage alarm (persists across confirmation re-read) must fail preflight/abort.
-        let mut bus_bad = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.8]);
-        bus_bad.inject_alarm(6, 0x01);
-        let mut servos_bad = Servos::new(bus_bad, cfg).unwrap();
-        let err = play_trajectory_on_servos(&mut servos_bad, &traj, &hw, &stop, 1.0, false, None);
-        assert!(
-            err.is_err() || err.unwrap().abort_reason.is_some(),
-            "sustained voltage fault must abort"
-        );
     }
 }
