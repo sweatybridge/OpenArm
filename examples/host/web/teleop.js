@@ -1,0 +1,654 @@
+/**
+ * Browser Web Serial (Feetech STS3215) + WebRTC DataChannel teleoperation client
+ * for an SO-101 leader arm controlling either an SO-101 or B601-RS follower.
+ *
+ * Exposes `window.RebotTeleop` (and `module.exports` in Node for unit tests).
+ */
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === "object" && module.exports) {
+    module.exports = api;
+  }
+  if (root) {
+    root.RebotTeleop = api;
+  }
+})(typeof globalThis !== "undefined" ? globalThis : this, function () {
+  "use strict";
+
+  const STS_HEADER = 0xff;
+  const STS_BROADCAST_ID = 0xfe;
+  const INST_READ = 0x02;
+  const INST_WRITE = 0x03;
+  const INST_SYNC_READ = 0x82;
+  const ADDR_TORQUE_ENABLE = 40;
+  const ADDR_PRESENT_POSITION = 56;
+  const STS_RESOLUTION = 4096;
+  const STS_MIDPOINT = 2047;
+  const DEFAULT_IDS = [1, 2, 3, 4, 5, 6];
+  const RAD_PER_TICK = (2 * Math.PI) / STS_RESOLUTION;
+
+  // Common USB-to-TTL chips used on Waveshare / Seeed SO-101 servo driver boards.
+  const SERIAL_FILTERS = [
+    { usbVendorId: 0x1a86 }, // WCH CH340 / CH343
+    { usbVendorId: 0x10c4 }, // Silicon Labs CP2102
+    { usbVendorId: 0x0403 }, // FTDI
+  ];
+
+  function feetechChecksum(bytes) {
+    let sum = 0;
+    for (let i = 2; i < bytes.length; i += 1) {
+      sum += bytes[i];
+    }
+    return (~sum) & 0xff;
+  }
+
+  function buildPacket(id, instruction, params) {
+    const length = params.length + 2;
+    const pkt = new Uint8Array(params.length + 6);
+    pkt[0] = STS_HEADER;
+    pkt[1] = STS_HEADER;
+    pkt[2] = id & 0xff;
+    pkt[3] = length & 0xff;
+    pkt[4] = instruction & 0xff;
+    for (let i = 0; i < params.length; i += 1) {
+      pkt[5 + i] = params[i] & 0xff;
+    }
+    pkt[pkt.length - 1] = feetechChecksum(pkt.subarray(0, pkt.length - 1));
+    return pkt;
+  }
+
+  function buildWritePacket(id, addr, values) {
+    return buildPacket(id, INST_WRITE, [addr, ...values]);
+  }
+
+  function buildReadPacket(id, addr, count) {
+    return buildPacket(id, INST_READ, [addr, count]);
+  }
+
+  function buildSyncReadPacket(addr, count, ids) {
+    return buildPacket(STS_BROADCAST_ID, INST_SYNC_READ, [addr, count, ...ids]);
+  }
+
+  /**
+   * Parse complete Feetech status packets from a byte buffer.
+   * Returns `{ packets: [{ id, error, params }], remaining: Uint8Array }`.
+   */
+  function parseStatusPackets(buffer) {
+    const packets = [];
+    let i = 0;
+    while (i + 5 < buffer.length) {
+      if (buffer[i] !== STS_HEADER || buffer[i + 1] !== STS_HEADER) {
+        i += 1;
+        continue;
+      }
+      const id = buffer[i + 2];
+      const len = buffer[i + 3];
+      if (len < 2) {
+        i += 2;
+        continue;
+      }
+      const total = len + 4;
+      if (i + total > buffer.length) {
+        break; // wait for more bytes
+      }
+      const frame = buffer.subarray(i, i + total);
+      const expected = feetechChecksum(frame.subarray(0, total - 1));
+      if (frame[total - 1] === expected) {
+        packets.push({
+          id,
+          error: frame[4],
+          params: frame.slice(5, total - 1),
+        });
+        i += total;
+      } else {
+        i += 1; // resync on bad checksum
+      }
+    }
+    return { packets, remaining: buffer.slice(i) };
+  }
+
+  /**
+   * Convert 6 raw 12-bit STS3215 encoder ticks (`[0..4095]`) to SO-101 joint radians.
+   * Arm joints (IDs 1..5) assume EEPROM homing_offset centers neutral pose at 2047;
+   * gripper (ID 6) maps calibrated `[range_min, range_max]` to `[0.0, 1.5]` rad.
+   */
+  function ticksToRadians(ticksById, calibration) {
+    const byId = {};
+    if (calibration && typeof calibration === "object") {
+      for (const entry of Object.values(calibration)) {
+        if (entry && typeof entry.id === "number") {
+          byId[entry.id] = entry;
+        }
+      }
+    }
+    const q = new Array(6);
+    for (let idx = 0; idx < 5; idx += 1) {
+      const id = idx + 1;
+      const raw = Number(ticksById[id] ?? STS_MIDPOINT);
+      q[idx] = Number(((raw - STS_MIDPOINT) * RAD_PER_TICK).toFixed(5));
+    }
+    const gripRaw = Number(ticksById[6] ?? STS_MIDPOINT);
+    const gCal = byId[6];
+    if (gCal && typeof gCal.range_min === "number" && typeof gCal.range_max === "number" && gCal.range_max > gCal.range_min) {
+      const frac = Math.max(0, Math.min(1, (gripRaw - gCal.range_min) / (gCal.range_max - gCal.range_min)));
+      q[5] = Number((frac * 1.5).toFixed(5));
+    } else {
+      const rad = (gripRaw - STS_MIDPOINT) * RAD_PER_TICK;
+      q[5] = Number(Math.max(0, Math.min(1.5, rad)).toFixed(5));
+    }
+    return q;
+  }
+
+  class WebSerialFeetechBus {
+    constructor(port, { baudRate = 1000000, ids = DEFAULT_IDS, calibration = null } = {}) {
+      this.port = port;
+      this.baudRate = baudRate;
+      this.ids = ids.slice();
+      this.calibration = calibration;
+      this._writer = null;
+      this._reader = null;
+      this._pendingRead = null;
+      this._rxBuf = new Uint8Array(0);
+      this._closed = false;
+    }
+
+    static isSupported() {
+      return typeof navigator !== "undefined" && Boolean(navigator.serial);
+    }
+
+    static async requestAndOpen(opts = {}) {
+      if (!WebSerialFeetechBus.isSupported()) {
+        throw new Error("Web Serial is not supported in this browser (use Chrome or Edge over HTTPS/localhost)");
+      }
+      let port;
+      try {
+        port = await navigator.serial.requestPort({ filters: SERIAL_FILTERS });
+      } catch (err) {
+        if (err && err.name === "NotFoundError") {
+          throw err;
+        }
+        port = await navigator.serial.requestPort();
+      }
+      const bus = new WebSerialFeetechBus(port, opts);
+      await bus.open();
+      return bus;
+    }
+
+    async open() {
+      await this.port.open({ baudRate: this.baudRate });
+      this._writer = this.port.writable.getWriter();
+      this._reader = this.port.readable.getReader();
+      this._pendingRead = null;
+      await this.disableTorque();
+    }
+
+    async close() {
+      this._closed = true;
+      try {
+        if (this._reader) {
+          await this._reader.cancel();
+          this._reader.releaseLock();
+        }
+      } catch {
+        // ignore close race
+      }
+      try {
+        if (this._writer) {
+          this._writer.releaseLock();
+        }
+      } catch {
+        // ignore close race
+      }
+      try {
+        await this.port.close();
+      } catch {
+        // ignore already-closed port
+      }
+      this._reader = null;
+      this._writer = null;
+      this._pendingRead = null;
+    }
+
+    async _write(bytes) {
+      if (!this._writer) throw new Error("serial port is not open");
+      await this._writer.write(bytes);
+    }
+
+    async _nextChunk(timeoutMs) {
+      if (!this._reader || this._closed) return { done: true };
+      // Reuse a single in-flight reader.read() across timeouts so timed-out
+      // reads never orphan promises and silently swallow subsequent servo bytes.
+      if (!this._pendingRead) {
+        this._pendingRead = this._reader.read().then(
+          (res) => {
+            this._pendingRead = null;
+            return res;
+          },
+          (err) => {
+            this._pendingRead = null;
+            throw err;
+          }
+        );
+      }
+      let timerId;
+      const timerPromise = new Promise((resolve) => {
+        timerId = setTimeout(() => resolve({ timeout: true }), timeoutMs);
+      });
+      try {
+        return await Promise.race([this._pendingRead, timerPromise]);
+      } finally {
+        clearTimeout(timerId);
+      }
+    }
+
+    async _readPackets(expectedCount, timeoutMs) {
+      const deadline = performance.now() + timeoutMs;
+      const collected = [];
+      while (collected.length < expectedCount && !this._closed) {
+        const rem = deadline - performance.now();
+        if (rem <= 0) break;
+        const res = await this._nextChunk(rem);
+        if (res.timeout || res.done) break;
+        if (res.value && res.value.length) {
+          const merged = new Uint8Array(this._rxBuf.length + res.value.length);
+          merged.set(this._rxBuf, 0);
+          merged.set(res.value, this._rxBuf.length);
+          const parsed = parseStatusPackets(merged);
+          this._rxBuf = parsed.remaining;
+          for (const pkt of parsed.packets) {
+            collected.push(pkt);
+          }
+        }
+      }
+      return collected;
+    }
+
+    async disableTorque() {
+      for (const id of this.ids) {
+        await this._write(buildWritePacket(id, ADDR_TORQUE_ENABLE, [0]));
+      }
+      // Drain status replies so the read buffer starts clean.
+      await this._readPackets(this.ids.length, 40);
+      this._rxBuf = new Uint8Array(0);
+    }
+
+    async readTicks() {
+      const ticks = {};
+      const validIds = new Set(this.ids);
+      await this._write(buildSyncReadPacket(ADDR_PRESENT_POSITION, 2, this.ids));
+      const replies = await this._readPackets(this.ids.length, 16);
+      for (const pkt of replies) {
+        if (validIds.has(pkt.id) && pkt.params.length >= 2) {
+          ticks[pkt.id] = pkt.params[0] | (pkt.params[1] << 8);
+        }
+      }
+      // Fallback per-servo read for any ID missed in the sync burst.
+      for (const id of this.ids) {
+        if (ticks[id] !== undefined) continue;
+        await this._write(buildReadPacket(id, ADDR_PRESENT_POSITION, 2));
+        const single = await this._readPackets(1, 10);
+        for (const pkt of single) {
+          if (validIds.has(pkt.id) && pkt.params.length >= 2) {
+            ticks[pkt.id] = pkt.params[0] | (pkt.params[1] << 8);
+          }
+        }
+      }
+      return ticks;
+    }
+
+    async readRadians() {
+      const ticks = await this.readTicks();
+      const missing = this.ids.filter((id) => ticks[id] === undefined);
+      if (missing.length > 0) {
+        throw new Error(`missing encoder reply from servo IDs: ${missing.join(", ")}`);
+      }
+      return ticksToRadians(ticks, this.calibration);
+    }
+  }
+
+  async function fetchIceServers(token = "") {
+    const fallback = [{ urls: ["stun:stun.l.google.com:19302"] }];
+    if (typeof fetch !== "function") return fallback;
+    try {
+      const headers = {};
+      if (token) headers["X-Rebot-Token"] = token;
+      const resp = await fetch("/teleop/ice", { headers });
+      if (!resp.ok) return fallback;
+      const doc = await resp.json();
+      if (doc && Array.isArray(doc.ice_servers) && doc.ice_servers.length > 0) {
+        return doc.ice_servers;
+      }
+    } catch {
+      // fall back to default public STUN
+    }
+    return fallback;
+  }
+
+  async function connectWebRTCTeleop({
+    arm = "b601",
+    mode = "",
+    hz = 50,
+    watchdogMs = 250,
+    posScale = 1.2,
+    relativeClutch = false,
+    token = "",
+    iceServers = null,
+    onTelemetry = () => {},
+    onClose = () => {},
+  } = {}) {
+    const resolvedIce = Array.isArray(iceServers) && iceServers.length > 0
+      ? iceServers
+      : await fetchIceServers(token);
+    const pc = new RTCPeerConnection({ iceServers: resolvedIce });
+    const channel = pc.createDataChannel("teleop", {
+      ordered: false,
+      maxRetransmits: 0,
+    });
+
+    let closed = false;
+    const fireClose = () => {
+      if (closed) return;
+      closed = true;
+      onClose();
+    };
+
+    channel.onmessage = (ev) => {
+      try {
+        onTelemetry(JSON.parse(ev.data));
+      } catch {
+        // ignore malformed telemetry
+      }
+    };
+    channel.onclose = fireClose;
+    pc.onconnectionstatechange = () => {
+      if (["failed", "closed", "disconnected"].includes(pc.connectionState)) {
+        fireClose();
+      }
+    };
+
+    try {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+
+      if (pc.iceGatheringState !== "complete") {
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 3000);
+          pc.onicegatheringstatechange = () => {
+            if (pc.iceGatheringState === "complete") {
+              clearTimeout(timer);
+              resolve();
+            }
+          };
+        });
+      }
+
+      const headers = { "Content-Type": "application/json" };
+      if (token) headers["X-Rebot-Token"] = token;
+      const resp = await fetch("/teleop/webrtc/offer", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          sdp: pc.localDescription.sdp,
+          type: pc.localDescription.type,
+          arm,
+          mode,
+          hz,
+          watchdog_ms: watchdogMs,
+          pos_scale: posScale,
+          relative_clutch: relativeClutch,
+        }),
+      });
+      const answer = await resp.json().catch(() => ({}));
+      if (resp.status === 501) {
+        closed = true;
+        pc.close();
+        return connectWebSocketTeleop({
+          arm, mode, hz, watchdogMs, posScale, relativeClutch, token, onTelemetry, onClose,
+        });
+      }
+      if (!resp.ok || !answer.ok) {
+        throw new Error(answer.error || `teleop offer failed (${resp.status})`);
+      }
+
+      await pc.setRemoteDescription({ sdp: answer.sdp, type: answer.type });
+      if (channel.readyState !== "open") {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error("DataChannel open timeout")), 10000);
+          channel.onopen = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          channel.onerror = () => {
+            clearTimeout(timer);
+            reject(new Error("DataChannel error"));
+          };
+          pc.onconnectionstatechange = () => {
+            if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+              clearTimeout(timer);
+              reject(new Error(`WebRTC connection ${pc.connectionState}`));
+            }
+          };
+        });
+      }
+      // Restore steady-state disconnect listener after open succeeds.
+      pc.onconnectionstatechange = () => {
+        if (["failed", "closed", "disconnected"].includes(pc.connectionState)) {
+          fireClose();
+        }
+      };
+
+      let seq = 0;
+      return {
+        transport: "webrtc",
+        sessionId: answer.session_id,
+        arm: answer.arm,
+        mode: answer.mode,
+        sendPose(q, clutch = true) {
+          if (channel.readyState !== "open") return false;
+          seq += 1;
+          channel.send(JSON.stringify({ seq, t_ms: Date.now(), q, clutch }));
+          return true;
+        },
+        stop() {
+          closed = true;
+          if (channel.readyState === "open") {
+            channel.send(JSON.stringify({ type: "stop" }));
+          }
+          pc.close();
+        },
+      };
+    } catch (err) {
+      closed = true;
+      try {
+        pc.close();
+      } catch {
+        // ignore close error
+      }
+      throw err;
+    }
+  }
+
+  async function connectWebSocketTeleop({
+    arm = "b601",
+    mode = "",
+    hz = 50,
+    watchdogMs = 250,
+    posScale = 1.2,
+    relativeClutch = false,
+    token = "",
+    onTelemetry = () => {},
+    onClose = () => {},
+  } = {}) {
+    const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+    const params = new URLSearchParams({
+      arm,
+      hz: String(hz),
+      watchdog_ms: String(watchdogMs),
+      pos_scale: String(posScale),
+    });
+    if (mode) params.set("mode", mode);
+    if (relativeClutch) params.set("relative_clutch", "1");
+    if (token) params.set("token", token);
+    const ws = new WebSocket(`${scheme}//${location.host}/teleop/ws?${params.toString()}`);
+
+    const ready = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error("teleop WebSocket timeout"));
+      }, 10000);
+      ws.onerror = () => {
+        clearTimeout(timer);
+        reject(new Error("teleop WebSocket connection failed"));
+      };
+      ws.onclose = (ev) => {
+        clearTimeout(timer);
+        reject(new Error(ev.reason || `teleop WebSocket closed (${ev.code})`));
+      };
+      ws.onmessage = (ev) => {
+        clearTimeout(timer);
+        try {
+          resolve(JSON.parse(ev.data));
+        } catch {
+          reject(new Error("malformed teleop WebSocket handshake"));
+        }
+      };
+    });
+    if (!ready.ok) {
+      ws.close();
+      throw new Error(ready.error || "teleop WebSocket rejected");
+    }
+
+    let closed = false;
+    const fireClose = () => {
+      if (closed) return;
+      closed = true;
+      onClose();
+    };
+    ws.onmessage = (ev) => {
+      try {
+        onTelemetry(JSON.parse(ev.data));
+      } catch {
+        // ignore
+      }
+    };
+    ws.onerror = fireClose;
+    ws.onclose = fireClose;
+
+    let seq = 0;
+    return {
+      transport: "ws",
+      sessionId: ready.session_id,
+      arm: ready.arm,
+      mode: ready.mode,
+      sendPose(q, clutch = true) {
+        if (ws.readyState !== WebSocket.OPEN) return false;
+        seq += 1;
+        ws.send(JSON.stringify({ seq, t_ms: Date.now(), q, clutch }));
+        return true;
+      },
+      stop() {
+        closed = true;
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "stop" }));
+        }
+        ws.close();
+      },
+    };
+  }
+
+  /**
+   * High-level browser teleop loop:
+   * 1. Opens the USB-connected SO-101 leader via Web Serial (disabling torque)
+   * 2. Connects an unordered WebRTC DataChannel (falling back to WSS if host lacks aiortc)
+   * 3. Streams 50 Hz poses while `getClutch()` returns true
+   */
+  async function startWebSerialTeleop({
+    arm = "b601",
+    mode = "",
+    hz = 50,
+    baudRate = 1000000,
+    calibration = null,
+    token = "",
+    getClutch = () => true,
+    onTelemetry = () => {},
+    onError = () => {},
+    onStop = () => {},
+  } = {}) {
+    const bus = await WebSerialFeetechBus.requestAndOpen({ baudRate, calibration });
+    let running = true;
+    let link = null;
+
+    async function stop() {
+      if (!running) return;
+      running = false;
+      try {
+        if (link) link.stop();
+      } catch {
+        // ignore
+      }
+      await bus.close();
+      onStop();
+    }
+
+    try {
+      link = await connectWebRTCTeleop({
+        arm,
+        mode,
+        hz,
+        token,
+        onTelemetry,
+        onClose: () => stop(),
+      });
+    } catch (err) {
+      running = false;
+      await bus.close();
+      throw err;
+    }
+
+    const periodMs = Math.max(10, Math.round(1000 / Math.max(10, Math.min(100, hz))));
+
+    (async () => {
+      while (running) {
+        const t0 = performance.now();
+        try {
+          const q = await bus.readRadians();
+          if (!running || !link.sendPose(q, Boolean(getClutch()))) {
+            break;
+          }
+        } catch (err) {
+          if (running) onError(err);
+        }
+        const rem = periodMs - (performance.now() - t0);
+        if (rem > 1 && running) {
+          await new Promise((r) => setTimeout(r, rem));
+        }
+      }
+      await stop();
+    })();
+
+    return {
+      transport: link.transport,
+      sessionId: link.sessionId,
+      arm: link.arm,
+      mode: link.mode,
+      stop,
+    };
+  }
+
+  return {
+    STS_MIDPOINT,
+    STS_RESOLUTION,
+    ADDR_TORQUE_ENABLE,
+    ADDR_PRESENT_POSITION,
+    feetechChecksum,
+    buildWritePacket,
+    buildReadPacket,
+    buildSyncReadPacket,
+    parseStatusPackets,
+    ticksToRadians,
+    WebSerialFeetechBus,
+    connectWebRTCTeleop,
+    connectWebSocketTeleop,
+    startWebSerialTeleop,
+  };
+});

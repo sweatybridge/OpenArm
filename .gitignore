@@ -2,10 +2,11 @@
 __pycache__/
 *.py[cod]
 
-# Rust build output (examples/edge-rust)
+# Rust build output (examples/edge-rust, examples/so101-edge)
 examples/edge-rust/target/
 examples/edge-rust/dist/
 examples/edge-rust/.bench/
+examples/so101-edge/target/
 
 # Host local state (examples/host): captures, certs, per-phone calibration,
 # printable tags and generated plans are machine-specific
