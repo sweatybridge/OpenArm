@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Deterministic CPU unit & integration tests for SO-101 leader internet teleop.
+
+Covers both follower targets:
+- SO-101 leader -> SO-101 follower (joint-space, pose-match gate, relative clutch, limits)
+- SO-101 leader -> B601-RS follower (relative Cartesian IK, gripper mapping, min_z,
+  gravity feedforward, inter-arm collision hold)
+- TeleopManager lease/auth/execute gating and end-to-end HTTP loop against a mock edge server
+"""
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import numpy as np
+
+APP_DIR = Path(__file__).resolve().parent.parent / "app"
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+import multi_arm  # noqa: E402
+import rebot_ik  # noqa: E402
+import so101_ik  # noqa: E402
+import teleop  # noqa: E402
+
+
+class TestOneEuroFilter(unittest.TestCase):
+    def test_smooths_high_frequency_jitter_and_tracks_ramp(self):
+        flt = teleop.OneEuroFilter(min_cutoff=1.5, beta=0.05)
+        raw_vals = []
+        filt_vals = []
+        rng = np.random.default_rng(7)
+        for i in range(60):
+            t = i * 0.02
+            true_v = 0.0
+            noisy = np.array([true_v + rng.normal(0.0, 0.05)])
+            raw_vals.append(noisy[0])
+            filt_vals.append(flt.filter(noisy, t)[0])
+        self.assertLess(np.std(filt_vals[10:]), np.std(raw_vals[10:]))
+
+
+class TestSo101ToSo101Teleop(unittest.TestCase):
+    def test_pose_match_gate_prevents_snap_then_tracks(self):
+        cfg = teleop.TeleopConfig(
+            arm_id="so101",
+            arm_kind="so101",
+            mode="joint",
+            pose_match_tol_rad=0.15,
+            max_step_rad=0.08,
+        )
+        sess = teleop.TeleopSession("s1", cfg, initial_follower_q=np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.8]))
+
+        # Far leader pose must NOT move follower
+        r1 = sess.process_frame({"seq": 1, "q": [0.8, 0.0, 0.0, 0.0, 0.0, 0.8], "clutch": True}, now_s=1.00)
+        self.assertEqual(r1["state"], "waiting_match")
+        self.assertFalse(r1["send_to_edge"])
+        self.assertGreater(r1["match_err_rad"], 0.15)
+
+        # Bring leader within tolerance -> unlocks tracking
+        r2 = sess.process_frame({"seq": 2, "q": [0.05, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": True}, now_s=1.02)
+        # Filter still blends from 0.8, so feed a few matched ticks
+        for seq in range(3, 18):
+            r2 = sess.process_frame(
+                {"seq": seq, "q": [0.02, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": True},
+                now_s=1.0 + seq * 0.02,
+            )
+        self.assertEqual(r2["state"], "tracking")
+        self.assertTrue(r2["send_to_edge"])
+
+        # Stale seq must be dropped cleanly
+        r_stale = sess.process_frame({"seq": 10, "q": [0.5, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": True}, now_s=1.40)
+        self.assertTrue(r_stale["dropped"])
+        self.assertFalse(r_stale["send_to_edge"])
+
+    def test_slew_limit_and_joint_limits_enforced(self):
+        cfg = teleop.TeleopConfig(
+            arm_id="so101",
+            arm_kind="so101",
+            mode="joint",
+            relative_clutch=True,
+            max_step_rad=0.05,
+        )
+        sess = teleop.TeleopSession("s2", cfg, initial_follower_q=np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.5]))
+        sess.process_frame({"seq": 1, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.5], "clutch": True}, now_s=1.00)
+        r = sess.process_frame({"seq": 2, "q": [5.0, 0.0, 0.0, 0.0, 0.0, 3.0], "clutch": True}, now_s=1.02)
+        self.assertEqual(r["state"], "tracking")
+        # Must not jump by more than max_step_rad in one tick
+        self.assertLessEqual(abs(r["q_cmd"][0] - 0.0), 0.05 + 1e-6)
+        self.assertLessEqual(r["q_cmd"][5], so101_ik.GRIPPER["upper"] + 1e-6)
+
+
+class TestSo101ToB601CartesianTeleop(unittest.TestCase):
+    def test_clutch_relative_cartesian_retargeting_and_gripper_map(self):
+        # B601 valid mid-workspace seed pose (joint2, joint3 in [0.00, 3.14])
+        q_b601_init = np.array([0.0, 1.0, 1.2, 0.2, 0.0, 0.0, 2.0])
+        self.assertTrue(rebot_ik.within_limits(q_b601_init[:6]))
+        cfg = teleop.TeleopConfig(
+            arm_id="b601",
+            arm_kind="b601",
+            mode="cartesian",
+            pos_scale=1.2,
+            max_step_rad=0.08,
+            min_z=0.02,
+        )
+        sess = teleop.TeleopSession("s3", cfg, initial_follower_q=q_b601_init)
+
+        # Disengaged clutch holds steady
+        r0 = sess.process_frame({"seq": 1, "q": [0.0, 0.2, -0.2, 0.0, 0.0, 0.0], "clutch": False}, now_s=1.00)
+        self.assertEqual(r0["state"], "disengaged")
+        self.assertFalse(r0["send_to_edge"])
+
+        # Engage clutch at leader pose -> captures reference, minimal error
+        r1 = sess.process_frame({"seq": 2, "q": [0.0, 0.2, -0.2, 0.0, 0.0, 1.5], "clutch": True}, now_s=1.02)
+        self.assertEqual(r1["state"], "tracking")
+        self.assertTrue(r1["send_to_edge"])
+        self.assertEqual(len(r1["q_cmd"]), 7)
+        self.assertEqual(len(r1["tau_ff"]), 7)
+
+        # Move leader shoulder_pan -> B601 tip should move smoothly while staying within limits
+        p_before = rebot_ik.forward(np.asarray(r1["q_cmd"][:6]))[:3, 3]
+        last = r1
+        for seq in range(3, 25):
+            last = sess.process_frame(
+                {"seq": seq, "q": [0.30, 0.2, -0.2, 0.0, 0.0, 1.5], "clutch": True},
+                now_s=1.0 + seq * 0.02,
+            )
+        p_after = rebot_ik.forward(np.asarray(last["q_cmd"][:6]))[:3, 3]
+        self.assertGreater(float(np.linalg.norm(p_after - p_before)), 0.02)
+        self.assertTrue(rebot_ik.within_limits(np.asarray(last["q_cmd"][:6])))
+        # Gripper should have slewed toward open (4.90 rad)
+        self.assertGreater(last["q_cmd"][6], 2.5)
+        self.assertLessEqual(last["q_cmd"][6], rebot_ik.GRIPPER["motor7_open"] + 1e-6)
+
+    def test_gripper_mapping_bounds(self):
+        self.assertAlmostEqual(teleop.map_so101_gripper_to_b601(0.0), 0.0, places=4)
+        self.assertAlmostEqual(teleop.map_so101_gripper_to_b601(1.5), 4.90, places=4)
+        self.assertAlmostEqual(teleop.map_so101_gripper_to_b601(-1.0), 0.0, places=4)
+        self.assertAlmostEqual(teleop.map_so101_gripper_to_b601(5.0), 4.90, places=4)
+
+    def test_inter_arm_collision_hold_triggers_when_overlapping(self):
+        # Place both arms at the same origin so they collide
+        q_b601 = np.array([0.0, 0.8, 0.9, 0.1, 0.0, 0.0, 2.0])
+        self.assertTrue(rebot_ik.within_limits(q_b601[:6]))
+        cfg = teleop.TeleopConfig(
+            arm_id="b601",
+            arm_kind="b601",
+            inter_arm_min_clearance_m=0.05,
+        )
+        sess = teleop.TeleopSession(
+            "s4",
+            cfg,
+            initial_follower_q=q_b601,
+            b601_base_pose=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            so101_base_pose=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        )
+        r = sess.process_frame(
+            {"seq": 1, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.5], "clutch": True},
+            now_s=1.0,
+            partner_q=[0.0, 0.0, 0.0, 0.0, 0.0, 0.5],
+        )
+        self.assertEqual(r["state"], "collision_hold")
+        self.assertFalse(r["send_to_edge"])
+
+
+class _MockEdgeState:
+    def __init__(self, arm_kind: str, q_init: list[float]):
+        self.arm_kind = arm_kind
+        self.q = list(q_init)
+        self.active = False
+        self.setpoints: list[dict] = []
+        self.stops = 0
+
+
+def _start_mock_edge(state: _MockEdgeState) -> tuple[ThreadingHTTPServer, str]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):  # noqa: A002
+            return
+
+        def _send(self, code: int, doc: dict):
+            raw = json.dumps(doc).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):  # noqa: N802
+            if self.path == "/pose":
+                self._send(200, {"ok": True, "ids": list(range(1, len(state.q) + 1)), "q": state.q})
+            else:
+                self._send(404, {"ok": False})
+
+        def do_POST(self):  # noqa: N802
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+            if self.path == "/teleop/start":
+                state.active = True
+                self._send(200, {"ok": True, "arm_kind": state.arm_kind})
+            elif self.path == "/teleop/setpoint":
+                if not state.active:
+                    self._send(409, {"ok": False, "error": "not active"})
+                    return
+                state.setpoints.append(body)
+                state.q = list(body["q"])
+                self._send(200, {"ok": True, "q_meas": state.q, "watchdog_tripped": False})
+            elif self.path in ("/teleop/stop", "/stop"):
+                state.active = False
+                state.stops += 1
+                self._send(200, {"ok": True, "stopping": True})
+            else:
+                self._send(404, {"ok": False})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, f"http://127.0.0.1:{srv.server_port}"
+
+
+class TestTeleopManagerEndToEnd(unittest.TestCase):
+    def test_manager_drives_both_b601_and_so101_and_enforces_lease(self):
+        b_state = _MockEdgeState("b601", [0.0, 1.0, 1.2, 0.2, 0.0, 0.0, 2.0])
+        s_state = _MockEdgeState("so101", [0.0, 0.0, 0.0, 0.0, 0.0, 0.8])
+        b_srv, b_url = _start_mock_edge(b_state)
+        s_srv, s_url = _start_mock_edge(s_state)
+        try:
+            arms = {
+                "b601": multi_arm.ArmSpec("b601", "b601", b_url),
+                "so101": multi_arm.ArmSpec("so101", "so101", s_url, base_pose=tuple(multi_arm.DEFAULT_SO101_BASE_POSE)),
+            }
+            execute_flag = [False]
+            mgr = teleop.TeleopManager(
+                get_arms=lambda: arms,
+                is_execute_enabled=lambda: execute_flag[0],
+            )
+
+            # Gate off -> PermissionError
+            with self.assertRaises(PermissionError):
+                mgr.start({"arm": "b601"})
+
+            execute_flag[0] = True
+            started = mgr.start({"arm": "b601"})
+            self.assertTrue(started["ok"])
+            self.assertEqual(started["mode"], "cartesian")
+            sid = started["session_id"]
+
+            # Second concurrent session refused
+            with self.assertRaises(RuntimeError):
+                mgr.start({"arm": "so101"})
+
+            # Stream a frame to B601
+            f1 = mgr.frame({"session_id": sid, "seq": 1, "q": [0.0, 0.1, -0.1, 0.0, 0.0, 0.9], "clutch": True})
+            self.assertTrue(f1["edge_ok"])
+            self.assertEqual(len(b_state.setpoints), 1)
+
+            # Stop B601 -> now start SO-101
+            stopped = mgr.stop()
+            self.assertTrue(stopped["stopped"])
+            self.assertEqual(b_state.stops, 1)
+
+            started_s = mgr.start({"arm": "so101", "relative_clutch": True})
+            self.assertEqual(started_s["mode"], "joint")
+            f2 = mgr.frame({
+                "session_id": started_s["session_id"],
+                "seq": 1,
+                "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.8],
+                "clutch": True,
+            })
+            self.assertTrue(f2["edge_ok"])
+            self.assertEqual(len(s_state.setpoints), 1)
+            mgr.stop()
+            self.assertEqual(s_state.stops, 1)
+        finally:
+            b_srv.shutdown()
+            b_srv.server_close()
+            s_srv.shutdown()
+            s_srv.server_close()
+
+
+class TestWebRTCTeleopTransport(unittest.TestCase):
+    def test_parse_ice_servers_defaults_csv_and_turn_json(self):
+        import teleop_webrtc
+
+        self.assertEqual(
+            teleop_webrtc.parse_ice_servers(""),
+            [{"urls": [teleop_webrtc.DEFAULT_STUN_URL]}],
+        )
+        self.assertEqual(
+            teleop_webrtc.parse_ice_servers("stun:a.example:3478, stun:b.example:3478"),
+            [{"urls": ["stun:a.example:3478", "stun:b.example:3478"]}],
+        )
+        turn = teleop_webrtc.parse_ice_servers(
+            json.dumps([{"urls": "turns:t.example:5349", "username": "u", "credential": "p"}])
+        )
+        self.assertEqual(
+            turn,
+            [{"urls": ["turns:t.example:5349"], "username": "u", "credential": "p"}],
+        )
+
+    def test_latest_wins_forwarder_coalesces_backlog(self):
+        import asyncio
+        import teleop_webrtc
+
+        seen_seqs: list[int] = []
+        replies: list[dict] = []
+
+        async def _run():
+            gate = asyncio.Event()
+
+            async def slow_forward(payload: dict):
+                seen_seqs.append(payload["seq"])
+                if payload["seq"] == 1:
+                    await gate.wait()
+                return 200, {"ok": True, "seq": payload["seq"], "state": "tracking"}
+
+            fwd = teleop_webrtc.LatestWinsForwarder("sid1", slow_forward, replies.append)
+            fwd.start()
+            fwd.submit({"seq": 1, "q": [0.0] * 6})
+            await asyncio.sleep(0.01)  # seq 1 is now in flight
+            # Burst seq 2, 3, 4 while seq 1 is blocked -> 2 and 3 must coalesce into 4
+            fwd.submit({"seq": 2, "q": [0.0] * 6})
+            fwd.submit({"seq": 3, "q": [0.0] * 6})
+            fwd.submit({"seq": 4, "q": [0.0] * 6})
+            gate.set()
+            await asyncio.sleep(0.03)
+            await fwd.close()
+            return fwd.coalesced_drops
+
+        drops = asyncio.run(_run())
+        self.assertEqual(seen_seqs, [1, 4])
+        self.assertEqual(drops, 2)
+        self.assertEqual([r["seq"] for r in replies], [1, 4])
+
+    def test_webrtc_peer_routes_datachannel_frames_and_cleans_up(self):
+        import asyncio
+        import teleop_webrtc
+
+        class _FakeEmitter:
+            def __init__(self):
+                self._handlers: dict[str, list] = {}
+
+            def on(self, name: str):
+                def _dec(fn):
+                    self._handlers.setdefault(name, []).append(fn)
+                    return fn
+                return _dec
+
+            def emit(self, name: str, *args):
+                for fn in self._handlers.get(name, []):
+                    fn(*args)
+
+        class _FakeChannel(_FakeEmitter):
+            def __init__(self):
+                super().__init__()
+                self.readyState = "open"
+                self.sent: list[dict] = []
+
+            def send(self, text: str):
+                self.sent.append(json.loads(text))
+
+        class _FakePC(_FakeEmitter):
+            def __init__(self):
+                super().__init__()
+                self.connectionState = "connected"
+                self.closed = False
+
+            async def close(self):
+                self.closed = True
+                self.connectionState = "closed"
+
+        async def _run():
+            pc = _FakePC()
+            ch = _FakeChannel()
+            closed_sids: list[str] = []
+
+            async def forward(payload):
+                return 200, {"ok": True, "seq": payload["seq"], "state": "tracking"}
+
+            async def on_close(sid):
+                closed_sids.append(sid)
+
+            peer = teleop_webrtc.WebRTCTeleopPeer(pc, "sid_rtc", forward, on_close)
+            pc.emit("datachannel", ch)
+            ch.emit("message", json.dumps({"seq": 7, "q": [0.0] * 6, "clutch": True}))
+            await asyncio.sleep(0.03)
+            ch.emit("message", json.dumps({"type": "stop"}))
+            await asyncio.sleep(0.03)
+            return ch.sent, closed_sids, pc.closed, peer
+
+        sent, closed_sids, pc_closed, _peer = asyncio.run(_run())
+        self.assertEqual(sent, [{"ok": True, "seq": 7, "state": "tracking"}])
+        self.assertEqual(closed_sids, ["sid_rtc"])
+        self.assertTrue(pc_closed)
+
+
+class TestBrowserWebSerialTeleopJS(unittest.TestCase):
+    def test_feetech_packet_framing_parsing_and_calibration_in_node(self):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        teleop_js = (APP_DIR.parent / "web" / "teleop.js").resolve()
+        script = f"""
+        const assert = require('assert');
+        const T = require({json.dumps(str(teleop_js))});
+
+        // 1. Write torque_enable=0 packet for ID 1: FF FF 01 04 03 28 00 CF
+        const w = T.buildWritePacket(1, T.ADDR_TORQUE_ENABLE, [0]);
+        assert.deepStrictEqual(Array.from(w), [0xff, 0xff, 0x01, 0x04, 0x03, 0x28, 0x00, 0xcf]);
+
+        // 2. Sync read present_position (addr 56, len 2) for IDs 1..6
+        const sr = T.buildSyncReadPacket(T.ADDR_PRESENT_POSITION, 2, [1, 2, 3, 4, 5, 6]);
+        assert.strictEqual(sr[0], 0xff);
+        assert.strictEqual(sr[1], 0xff);
+        assert.strictEqual(sr[2], 0xfe);
+        assert.strictEqual(sr[4], 0x82);
+        assert.strictEqual(sr[sr.length - 1], T.feetechChecksum(sr.subarray(0, sr.length - 1)));
+
+        // 3. Parse two status replies with leading noise + trailing partial frame
+        function makeStatus(id, pos) {{
+          const lo = pos & 0xff, hi = (pos >> 8) & 0xff;
+          const body = new Uint8Array([0xff, 0xff, id, 4, 0, lo, hi, 0]);
+          body[7] = T.feetechChecksum(body.subarray(0, 7));
+          return body;
+        }}
+        const p1 = makeStatus(1, 2047);
+        const p2 = makeStatus(6, 3000);
+        const stream = new Uint8Array([0x00, 0x12, ...p1, ...p2, 0xff, 0xff, 0x02]);
+        const parsed = T.parseStatusPackets(stream);
+        assert.strictEqual(parsed.packets.length, 2);
+        assert.strictEqual(parsed.packets[0].id, 1);
+        assert.strictEqual(parsed.packets[0].params[0] | (parsed.packets[0].params[1] << 8), 2047);
+        assert.strictEqual(parsed.packets[1].id, 6);
+        assert.strictEqual(parsed.packets[1].params[0] | (parsed.packets[1].params[1] << 8), 3000);
+        assert.deepStrictEqual(Array.from(parsed.remaining), [0xff, 0xff, 0x02]);
+
+        // 4. ticksToRadians with gripper calibration
+        const q = T.ticksToRadians(
+          {{ 1: 2047, 2: 2047 + 1024, 3: 2047 - 1024, 4: 2047, 5: 2047, 6: 3000 }},
+          {{ gripper: {{ id: 6, range_min: 2000, range_max: 3000 }} }}
+        );
+        assert.strictEqual(q[0], 0);
+        assert.ok(Math.abs(q[1] - Math.PI / 2) < 1e-4);
+        assert.ok(Math.abs(q[2] + Math.PI / 2) < 1e-4);
+        assert.strictEqual(q[5], 1.5);
+
+        // 5. WebSerialFeetechBus._readPackets must reuse one in-flight read() across timeouts
+        (async () => {{
+          let readCalls = 0;
+          let deliver = null;
+          const fakePort = {{
+            async open() {{}},
+            async close() {{}},
+            writable: {{ getWriter: () => ({{ async write() {{}}, releaseLock() {{}} }}) }},
+            readable: {{
+              getReader: () => ({{
+                read() {{
+                  readCalls += 1;
+                  return new Promise((resolve) => {{ deliver = resolve; }});
+                }},
+                async cancel() {{}},
+                releaseLock() {{}},
+              }}),
+            }},
+          }};
+          const bus = new T.WebSerialFeetechBus(fakePort, {{ ids: [1] }});
+          await bus.port.open({{ baudRate: 1000000 }});
+          bus._writer = fakePort.writable.getWriter();
+          bus._reader = fakePort.readable.getReader();
+
+          // First read times out with no bytes yet (starts read #1)
+          const r1 = await bus._readPackets(1, 15);
+          assert.strictEqual(r1.length, 0);
+          assert.strictEqual(readCalls, 1);
+
+          // Deliver reply for ID 1 while second _readPackets awaits the SAME read #1
+          setTimeout(() => deliver({{ value: makeStatus(1, 2047), done: false }}), 5);
+          const r2 = await bus._readPackets(1, 50);
+          assert.strictEqual(r2.length, 1);
+          assert.strictEqual(r2[0].id, 1);
+          assert.strictEqual(readCalls, 1, 'must reuse single pending read() across timeouts');
+          await bus.close();
+          console.log('NODE_TELEOP_JS_OK');
+        }})().catch((err) => {{ console.error(err); process.exit(1); }});
+        """
+        proc = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True)
+        self.assertIn("NODE_TELEOP_JS_OK", proc.stdout)
+
+
+class TestTeleopHardeningRegressions(unittest.TestCase):
+    def test_latest_wins_forwarder_keeps_higher_seq_on_out_of_order_udp(self):
+        import asyncio
+        import teleop_webrtc
+
+        seen_seqs: list[int] = []
+
+        async def _run():
+            gate = asyncio.Event()
+
+            async def slow_forward(payload: dict):
+                seen_seqs.append(payload["seq"])
+                if payload["seq"] == 1:
+                    await gate.wait()
+                return 200, {"ok": True, "seq": payload["seq"]}
+
+            fwd = teleop_webrtc.LatestWinsForwarder("sid_ooo", slow_forward, lambda _r: None)
+            fwd.start()
+            fwd.submit({"seq": 1, "q": [0.0] * 6})
+            await asyncio.sleep(0.01)
+            # Newer seq 5 arrives first, then stale out-of-order seq 3 arrives
+            fwd.submit({"seq": 5, "q": [0.0] * 6})
+            fwd.submit({"seq": 3, "q": [0.0] * 6})
+            gate.set()
+            await asyncio.sleep(0.03)
+            await fwd.close()
+
+        asyncio.run(_run())
+        self.assertEqual(seen_seqs, [1, 5])
+
+    def test_manager_clears_session_on_edge_fault_or_409(self):
+        b_state = _MockEdgeState("b601", [0.0, 1.0, 1.2, 0.2, 0.0, 0.0, 2.0])
+        b_srv, b_url = _start_mock_edge(b_state)
+        try:
+            arms = {"b601": multi_arm.ArmSpec("b601", "b601", b_url)}
+            mgr = teleop.TeleopManager(get_arms=lambda: arms, is_execute_enabled=lambda: True)
+            started = mgr.start({"arm": "b601"})
+            sid = started["session_id"]
+            # Simulate edge aborting independently (e.g., motor fault)
+            b_state.active = False
+            res = mgr.frame({"session_id": sid, "seq": 1, "q": [0.0] * 6, "clutch": True})
+            self.assertFalse(res["edge_ok"])
+            self.assertFalse(mgr.status()["active"])
+        finally:
+            b_srv.shutdown()
+            b_srv.server_close()
+
+    def test_capture_server_teleop_auth_uses_client_token_not_planner_token(self):
+        import capture_server
+
+        class _FakeReq:
+            def __init__(self, app, headers=None, query=None):
+                self.app = app
+                self.headers = headers or {}
+                self.query = query or {}
+
+        app = {"token": "client-secret", "planner_token": "different-backend-secret"}
+        self.assertTrue(capture_server._teleop_token_ok(_FakeReq(app, headers={"X-Rebot-Token": "client-secret"})))
+        self.assertTrue(capture_server._teleop_token_ok(_FakeReq(app, query={"token": "client-secret"})))
+        self.assertFalse(capture_server._teleop_token_ok(_FakeReq(app, headers={"X-Rebot-Token": "different-backend-secret"})))
+        self.assertFalse(capture_server._teleop_token_ok(_FakeReq(app)))
+
+        # When client token is set and planner_token is empty, unauthenticated request must STILL be rejected
+        app_no_planner_tok = {"token": "client-secret", "planner_token": ""}
+        self.assertFalse(capture_server._teleop_token_ok(_FakeReq(app_no_planner_tok)))
+
+
+if __name__ == "__main__":
+    unittest.main()

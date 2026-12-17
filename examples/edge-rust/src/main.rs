@@ -33,7 +33,7 @@ use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -4464,10 +4464,212 @@ struct Request {
     body: Vec<u8>,
 }
 
+const DEFAULT_TELEOP_HZ: u64 = 50;
+const DEFAULT_TELEOP_WATCHDOG_MS: u64 = 250;
+const DEFAULT_TELEOP_MAX_STEP_RAD: f64 = 0.08;
+const TELEOP_GLITCH_RAD: f64 = 0.25;
+
+#[derive(Debug, Clone)]
+struct TeleopSlot {
+    active: bool,
+    ids: Vec<u8>,
+    hz: u64,
+    watchdog_ms: u64,
+    max_step_rad: f64,
+    last_seq: i64,
+    last_rx: Instant,
+    q_target: Vec<f64>,
+    q_cmd: Vec<f64>,
+    q_meas: Vec<f64>,
+    tau_ff: Vec<f64>,
+    watchdog_tripped: bool,
+    fault: Option<String>,
+}
+
+impl Default for TeleopSlot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            ids: Vec::new(),
+            hz: DEFAULT_TELEOP_HZ,
+            watchdog_ms: DEFAULT_TELEOP_WATCHDOG_MS,
+            max_step_rad: DEFAULT_TELEOP_MAX_STEP_RAD,
+            last_seq: -1,
+            last_rx: Instant::now(),
+            q_target: Vec::new(),
+            q_cmd: Vec::new(),
+            q_meas: Vec::new(),
+            tau_ff: Vec::new(),
+            watchdog_tripped: false,
+            fault: None,
+        }
+    }
+}
+
+fn clamp_teleop_vec(q_prev: &[f64], q_target: &[f64], max_step: f64) -> Vec<f64> {
+    let limit = max_step.abs().clamp(0.005, 0.25);
+    q_prev
+        .iter()
+        .zip(q_target.iter())
+        .map(|(p, t)| p + (t - p).clamp(-limit, limit))
+        .collect()
+}
+
+fn resolve_teleop_gains(
+    args: &ServeArgs,
+    ids: &[u8],
+    models: &[Model],
+    kp_override: Option<f64>,
+    kd_override: Option<f64>,
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    let (kp_base, kp_overrides) = parse_gain_spec(&args.kp_spec, 50.0, MAX_KP, "kp")?;
+    let (kd_base, kd_overrides) = parse_gain_spec(&args.kd_spec, 3.0, MAX_KD, "kd")?;
+    let mut kp = Vec::with_capacity(ids.len());
+    let mut kd = Vec::with_capacity(ids.len());
+    for (idx, &id) in ids.iter().enumerate() {
+        let model = models[idx];
+        let raw_kp = kp_override
+            .unwrap_or_else(|| *kp_overrides.get(&id).unwrap_or(&kp_base));
+        let raw_kd = kd_override
+            .unwrap_or_else(|| *kd_overrides.get(&id).unwrap_or(&kd_base));
+        kp.push(raw_kp.clamp(0.0, model.kp));
+        kd.push(raw_kd.clamp(0.0, model.kd));
+    }
+    Ok((kp, kd))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_teleop_loop<T: Transport>(
+    bus: T,
+    ids: Vec<u8>,
+    models: Vec<Model>,
+    kp: Vec<f64>,
+    kd: Vec<f64>,
+    can_watchdog_ms: u32,
+    tx_pace_us: u64,
+    slot: &Arc<Mutex<TeleopSlot>>,
+    stop_flag: &AtomicBool,
+    wake: &Arc<(Mutex<bool>, Condvar)>,
+    ready_tx: Option<mpsc::SyncSender<Result<Vec<f64>>>>,
+) -> Result<()> {
+    let (hz, watchdog_ms, max_step_rad) = {
+        let s = slot.lock().unwrap_or_else(|e| e.into_inner());
+        (s.hz.clamp(10, 100), s.watchdog_ms.clamp(100, 2000), s.max_step_rad)
+    };
+
+    let mut arm = Arm::new(bus, ids.clone(), models, kp, kd, hz as u32)
+        .with_runtime_safety(can_watchdog_ms, tx_pace_us);
+    if let Err(err) = arm.bring_up() {
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(Err(Error::new(err.0.clone())));
+        }
+        return Err(err);
+    }
+    if let Err(err) = arm.start_telemetry() {
+        let _ = arm.disable_owned();
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(Err(Error::new(err.0.clone())));
+        }
+        return Err(err);
+    }
+
+    let q_seed = arm.start.clone();
+    {
+        let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+        s.ids = ids.clone();
+        s.q_cmd = q_seed.clone();
+        s.q_target = q_seed.clone();
+        s.q_meas = q_seed.clone();
+        s.tau_ff = vec![0.0; ids.len()];
+        s.last_seq = -1;
+        s.last_rx = Instant::now();
+        s.watchdog_tripped = false;
+        s.fault = None;
+        s.active = true;
+    }
+    if let Some(tx) = ready_tx {
+        let _ = tx.send(Ok(q_seed.clone()));
+    }
+
+    let period = Duration::from_secs_f64(1.0 / hz as f64);
+    let mut prev_meas = q_seed;
+
+    while !stop_flag.load(Ordering::SeqCst) {
+        let tick_start = Instant::now();
+        let (q_next, tau_ff) = {
+            let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if !s.active {
+                break;
+            }
+            let expired = s.last_rx.elapsed() >= Duration::from_millis(watchdog_ms);
+            s.watchdog_tripped = expired;
+            let desired = if expired { s.q_cmd.clone() } else { s.q_target.clone() };
+            let next = clamp_teleop_vec(&s.q_cmd, &desired, max_step_rad);
+            s.q_cmd = next.clone();
+            (next, s.tau_ff.clone())
+        };
+
+        if let Err(err) = arm.command(&q_next, Some(&tau_ff), None, false) {
+            let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+            s.fault = Some(err.0);
+            s.active = false;
+            break;
+        }
+
+        // Read feedback from the background reader thread when active (or
+        // strict poll_available otherwise) so fault frames abort immediately.
+        let fb_res = if arm.telemetry_active {
+            if let Some(fault) = arm.bus.reader_fault() {
+                Err(Error::new(fault))
+            } else {
+                Ok(arm.bus.latest_states().unwrap_or_else(|| vec![None; arm.ids.len()]))
+            }
+        } else {
+            arm.bus.poll_available(&arm.ids, &arm.models)
+        };
+        match fb_res {
+            Ok(states) => {
+                let mut q_meas = prev_meas.clone();
+                for (idx, st) in states.iter().enumerate() {
+                    if let Some(st) = st {
+                        // Single-tick encoder glitch rejection (|dq| > 0.25 rad)
+                        if (st.position - prev_meas[idx]).abs() <= TELEOP_GLITCH_RAD {
+                            q_meas[idx] = st.position;
+                        }
+                    }
+                }
+                prev_meas = q_meas.clone();
+                let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+                s.q_meas = q_meas;
+            }
+            Err(err) => {
+                let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+                s.fault = Some(err.0);
+                s.active = false;
+                break;
+            }
+        }
+
+        if let Some(rem) = period.checked_sub(tick_start.elapsed()) {
+            let (lock, cvar) = &**wake;
+            let stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !*stopped && !stop_flag.load(Ordering::SeqCst) {
+                let _ = cvar.wait_timeout(stopped, rem);
+            }
+        }
+    }
+
+    arm.stop_telemetry();
+    let _ = arm.disable_owned();
+    let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+    s.active = false;
+    Ok(())
+}
+
 struct ServerState {
     args: ServeArgs,
     started: Instant,
-    playing: AtomicBool,
+    playing: Arc<AtomicBool>,
     stopping: AtomicBool,
     child: AtomicI32,
     // A pidfd pins the child's identity, so /stop can signal it without the
@@ -4476,6 +4678,10 @@ struct ServerState {
     // pidfd_lock serializes using the fd against closing it after the wait.
     child_pidfd: AtomicI32,
     pidfd_lock: Mutex<()>,
+    teleop: Arc<Mutex<TeleopSlot>>,
+    teleop_stop: Arc<AtomicBool>,
+    teleop_wake: Arc<(Mutex<bool>, Condvar)>,
+    teleop_thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 fn is_loopback(listen: &str) -> bool {
@@ -4526,16 +4732,20 @@ fn serve(mut args: ServeArgs) -> Result<i32> {
             "X-Rebot-Token".to_string()
         }
     );
-    println!("  GET  /health   GET /pose   POST /play?dry=1   POST /play   POST /stop");
+    println!("  GET  /health   GET /pose   POST /play?dry=1   POST /play   POST /stop   POST /teleop/*");
 
     let state = Arc::new(ServerState {
         args,
         started: Instant::now(),
-        playing: AtomicBool::new(false),
+        playing: Arc::new(AtomicBool::new(false)),
         stopping: AtomicBool::new(false),
         child: AtomicI32::new(0),
         child_pidfd: AtomicI32::new(-1),
         pidfd_lock: Mutex::new(()),
+        teleop: Arc::new(Mutex::new(TeleopSlot::default())),
+        teleop_stop: Arc::new(AtomicBool::new(false)),
+        teleop_wake: Arc::new((Mutex::new(false), Condvar::new())),
+        teleop_thread: Mutex::new(None),
     });
 
     for connection in listener.incoming() {
@@ -4775,6 +4985,19 @@ fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
 
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/pose") => {
+            {
+                let s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
+                if s.active {
+                    let q: Vec<f64> = s.q_meas.iter().map(|v| round6(*v)).collect();
+                    return (200, serde_json::json!({
+                        "ids": s.ids,
+                        "q": q,
+                        "timestamp": utc_timestamp(),
+                        "channel": state.args.channel,
+                        "note": "live teleop snapshot (cached feedback)",
+                    }));
+                }
+            }
             let ids = request
                 .query
                 .get("ids")
@@ -4787,7 +5010,15 @@ fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
         }
         ("POST", "/play") => handle_play(state, request),
         ("POST", "/stop") => stop(state),
-        ("GET", "/play") | ("POST", "/pose") | ("GET", "/stop") => {
+        ("POST", "/teleop/start") => handle_teleop_start(state, request),
+        ("POST", "/teleop/setpoint") => handle_teleop_setpoint(state, request),
+        ("POST", "/teleop/stop") => handle_teleop_stop(state),
+        ("GET", "/play")
+        | ("POST", "/pose")
+        | ("GET", "/stop")
+        | ("GET", "/teleop/start")
+        | ("GET", "/teleop/setpoint")
+        | ("GET", "/teleop/stop") => {
             (405, serde_json::json!({ "ok": false, "error": "wrong method for this path" }))
         }
         _ => (404, serde_json::json!({ "ok": false, "error": "no such path" })),
@@ -4803,8 +5034,251 @@ fn health(state: &ServerState) -> serde_json::Value {
         "allow_execute": state.args.allow_execute,
         "gripper_stall_s": state.args.gripper_stall,
         "playing": state.playing.load(Ordering::SeqCst),
+        "teleop_active": state.teleop.lock().unwrap_or_else(|e| e.into_inner()).active,
         "uptime_s": state.started.elapsed().as_secs(),
     })
+}
+
+
+fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
+    if !state.args.allow_execute {
+        return (403, serde_json::json!({
+            "ok": false,
+            "error": "execution is disabled: start the server with --allow-execute",
+        }));
+    }
+    let parsed: serde_json::Value = if request.body.is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_slice(&request.body) {
+            Ok(v) => v,
+            Err(err) => {
+                return (400, serde_json::json!({ "ok": false, "error": format!("invalid JSON: {err}") }));
+            }
+        }
+    };
+    let ids = match parse_ids(&state.args.ids_spec) {
+        Ok(ids) => ids,
+        Err(err) => return (500, serde_json::json!({ "ok": false, "error": err.0 })),
+    };
+    let models = match parse_model_spec(&state.args.model_spec, &state.args.model, &ids) {
+        Ok(m) => m,
+        Err(err) => return (500, serde_json::json!({ "ok": false, "error": err.0 })),
+    };
+    let hz = parsed.get("hz").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_TELEOP_HZ).clamp(10, 100);
+    let watchdog_ms = parsed.get("watchdog_ms").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_TELEOP_WATCHDOG_MS).clamp(100, 2000);
+    let max_step_rad = parsed
+        .get("max_step_rad")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(DEFAULT_TELEOP_MAX_STEP_RAD)
+        .clamp(0.005, 0.25);
+    let kp_override = parsed.get("kp").and_then(|v| v.as_f64()).filter(|v| v.is_finite());
+    let kd_override = parsed.get("kd").and_then(|v| v.as_f64()).filter(|v| v.is_finite());
+    let (kp, kd) = match resolve_teleop_gains(&state.args, &ids, &models, kp_override, kd_override) {
+        Ok(gains) => gains,
+        Err(err) => return (500, serde_json::json!({ "ok": false, "error": err.0 })),
+    };
+    if !can_is_up(&state.args.channel) {
+        return (503, serde_json::json!({
+            "ok": false,
+            "error": format!("{} is not UP; bring up the CAN interface before starting teleop", state.args.channel),
+        }));
+    }
+
+    if state.playing.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return (409, serde_json::json!({
+            "ok": false,
+            "error": "a trajectory or teleop session is already active; POST /stop first",
+        }));
+    }
+    if let Some(prev) = state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = prev.join();
+    }
+    state.teleop_stop.store(false, Ordering::SeqCst);
+    {
+        let mut stopped = state.teleop_wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = false;
+    }
+    {
+        let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
+        *s = TeleopSlot {
+            active: false,
+            ids: ids.clone(),
+            hz,
+            watchdog_ms,
+            max_step_rad,
+            q_target: vec![0.0; ids.len()],
+            q_cmd: vec![0.0; ids.len()],
+            q_meas: vec![0.0; ids.len()],
+            tau_ff: vec![0.0; ids.len()],
+            ..TeleopSlot::default()
+        };
+    }
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Vec<f64>>>(1);
+    let channel = state.args.channel.clone();
+    let can_watchdog_ms = state.args.can_watchdog_ms;
+    let tx_pace_us = state.args.tx_pace_us;
+    let playing = Arc::clone(&state.playing);
+    let stop_flag = Arc::clone(&state.teleop_stop);
+    let wake = Arc::clone(&state.teleop_wake);
+    let slot = Arc::clone(&state.teleop);
+    let handle = thread::spawn(move || {
+        let res = CanBus::open(&channel).and_then(|bus| {
+            run_teleop_loop(
+                bus,
+                ids,
+                models,
+                kp,
+                kd,
+                can_watchdog_ms,
+                tx_pace_us,
+                &slot,
+                &stop_flag,
+                &wake,
+                Some(ready_tx.clone()),
+            )
+        });
+        if let Err(err) = res {
+            let _ = ready_tx.send(Err(Error::new(err.0.clone())));
+            let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+            s.fault = Some(err.0);
+            s.active = false;
+        }
+        playing.store(false, Ordering::SeqCst);
+    });
+
+    match ready_rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Ok(initial_q)) => {
+            *state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+            (200, serde_json::json!({
+                "ok": true,
+                "arm_kind": "b601",
+                "hz": hz,
+                "watchdog_ms": watchdog_ms,
+                "max_step_rad": max_step_rad,
+                "initial_q": initial_q,
+            }))
+        }
+        Ok(Err(err)) => {
+            let _ = handle.join();
+            (503, serde_json::json!({
+                "ok": false,
+                "error": format!("teleop bring-up failed: {}", err.0),
+            }))
+        }
+        Err(_) => {
+            state.teleop_stop.store(true, Ordering::SeqCst);
+            {
+                let mut stopped = state.teleop_wake.0.lock().unwrap_or_else(|e| e.into_inner());
+                *stopped = true;
+                state.teleop_wake.1.notify_all();
+            }
+            *state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+            (503, serde_json::json!({
+                "ok": false,
+                "error": "teleop bring-up timed out waiting for CAN motors",
+            }))
+        }
+    }
+}
+
+fn handle_teleop_setpoint(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
+    if !state.args.allow_execute {
+        return (403, serde_json::json!({
+            "ok": false,
+            "error": "execution is disabled: start the server with --allow-execute",
+        }));
+    }
+    let parsed: serde_json::Value = match serde_json::from_slice(&request.body) {
+        Ok(v) => v,
+        Err(err) => return (400, serde_json::json!({ "ok": false, "error": format!("invalid JSON: {err}") })),
+    };
+    let seq = parsed.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+    let q_arr = match parsed.get("q").and_then(|v| v.as_array()) {
+        Some(arr) if !arr.is_empty() => arr,
+        _ => return (400, serde_json::json!({ "ok": false, "error": "setpoint 'q' must be a non-empty float array" })),
+    };
+    let mut q = Vec::with_capacity(q_arr.len());
+    for (i, v) in q_arr.iter().enumerate() {
+        match v.as_f64() {
+            Some(f) if f.is_finite() => q.push(f),
+            _ => return (400, serde_json::json!({ "ok": false, "error": format!("non-finite q[{i}]") })),
+        }
+    }
+    let tau_ff: Option<Vec<f64>> = match parsed.get("tau_ff") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => match v.as_array() {
+            Some(arr) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for (i, item) in arr.iter().enumerate() {
+                    match item.as_f64() {
+                        Some(f) if f.is_finite() => out.push(f),
+                        _ => {
+                            return (400, serde_json::json!({
+                                "ok": false,
+                                "error": format!("non-finite tau_ff[{i}]"),
+                            }));
+                        }
+                    }
+                }
+                Some(out)
+            }
+            None => {
+                return (400, serde_json::json!({
+                    "ok": false,
+                    "error": "tau_ff must be an array of finite numbers",
+                }));
+            }
+        },
+    };
+
+    let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
+    if !s.active {
+        return (409, serde_json::json!({
+            "ok": false,
+            "error": s.fault.clone().unwrap_or_else(|| "teleop is not active; POST /teleop/start first".into()),
+            "fault": s.fault,
+        }));
+    }
+    if q.len() != s.q_cmd.len() {
+        return (400, serde_json::json!({
+            "ok": false,
+            "error": format!("expected {} joint angles, got {}", s.q_cmd.len(), q.len()),
+        }));
+    }
+    if let Some(ref tau) = tau_ff {
+        if tau.len() != s.q_cmd.len() {
+            return (400, serde_json::json!({
+                "ok": false,
+                "error": format!("expected {} tau_ff entries, got {}", s.q_cmd.len(), tau.len()),
+            }));
+        }
+    }
+    let dropped = seq <= s.last_seq;
+    if !dropped {
+        s.last_seq = seq;
+        s.last_rx = Instant::now();
+        s.q_target = q;
+        if let Some(tau) = tau_ff {
+            s.tau_ff = tau;
+        }
+        s.watchdog_tripped = false;
+    }
+    (200, serde_json::json!({
+        "ok": true,
+        "dropped": dropped,
+        "seq": seq,
+        "q_cmd": s.q_cmd,
+        "q_meas": s.q_meas,
+        "watchdog_tripped": s.watchdog_tripped,
+        "fault": s.fault,
+    }))
+}
+
+fn handle_teleop_stop(state: &ServerState) -> (u16, serde_json::Value) {
+    stop(state)
 }
 
 fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
@@ -5160,9 +5634,37 @@ fn stop(state: &ServerState) -> (u16, serde_json::Value) {
     }
     // Hold the pidfd lock across the whole decision so the child cannot be
     // reaped (pidfd closed, pid cleared) between reading the pid and signaling.
+    let was_teleop = {
+        let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
+        let active = s.active;
+        s.active = false;
+        active
+    };
+    state.teleop_stop.store(true, Ordering::SeqCst);
+    {
+        let mut stopped = state.teleop_wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = true;
+        state.teleop_wake.1.notify_all();
+    }
+    let joined_teleop = {
+        let handle = state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = handle {
+            let _ = h.join();
+            true
+        } else {
+            false
+        }
+    };
     let _guard = state.pidfd_lock.lock().unwrap();
     let pid = state.child.load(Ordering::SeqCst);
     if pid <= 0 {
+        if was_teleop || joined_teleop {
+            return (200, serde_json::json!({
+                "ok": true,
+                "stopping": true,
+                "note": "teleop stopped",
+            }));
+        }
         return (200, serde_json::json!({
             "ok": true,
             "stopping": false,
@@ -6923,11 +7425,15 @@ mod tests {
                 ..ServeArgs::default()
             },
             started: Instant::now(),
-            playing: AtomicBool::new(false),
+            playing: Arc::new(AtomicBool::new(false)),
             stopping: AtomicBool::new(false),
             child: AtomicI32::new(0),
             child_pidfd: AtomicI32::new(-1),
             pidfd_lock: Mutex::new(()),
+            teleop: Arc::new(Mutex::new(TeleopSlot::default())),
+            teleop_stop: Arc::new(AtomicBool::new(false)),
+            teleop_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            teleop_thread: Mutex::new(None),
         }
     }
 
@@ -8028,5 +8534,174 @@ mod tests {
             started_at >= target_ms,
             "started_at_ms {started_at} preceded target_ms {target_ms}"
         );
+    }
+
+    #[test]
+    fn teleop_loop_brings_up_clamps_steps_and_disables_on_stop() {
+        let slot = Arc::new(Mutex::new(TeleopSlot {
+            hz: 50,
+            watchdog_ms: 200,
+            max_step_rad: 0.05,
+            ..TeleopSlot::default()
+        }));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+
+        let slot_t = Arc::clone(&slot);
+        let stop_t = Arc::clone(&stop_flag);
+        let wake_t = Arc::clone(&wake);
+        let handle = thread::spawn(move || {
+            let mock = MockBus::new(&[(1, 0.25), (2, 1.0)]);
+            run_teleop_loop(
+                mock,
+                vec![1, 2],
+                vec![model("rs-00"), model("rs-00")],
+                vec![50.0, 50.0],
+                vec![3.0, 3.0],
+                0,
+                0,
+                &slot_t,
+                &stop_t,
+                &wake_t,
+                Some(ready_tx),
+            )
+            .unwrap();
+        });
+
+        let initial_q = ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ready channel")
+            .expect("bring_up must succeed");
+        assert!((initial_q[0] - 0.25).abs() < 1e-6);
+        assert!((initial_q[1] - 1.0).abs() < 1e-6);
+
+        // Push a large step and verify per-tick slew clamping
+        {
+            let mut s = slot.lock().unwrap();
+            assert!(s.active);
+            s.last_seq = 1;
+            s.last_rx = Instant::now();
+            s.q_target = vec![1.25, 1.0];
+        }
+        thread::sleep(Duration::from_millis(35));
+        {
+            let s = slot.lock().unwrap();
+            assert!(s.q_cmd[0] > 0.25, "motor 1 should have stepped toward target");
+            assert!(s.q_cmd[0] < 1.0, "slew clamp must prevent instant jump");
+        }
+
+        // Stop cleanly via stop_flag + condvar
+        stop_flag.store(true, Ordering::SeqCst);
+        {
+            let mut stopped = wake.0.lock().unwrap();
+            *stopped = true;
+            wake.1.notify_all();
+        }
+        handle.join().unwrap();
+        let s = slot.lock().unwrap();
+        assert!(!s.active);
+        assert!(s.fault.is_none());
+    }
+
+    #[test]
+    fn teleop_loop_aborts_immediately_on_motor_fault_frame() {
+        let slot = Arc::new(Mutex::new(TeleopSlot {
+            hz: 50,
+            watchdog_ms: 500,
+            max_step_rad: 0.05,
+            ..TeleopSlot::default()
+        }));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+
+        let slot_t = Arc::clone(&slot);
+        let stop_t = Arc::clone(&stop_flag);
+        let wake_t = Arc::clone(&wake);
+        let handle = thread::spawn(move || {
+            let mock = MockBus::new(&[(1, 0.0)]).faults_after(1, 2);
+            let _ = run_teleop_loop(
+                mock,
+                vec![1],
+                vec![model("rs-00")],
+                vec![50.0],
+                vec![3.0],
+                0,
+                0,
+                &slot_t,
+                &stop_t,
+                &wake_t,
+                Some(ready_tx),
+            );
+        });
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ready channel")
+            .expect("bring_up must succeed");
+        handle.join().unwrap();
+
+        let s = slot.lock().unwrap();
+        assert!(!s.active, "teleop must stop on motor fault");
+        assert!(
+            s.fault
+                .as_deref()
+                .unwrap_or("")
+                .contains("reported a fault frame"),
+            "expected motor fault message, got {:?}",
+            s.fault
+        );
+    }
+
+    #[test]
+    fn teleop_http_routes_validate_methods_pose_and_tau_ff() {
+        let locked = serve_state(false, "sec");
+        let (st, _) = route(&locked, &http_request("POST", "/teleop/start", Some("sec"), "{}"));
+        assert_eq!(st, 403);
+
+        let state = serve_state(true, "sec");
+        for path in ["/teleop/start", "/teleop/setpoint", "/teleop/stop"] {
+            let (st, _) = route(&state, &http_request("GET", path, Some("sec"), ""));
+            assert_eq!(st, 405, "GET {path} must be 405");
+        }
+        let h = health(&state);
+        assert_eq!(h["teleop_active"], false);
+
+        // Simulate active teleop slot to test setpoint validation and cached GET /pose
+        {
+            let mut s = state.teleop.lock().unwrap();
+            s.active = true;
+            s.ids = vec![1, 2];
+            s.q_cmd = vec![0.1, 0.2];
+            s.q_target = vec![0.1, 0.2];
+            s.q_meas = vec![0.11, 0.22];
+            s.tau_ff = vec![0.0, 0.0];
+        }
+        let (st_pose, pose) = route(&state, &http_request("GET", "/pose", Some("sec"), ""));
+        assert_eq!(st_pose, 200);
+        assert_eq!(pose["ids"], serde_json::json!([1, 2]));
+        assert_eq!(pose["q"], serde_json::json!([0.11, 0.22]));
+
+        // Wrong-length tau_ff must be 400
+        let (st_bad_tau, _) = route(
+            &state,
+            &http_request("POST", "/teleop/setpoint", Some("sec"), r#"{"seq":1,"q":[0.1,0.2],"tau_ff":[0.5]}"#),
+        );
+        assert_eq!(st_bad_tau, 400);
+
+        // Valid setpoint + stale drop
+        let (st_ok, body_ok) = route(
+            &state,
+            &http_request("POST", "/teleop/setpoint", Some("sec"), r#"{"seq":5,"q":[0.15,0.25],"tau_ff":[0.1,-0.2]}"#),
+        );
+        assert_eq!(st_ok, 200);
+        assert_eq!(body_ok["dropped"], false);
+        let (st_stale, body_stale) = route(
+            &state,
+            &http_request("POST", "/teleop/setpoint", Some("sec"), r#"{"seq":5,"q":[0.3,0.3]}"#),
+        );
+        assert_eq!(st_stale, 200);
+        assert_eq!(body_stale["dropped"], true);
     }
 }

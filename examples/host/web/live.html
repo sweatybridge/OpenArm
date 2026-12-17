@@ -420,6 +420,10 @@
         <button class="chip" id="tapMode" type="button">Tap: plan</button>
       </div>
     </span>
+    <button class="chip" id="leaderTeleopBtn" type="button"
+            title="Connect a USB SO-101 leader arm via Web Serial and stream over WebRTC DataChannel">Leader: off</button>
+    <button class="chip" id="leaderClutchBtn" type="button" hidden
+            title="Hold Space or click to engage/disengage teleop clutch">Clutch: off</button>
   </span>
   <span id="state">idle</span>
 </header>
@@ -591,6 +595,7 @@
 <script src="/markers.js"></script>
 <script src="/cad-renderer.js"></script>
 <script src="/fused-view.js"></script>
+<script src="/teleop.js"></script>
 <script>
 "use strict";
 const $ = (selector) => document.querySelector(selector);
@@ -6477,7 +6482,132 @@ function initLibraryUI() {
   if (initialTab !== "library") fetchLibrary();
 }
 
+function initLeaderTeleopUI() {
+  const btn = $("#leaderTeleopBtn");
+  const clutchBtn = $("#leaderClutchBtn");
+  if (!btn || !window.RebotTeleop) return;
+  if (!window.RebotTeleop.WebSerialFeetechBus.isSupported()) {
+    btn.title = "Web Serial requires Chrome or Edge over HTTPS/localhost";
+  }
+
+  let activeSession = null;
+  let connecting = false;
+  let clutchEngaged = false;
+
+  function renderClutch() {
+    if (!clutchBtn) return;
+    clutchBtn.hidden = !activeSession;
+    clutchBtn.classList.toggle("on", clutchEngaged);
+    clutchBtn.textContent = clutchEngaged ? "Clutch: ON" : "Clutch: off";
+  }
+
+  function releaseClutch() {
+    if (!clutchEngaged) return;
+    clutchEngaged = false;
+    renderClutch();
+  }
+
+  async function stopLeader() {
+    if (!activeSession) return;
+    const s = activeSession;
+    activeSession = null;
+    clutchEngaged = false;
+    btn.classList.remove("on");
+    btn.textContent = "Leader: off";
+    renderClutch();
+    await s.stop();
+  }
+
+  btn.addEventListener("click", async () => {
+    if (connecting) return;
+    if (activeSession) {
+      await stopLeader();
+      return;
+    }
+    const targetArm = (typeof state === "object" && state.activeArm) ? state.activeArm : "b601";
+    connecting = true;
+    btn.disabled = true;
+    btn.textContent = "Leader: connecting...";
+    try {
+      activeSession = await window.RebotTeleop.startWebSerialTeleop({
+        arm: targetArm,
+        hz: 50,
+        token: (typeof state === "object" && state.token) ? state.token : "",
+        getClutch: () => clutchEngaged,
+        onTelemetry: (t) => {
+          if (!activeSession) return;
+          const st = t.state || (t.ok ? "ok" : "err");
+          btn.textContent = `Leader (${activeSession.arm} · ${activeSession.transport}): ${st}`;
+        },
+        onError: (err) => {
+          console.warn("leader serial read error:", err);
+        },
+        onStop: () => {
+          activeSession = null;
+          clutchEngaged = false;
+          btn.classList.remove("on");
+          btn.textContent = "Leader: off";
+          renderClutch();
+        },
+      });
+      btn.classList.add("on");
+      btn.textContent = `Leader (${activeSession.arm} · ${activeSession.transport}): ready`;
+      renderClutch();
+    } catch (err) {
+      activeSession = null;
+      btn.classList.remove("on");
+      btn.textContent = "Leader: off";
+      renderClutch();
+      if (typeof status === "function") status("leader teleop failed: " + err.message, "bad");
+    } finally {
+      connecting = false;
+      btn.disabled = false;
+    }
+  });
+
+  if (clutchBtn) {
+    clutchBtn.addEventListener("click", () => {
+      if (!activeSession) return;
+      clutchEngaged = !clutchEngaged;
+      renderClutch();
+    });
+  }
+
+  if (stopAllButton) {
+    stopAllButton.addEventListener("click", () => {
+      stopLeader();
+    });
+  }
+
+  window.addEventListener("keydown", (ev) => {
+    if (!activeSession) return;
+    const tag = (ev.target && ev.target.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (ev.code === "Space" && !ev.repeat) {
+      ev.preventDefault();
+      clutchEngaged = true;
+      renderClutch();
+    } else if (ev.code === "Escape") {
+      stopLeader();
+    }
+  });
+  window.addEventListener("keyup", (ev) => {
+    if (!activeSession) return;
+    if (ev.code === "Space") {
+      releaseClutch();
+    }
+  });
+  window.addEventListener("blur", releaseClutch);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") releaseClutch();
+  });
+  window.addEventListener("pagehide", () => {
+    stopLeader();
+  });
+}
+
 initToken();
+initLeaderTeleopUI();
 restoreChatState();
 RebotTrace.init({ session: CHAT.sessionId, token: () => state.token });
 RebotTrace.trace("session_start", { page: location.pathname, restored: CHAT.history.length > 0 });

@@ -21,7 +21,7 @@ use std::io::BufReader;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -484,16 +484,209 @@ fn play_trajectory_on_servos<B: ServoBus>(
     })
 }
 
+const DEFAULT_TELEOP_HZ: u64 = 50;
+const DEFAULT_TELEOP_WATCHDOG_MS: u64 = 250;
+const DEFAULT_TELEOP_MAX_STEP_RAD: f64 = 0.08;
+
+#[derive(Debug, Clone)]
+struct TeleopSlot {
+    active: bool,
+    hz: u64,
+    watchdog_ms: u64,
+    max_step_rad: f64,
+    last_seq: i64,
+    last_rx: Instant,
+    q_target: [f64; 6],
+    q_cmd: [f64; 6],
+    q_meas: [f64; 6],
+    watchdog_tripped: bool,
+    fault: Option<String>,
+}
+
+impl Default for TeleopSlot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            hz: DEFAULT_TELEOP_HZ,
+            watchdog_ms: DEFAULT_TELEOP_WATCHDOG_MS,
+            max_step_rad: DEFAULT_TELEOP_MAX_STEP_RAD,
+            last_seq: -1,
+            last_rx: Instant::now(),
+            q_target: [0.0; 6],
+            q_cmd: [0.0; 6],
+            q_meas: [0.0; 6],
+            watchdog_tripped: false,
+            fault: None,
+        }
+    }
+}
+
+fn clamp_teleop_step(q_prev: &[f64; 6], q_target: &[f64; 6], max_step: f64) -> [f64; 6] {
+    let limit = max_step.abs().clamp(0.005, 0.25);
+    let mut out = [0.0; 6];
+    for i in 0..6 {
+        let delta = (q_target[i] - q_prev[i]).clamp(-limit, limit);
+        out[i] = q_prev[i] + delta;
+    }
+    out
+}
+
+fn teleop_loop_on_servos<B: ServoBus>(
+    servos: &mut Servos<B>,
+    hw: &HardwareArgs,
+    slot: &Arc<Mutex<TeleopSlot>>,
+    stop_flag: &AtomicBool,
+    wake: &Arc<(Mutex<bool>, Condvar)>,
+    ready_tx: Option<mpsc::SyncSender<Result<[f64; 6], String>>>,
+) -> anyhow::Result<()> {
+    if let Err(err) = servos.preflight().context("SO-101 teleop preflight failed") {
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(Err(format!("{err:#}")));
+        }
+        return Err(err);
+    }
+    if let Err(err) = servos.enable().context("SO-101 teleop enable failed") {
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(Err(format!("{err:#}")));
+        }
+        return Err(err);
+    }
+
+    let initial_fb = match servos.read_feedback().context("SO-101 initial feedback failed") {
+        Ok(fb) => fb,
+        Err(err) => {
+            if !hw.stay_enabled {
+                let _ = servos.release();
+            }
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(Err(format!("{err:#}")));
+            }
+            return Err(err);
+        }
+    };
+    let mut q_seed = [0.0; 6];
+    for (i, v) in initial_fb.positions.iter().take(5).enumerate() {
+        q_seed[i] = *v;
+    }
+    if let Some(g) = initial_fb.gripper_angle {
+        q_seed[5] = g;
+    }
+    let (hz, watchdog_ms, max_step_rad) = {
+        let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+        s.q_cmd = q_seed;
+        s.q_target = q_seed;
+        s.q_meas = q_seed;
+        s.last_seq = -1;
+        s.last_rx = Instant::now();
+        s.watchdog_tripped = false;
+        s.fault = None;
+        s.active = true;
+        (s.hz.clamp(10, 100), s.watchdog_ms.clamp(100, 2000), s.max_step_rad)
+    };
+    if let Some(tx) = ready_tx {
+        let _ = tx.send(Ok(q_seed));
+    }
+
+    let period = Duration::from_secs_f64(1.0 / hz as f64);
+    let mut gripper_stall_since: Option<Instant> = None;
+    let mut gripper_latched_angle: Option<f64> = None;
+
+    while !stop_flag.load(Ordering::SeqCst) {
+        let tick_start = Instant::now();
+        let (q_next, raw_grip) = {
+            let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if !s.active {
+                break;
+            }
+            let expired = s.last_rx.elapsed() >= Duration::from_millis(watchdog_ms);
+            s.watchdog_tripped = expired;
+            let desired = if expired { s.q_cmd } else { s.q_target };
+            let next = clamp_teleop_step(&s.q_cmd, &desired, max_step_rad);
+            s.q_cmd = next;
+            (next, next[5])
+        };
+
+        if let Err(err) = servos.command(&q_next[..5]) {
+            let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+            s.fault = Some(format!("teleop command failed: {err:#}"));
+            break;
+        }
+        if let Some(latched) = gripper_latched_angle
+            && raw_grip > latched + 0.04
+        {
+            gripper_latched_angle = None;
+            gripper_stall_since = None;
+        }
+        let effective_grip = gripper_latched_angle.unwrap_or(raw_grip);
+        if let Err(err) = servos.command_gripper(effective_grip) {
+            let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+            s.fault = Some(format!("teleop gripper command failed: {err:#}"));
+            break;
+        }
+
+        match servos.read_feedback() {
+            Ok(fb) => {
+                let mut q_meas = [0.0; 6];
+                for (i, v) in fb.positions.iter().take(5).enumerate() {
+                    q_meas[i] = *v;
+                }
+                if let Some(g) = fb.gripper_angle {
+                    q_meas[5] = g;
+                    if hw.gripper_stall_s > 0.0 && gripper_latched_angle.is_none() {
+                        if g - raw_grip > GRIPPER_STALL_ERROR_RAD {
+                            let since = *gripper_stall_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= Duration::from_secs_f64(hw.gripper_stall_s.max(GRIPPER_STALL_MIN_S)) {
+                                gripper_latched_angle = Some(g);
+                            }
+                        } else {
+                            gripper_stall_since = None;
+                        }
+                    }
+                }
+                let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+                s.q_meas = q_meas;
+                if let Some(fault) = fb.fault {
+                    s.fault = Some(fault);
+                    break;
+                }
+            }
+            Err(err) => {
+                let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+                s.fault = Some(format!("teleop feedback failed: {err:#}"));
+                break;
+            }
+        }
+
+        if let Some(rem) = period.checked_sub(tick_start.elapsed()) {
+            let (lock, cvar) = &**wake;
+            let stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !*stopped && !stop_flag.load(Ordering::SeqCst) {
+                let _ = cvar.wait_timeout(stopped, rem);
+            }
+        }
+    }
+
+    if !hw.stay_enabled {
+        let _ = servos.release();
+    }
+    let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+    s.active = false;
+    Ok(())
+}
+
 enum Backend {
-    Mock(Mutex<Servos<MockServoBus>>),
+    Mock(Arc<Mutex<Servos<MockServoBus>>>),
     Hardware(FeetechConfig),
 }
 
 struct ServerState {
     args: ServeArgs,
     started: Instant,
-    playing: AtomicBool,
+    playing: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    teleop: Arc<Mutex<TeleopSlot>>,
+    teleop_wake: Arc<(Mutex<bool>, Condvar)>,
+    teleop_thread: Mutex<Option<thread::JoinHandle<()>>>,
     backend: Backend,
 }
 
@@ -504,15 +697,18 @@ impl ServerState {
             let initial_q = [0.0, 0.0, 0.0, 0.0, 0.0, 0.8];
             let bus = MockServoBus::from_config(&cfg, &initial_q);
             let servos = Servos::new(bus, cfg)?;
-            Backend::Mock(Mutex::new(servos))
+            Backend::Mock(Arc::new(Mutex::new(servos)))
         } else {
             Backend::Hardware(cfg)
         };
         Ok(Self {
             args,
             started: Instant::now(),
-            playing: AtomicBool::new(false),
+            playing: Arc::new(AtomicBool::new(false)),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            teleop: Arc::new(Mutex::new(TeleopSlot::default())),
+            teleop_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            teleop_thread: Mutex::new(None),
             backend,
         })
     }
@@ -543,11 +739,27 @@ fn health(state: &ServerState) -> serde_json::Value {
         "min_voltage_v": state.args.hw.min_voltage,
         "max_voltage_v": state.args.hw.max_voltage,
         "playing": state.playing.load(Ordering::SeqCst),
+        "teleop_active": state.teleop.lock().unwrap_or_else(|e| e.into_inner()).active,
         "uptime_s": state.started.elapsed().as_secs(),
     })
 }
 
 fn handle_pose(state: &ServerState) -> (u16, serde_json::Value) {
+    {
+        let s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
+        if s.active {
+            return (
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "arm_kind": "so101",
+                    "ids": [1, 2, 3, 4, 5, 6],
+                    "q": s.q_meas,
+                    "note": "live teleop snapshot (cached feedback)",
+                }),
+            );
+        }
+    }
     let res = match &state.backend {
         Backend::Mock(lock) => {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -725,16 +937,281 @@ fn handle_stop(state: &ServerState) -> (u16, serde_json::Value) {
         );
     }
     let was_playing = state.playing.load(Ordering::SeqCst);
-    if was_playing {
-        state.stop_flag.store(true, Ordering::SeqCst);
+    {
+        let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
+        s.active = false;
+    }
+    state.stop_flag.store(true, Ordering::SeqCst);
+    {
+        let mut stopped = state.teleop_wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = true;
+        state.teleop_wake.1.notify_all();
+    }
+    let joined_teleop = {
+        let handle = state
+            .teleop_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(h) = handle {
+            let _ = h.join();
+            true
+        } else {
+            false
+        }
+    };
+    (
+        200,
+        serde_json::json!({
+            "ok": true,
+            "stopping": was_playing || joined_teleop,
+        }),
+    )
+}
+
+fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
+    if !state.args.allow_execute {
+        return (
+            403,
+            serde_json::json!({
+                "ok": false,
+                "error": "execution is disabled: start so101-edge serve with --allow-execute",
+            }),
+        );
+    }
+    let parsed: serde_json::Value = if request.body.is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_slice(&request.body) {
+            Ok(v) => v,
+            Err(err) => {
+                return (
+                    400,
+                    serde_json::json!({ "ok": false, "error": format!("invalid JSON: {err}") }),
+                );
+            }
+        }
+    };
+    let hz = parsed
+        .get("hz")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_TELEOP_HZ)
+        .clamp(10, 100);
+    let watchdog_ms = parsed
+        .get("watchdog_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_TELEOP_WATCHDOG_MS)
+        .clamp(100, 2000);
+    let max_step_rad = parsed
+        .get("max_step_rad")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(DEFAULT_TELEOP_MAX_STEP_RAD)
+        .clamp(0.005, 0.25);
+
+    if state
+        .playing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return (
+            409,
+            serde_json::json!({
+                "ok": false,
+                "error": "a trajectory or teleop session is already active; POST /stop first",
+            }),
+        );
+    }
+    if let Some(prev) = state
+        .teleop_thread
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let _ = prev.join();
+    }
+    state.stop_flag.store(false, Ordering::SeqCst);
+    {
+        let mut stopped = state.teleop_wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = false;
+    }
+    {
+        let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
+        *s = TeleopSlot {
+            active: false,
+            hz,
+            watchdog_ms,
+            max_step_rad,
+            ..TeleopSlot::default()
+        };
+    }
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<[f64; 6], String>>(1);
+    let playing = Arc::clone(&state.playing);
+    let stop_flag = Arc::clone(&state.stop_flag);
+    let wake = Arc::clone(&state.teleop_wake);
+    let slot = Arc::clone(&state.teleop);
+    let hw = state.args.hw.clone();
+    let handle = match &state.backend {
+        Backend::Mock(lock) => {
+            let lock = Arc::clone(lock);
+            thread::spawn(move || {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(err) = teleop_loop_on_servos(
+                    &mut *guard,
+                    &hw,
+                    &slot,
+                    &stop_flag,
+                    &wake,
+                    Some(ready_tx.clone()),
+                ) {
+                    let msg = format!("{err:#}");
+                    let _ = ready_tx.send(Err(msg.clone()));
+                    let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    s.fault = Some(msg);
+                    s.active = false;
+                }
+                playing.store(false, Ordering::SeqCst);
+            })
+        }
+        Backend::Hardware(cfg) => {
+            let cfg = cfg.clone();
+            thread::spawn(move || {
+                let res = Servos::<SerialBus>::open(cfg).and_then(|mut s| {
+                    teleop_loop_on_servos(&mut s, &hw, &slot, &stop_flag, &wake, Some(ready_tx.clone()))
+                });
+                if let Err(err) = res {
+                    let msg = format!("{err:#}");
+                    let _ = ready_tx.send(Err(msg.clone()));
+                    let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    s.fault = Some(msg);
+                    s.active = false;
+                }
+                playing.store(false, Ordering::SeqCst);
+            })
+        }
+    };
+
+    match ready_rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Ok(initial_q)) => {
+            *state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+            (
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "arm_kind": "so101",
+                    "hz": hz,
+                    "watchdog_ms": watchdog_ms,
+                    "max_step_rad": max_step_rad,
+                    "initial_q": initial_q,
+                }),
+            )
+        }
+        Ok(Err(msg)) => {
+            let _ = handle.join();
+            (
+                503,
+                serde_json::json!({
+                    "ok": false,
+                    "error": msg,
+                }),
+            )
+        }
+        Err(_) => {
+            state.stop_flag.store(true, Ordering::SeqCst);
+            {
+                let mut stopped = state.teleop_wake.0.lock().unwrap_or_else(|e| e.into_inner());
+                *stopped = true;
+                state.teleop_wake.1.notify_all();
+            }
+            *state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+            (
+                503,
+                serde_json::json!({
+                    "ok": false,
+                    "error": "SO-101 teleop startup timed out",
+                }),
+            )
+        }
+    }
+}
+
+fn handle_teleop_setpoint(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
+    if !state.args.allow_execute {
+        return (
+            403,
+            serde_json::json!({
+                "ok": false,
+                "error": "execution is disabled: start so101-edge serve with --allow-execute",
+            }),
+        );
+    }
+    let parsed: serde_json::Value = match serde_json::from_slice(&request.body) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                400,
+                serde_json::json!({ "ok": false, "error": format!("invalid JSON: {err}") }),
+            );
+        }
+    };
+    let seq = parsed.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+    let q_arr = match parsed.get("q").and_then(|v| v.as_array()) {
+        Some(arr) if arr.len() == 6 => arr,
+        _ => {
+            return (
+                400,
+                serde_json::json!({ "ok": false, "error": "setpoint 'q' must be a 6-element float array" }),
+            );
+        }
+    };
+    let mut q = [0.0; 6];
+    for (i, v) in q_arr.iter().enumerate() {
+        match v.as_f64() {
+            Some(f) if f.is_finite() => q[i] = f,
+            _ => {
+                return (
+                    400,
+                    serde_json::json!({ "ok": false, "error": format!("non-finite q[{i}]") }),
+                );
+            }
+        }
+    }
+
+    let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
+    if !s.active {
+        return (
+            409,
+            serde_json::json!({
+                "ok": false,
+                "error": s.fault.clone().unwrap_or_else(|| "teleop is not active; POST /teleop/start first".into()),
+                "fault": s.fault,
+            }),
+        );
+    }
+    let dropped = seq <= s.last_seq;
+    if !dropped {
+        s.last_seq = seq;
+        s.last_rx = Instant::now();
+        s.q_target = q;
+        s.watchdog_tripped = false;
     }
     (
         200,
         serde_json::json!({
             "ok": true,
-            "stopping": was_playing,
+            "dropped": dropped,
+            "seq": seq,
+            "q_cmd": s.q_cmd,
+            "q_meas": s.q_meas,
+            "watchdog_tripped": s.watchdog_tripped,
+            "fault": s.fault,
         }),
     )
+}
+
+fn handle_teleop_stop(state: &ServerState) -> (u16, serde_json::Value) {
+    handle_stop(state)
 }
 
 fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
@@ -758,7 +1235,15 @@ fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
         ("GET", "/pose") => handle_pose(state),
         ("POST", "/play") => handle_play(state, request),
         ("POST", "/stop") => handle_stop(state),
-        ("GET", "/play") | ("POST", "/pose") | ("GET", "/stop") => (
+        ("POST", "/teleop/start") => handle_teleop_start(state, request),
+        ("POST", "/teleop/setpoint") => handle_teleop_setpoint(state, request),
+        ("POST", "/teleop/stop") => handle_teleop_stop(state),
+        ("GET", "/play")
+        | ("POST", "/pose")
+        | ("GET", "/stop")
+        | ("GET", "/teleop/start")
+        | ("GET", "/teleop/setpoint")
+        | ("GET", "/teleop/stop") => (
             405,
             serde_json::json!({ "ok": false, "error": "wrong method for this path" }),
         ),
@@ -1327,5 +1812,67 @@ mod tests {
         servos
             .preflight()
             .expect("preflight must pass after calibrate EEPROM + JSON commit");
+    }
+
+    #[test]
+    fn teleop_start_setpoint_and_stop_work_on_mock() {
+        let state = mock_state(true, "secret");
+        for path in ["/teleop/start", "/teleop/setpoint", "/teleop/stop"] {
+            let (st_m, _) = route(&state, &req("GET", path, Some("secret"), ""));
+            assert_eq!(st_m, 405);
+        }
+
+        let (st, body) = route(
+            &state,
+            &req("POST", "/teleop/start", Some("secret"), r#"{"hz":50,"watchdog_ms":250,"max_step_rad":0.05}"#),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["initial_q"].as_array().unwrap().len(), 6);
+
+        // GET /pose while teleop is active must not deadlock on MockServoBus mutex
+        let (st_pose, pose) = route(&state, &req("GET", "/pose", Some("secret"), ""));
+        assert_eq!(st_pose, 200);
+        assert_eq!(pose["q"].as_array().unwrap().len(), 6);
+
+        let (st2, body2) = route(
+            &state,
+            &req("POST", "/teleop/setpoint", Some("secret"), r#"{"seq":1,"q":[0.1,0.0,0.0,0.0,0.0,0.6]}"#),
+        );
+        assert_eq!(st2, 200);
+        assert_eq!(body2["dropped"], false);
+
+        // Stale seq must be dropped cleanly
+        let (st3, body3) = route(
+            &state,
+            &req("POST", "/teleop/setpoint", Some("secret"), r#"{"seq":1,"q":[0.2,0.0,0.0,0.0,0.0,0.6]}"#),
+        );
+        assert_eq!(st3, 200);
+        assert_eq!(body3["dropped"], true);
+
+        let (st4, body4) = route(&state, &req("POST", "/teleop/stop", Some("secret"), "{}"));
+        assert_eq!(st4, 200);
+        assert_eq!(body4["ok"], true);
+        assert_eq!(body4["stopping"], true);
+
+        // Stop joins the teleop thread, so an immediate restart must succeed (not 409)
+        let (st5, body5) = route(
+            &state,
+            &req("POST", "/teleop/start", Some("secret"), r#"{"hz":50}"#),
+        );
+        assert_eq!(st5, 200);
+        assert_eq!(body5["ok"], true);
+        let (st6, _) = route(&state, &req("POST", "/teleop/stop", Some("secret"), "{}"));
+        assert_eq!(st6, 200);
+    }
+
+    #[test]
+    fn clamp_teleop_step_limits_per_tick_delta() {
+        let prev = [0.0; 6];
+        let target = [1.0, -1.0, 0.02, 0.0, 0.0, 0.5];
+        let next = clamp_teleop_step(&prev, &target, 0.05);
+        assert!((next[0] - 0.05).abs() < 1e-9);
+        assert!((next[1] + 0.05).abs() < 1e-9);
+        assert!((next[2] - 0.02).abs() < 1e-9);
     }
 }
