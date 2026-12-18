@@ -93,6 +93,50 @@ class TestUsbCameraStream(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-bufsize") + 1], "50k")
         self.assertEqual(cmd[-2:], ["h264", "pipe:1"])
 
+    def test_build_ffmpeg_cmd_windows_dshow_and_macos_avfoundation(self) -> None:
+        self.assertEqual(usb_camera_stream.default_capture_backend("win32"), "dshow")
+        self.assertEqual(usb_camera_stream.default_capture_backend("darwin"), "avfoundation")
+        self.assertEqual(usb_camera_stream.default_capture_backend("linux"), "v4l2")
+
+        win_cmd = usb_camera_stream.build_ffmpeg_cmd(
+            backend="dshow",
+            device="USB Video Device",
+            width=1280,
+            height=720,
+            fps=60,
+            input_format="mjpeg",
+            stdout_annexb=True,
+        )
+        self.assertEqual(win_cmd[win_cmd.index("-f") + 1], "dshow")
+        self.assertEqual(win_cmd[win_cmd.index("-vcodec") + 1], "mjpeg")
+        self.assertEqual(win_cmd[win_cmd.index("-i") + 1], "video=USB Video Device")
+        self.assertEqual(win_cmd[-2:], ["h264", "pipe:1"])
+
+        # Already-prefixed dshow device string is not double-prefixed
+        win_cmd2 = usb_camera_stream.build_ffmpeg_cmd(
+            backend="dshow",
+            device="video=Logitech BRIO",
+            stdout_annexb=True,
+        )
+        self.assertEqual(win_cmd2[win_cmd2.index("-i") + 1], "video=Logitech BRIO")
+
+        mac_cmd = usb_camera_stream.build_ffmpeg_cmd(
+            backend="avfoundation",
+            device="0",
+            fps=60,
+            stdout_annexb=True,
+        )
+        self.assertEqual(mac_cmd[mac_cmd.index("-f") + 1], "avfoundation")
+        self.assertEqual(mac_cmd[mac_cmd.index("-i") + 1], "0")
+        self.assertEqual(mac_cmd[-2:], ["h264", "pipe:1"])
+
+        # Spec summary + build_annexb_cmd work cleanly for Windows dshow
+        spec = teleop_video.VideoSourceSpec(mode="usb", backend="dshow", usb_device="USB Video Device")
+        self.assertEqual(spec.public_summary()["detail"], "dshow:USB Video Device 1280x720@60")
+        spec_cmd = teleop_video.build_annexb_cmd(spec)
+        self.assertEqual(spec_cmd[spec_cmd.index("-f") + 1], "dshow")
+        self.assertEqual(spec_cmd[spec_cmd.index("-i") + 1], "video=USB Video Device")
+
 
 class TestAnnexBSplitterAndChunking(unittest.TestCase):
     def test_validate_video_source_url_enforces_rtsp_only(self) -> None:

@@ -12,7 +12,7 @@ It runs independently of `examples/host` — **no Postgres, no MediaMTX, no Open
   `Host USB UVC camera -> FFmpeg (Constrained Baseline, intra-refresh=1, sliced-threads=1, single-frame VBV -> Annex-B stdout) -> AnnexBSplitter -> binary WebRTC DataChannel ("video") -> Browser WebCodecs VideoDecoder -> <canvas>`
   - Set `REBOT_VIDEO_MODE=rtsp` and `REBOT_TELEOP_VIDEO_URL=rtsp://...` to pull an existing RTSP camera instead, or `REBOT_VIDEO_MODE=none` for control-only operation.
 
-## Quickstart (Local Python)
+## Quickstart (Local Python — Linux, Windows, macOS)
 
 ```bash
 pip install -r examples/teleop/requirements.txt
@@ -20,10 +20,29 @@ pip install -r examples/teleop/requirements.txt
 # Dry-run UI check (REBOT_EXECUTE=0 refuses arm motion):
 python examples/teleop/app/teleop_server.py --port 8444
 
-# Live teleop against an SO-101 or B601 edge daemon:
+# Linux (direct V4L2 USB camera, default /dev/video0):
 REBOT_EXECUTE=1 \
 SO101_EDGE_URL=http://192.168.1.50:8082 \
 REBOT_EDGE_URL=http://192.168.1.51:8081 \
+python examples/teleop/app/teleop_server.py --port 8444
+```
+
+On **Windows** (PowerShell, native DirectShow capture — no Docker/WSL2 USB passthrough needed):
+
+```powershell
+# Find your camera name:
+ffmpeg -list_devices true -f dshow -i dummy
+
+$env:REBOT_EXECUTE="1"
+$env:SO101_EDGE_URL="http://192.168.1.50:8082"
+$env:REBOT_USB_DEVICE="USB Video Device"
+python examples/teleop/app/teleop_server.py --port 8444
+```
+
+On **macOS** (`avfoundation`, list devices with `ffmpeg -f avfoundation -list_devices true -i ""`):
+
+```bash
+REBOT_EXECUTE=1 SO101_EDGE_URL=http://192.168.1.50:8082 REBOT_USB_DEVICE=0 \
 python examples/teleop/app/teleop_server.py --port 8444
 ```
 
