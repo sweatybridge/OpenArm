@@ -1,0 +1,57 @@
+# Standalone Low-Latency Teleoperation (`examples/teleop`)
+
+A self-contained teleoperation stack for driving an **SO-101** or **reBot B601-RS** follower arm from a browser-connected **SO-101 leader arm** over **Web Serial + WebRTC DataChannel + WebCodecs**.
+
+It runs independently of `examples/host` — **no Postgres, no MediaMTX, no OpenCV, and no Pinocchio**.
+
+## Data & Video Path
+
+- **Control (50 Hz, unordered UDP):**
+  `SO-101 Leader (USB) -> Chrome Web Serial (teleop.js) -> WebRTC DataChannel (ordered=false, maxRetransmits=0) -> teleop_server.py (in-process TeleopManager + pure-NumPy IK/filtering) -> HTTP POST -> edge-rust / so101-edge`
+- **Video (60 fps, zero `<video>` jitter buffer):**
+  `Host USB UVC camera -> FFmpeg (Constrained Baseline, intra-refresh=1, sliced-threads=1, single-frame VBV -> Annex-B stdout) -> AnnexBSplitter -> binary WebRTC DataChannel ("video") -> Browser WebCodecs VideoDecoder -> <canvas>`
+  - Set `REBOT_VIDEO_MODE=rtsp` and `REBOT_TELEOP_VIDEO_URL=rtsp://...` to pull an existing RTSP camera instead, or `REBOT_VIDEO_MODE=none` for control-only operation.
+
+## Quickstart (Local Python)
+
+```bash
+pip install -r examples/teleop/requirements.txt
+
+# Dry-run UI check (REBOT_EXECUTE=0 refuses arm motion):
+python examples/teleop/app/teleop_server.py --port 8444
+
+# Live teleop against an SO-101 or B601 edge daemon:
+REBOT_EXECUTE=1 \
+SO101_EDGE_URL=http://192.168.1.50:8082 \
+REBOT_EDGE_URL=http://192.168.1.51:8081 \
+python examples/teleop/app/teleop_server.py --port 8444
+```
+
+Open `http://localhost:8444` in Chrome or Edge (Web Serial + WebCodecs work over plain HTTP on `localhost`; pass `--cert` and `--key` for HTTPS over LAN/WAN).
+
+## Quickstart (Docker Compose)
+
+```bash
+cd examples/teleop
+cp .env.example .env
+# Edit .env: set REBOT_EXECUTE=1 and your edge URL(s)
+
+# Without USB camera device passthrough (or using RTSP / video=none):
+docker compose up -d --build
+
+# With a Linux host USB camera (/dev/video0):
+docker compose -f compose.yaml -f compose.usb.yaml up -d --build
+```
+
+## Safety Guarantees
+
+- **Single-operator edge lease & deadman watchdog**: Both `examples/edge-rust` and `examples/so101-edge` hold an exclusive teleop lease and stop/hold the arm automatically if frames pause longer than `watchdog_ms` (default 250 ms). Do not run `examples/host` planner executions against the same arm concurrently.
+- **Pose-match gate & clutch**: SO-101→SO-101 waits until the leader matches the follower pose within `0.15 rad` (or uses `relative_clutch`), and SO-101→B601 requires holding **Space** (or clicking **Clutch**) for relative Cartesian retargeting.
+- **Instant E-Stop**: Pressing **Esc** or clicking **E-Stop** closes the WebRTC peer and calls `POST /teleop/stop`.
+
+## Tests
+
+```bash
+cd examples/teleop
+python3 -m unittest discover -s tests -p "test_*.py" -v
+```

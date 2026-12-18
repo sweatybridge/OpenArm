@@ -3,11 +3,11 @@
 """WebRTC DataChannel transport for low-latency internet SO-101 teleoperation.
 
 Uses an unordered, zero-retransmit SCTP DataChannel (`ordered=False, maxRetransmits=0`)
-over UDP/ICE/DTLS so dropped internet packets are skipped rather than causing TCP
-head-of-line blocking, paired with a latest-wins frame coalescer so slow edge ticks
-never build up a stale command backlog.
+over UDP/ICE/DTLS for 50 Hz leader control poses, paired with a binary `"video"`
+DataChannel pumping raw H.264 Annex-B frames straight from the host USB camera (or
+optional RTSP source) into browser WebCodecs.
 
-`aiortc` is imported lazily so offline CPU tests and LAN-only installs work without it.
+`aiortc` is imported lazily so offline CPU tests work without WebRTC peers.
 """
 from __future__ import annotations
 
@@ -84,7 +84,7 @@ async def wait_for_ice_gathering(pc, timeout: float = 5.0) -> None:
 class LatestWinsForwarder:
     """Single-slot latest-wins async forwarder for unordered teleop frames.
 
-    If multiple frames arrive while the previous planner/edge call is in flight,
+    If multiple frames arrive while the previous edge call is in flight,
     intermediate frames are overwritten so the arm always receives the freshest
     operator pose instead of draining a stale queue.
     """
@@ -114,7 +114,6 @@ class LatestWinsForwarder:
             return
         if self._pending is not None:
             self.coalesced_drops += 1
-            # Keep the higher sequence number when unordered UDP frames arrive out of order.
             cur_seq = self._pending.get("seq")
             new_seq = frame.get("seq")
             if isinstance(cur_seq, int) and isinstance(new_seq, int) and new_seq <= cur_seq:
@@ -154,7 +153,7 @@ class LatestWinsForwarder:
 
 
 class WebRTCTeleopPeer:
-    """Host-side WebRTC peer managing one unordered DataChannel teleop session."""
+    """Host-side WebRTC peer managing unordered control + optional video DataChannels."""
 
     def __init__(
         self,
@@ -162,6 +161,7 @@ class WebRTCTeleopPeer:
         session_id: str,
         forward_fn: Callable[[dict[str, Any]], Awaitable[tuple[int, dict[str, Any]]]],
         on_close: Callable[[str], Awaitable[None]],
+        video_source=None,
     ) -> None:
         self.pc = pc
         self.session_id = session_id
@@ -169,6 +169,8 @@ class WebRTCTeleopPeer:
         self._on_close = on_close
         self._channel = None
         self._forwarder: LatestWinsForwarder | None = None
+        self._video_feeder = None
+        self._video_source = video_source
         self._closed = False
         self._bg_tasks: set[asyncio.Task] = set()
 
@@ -181,6 +183,46 @@ class WebRTCTeleopPeer:
         def _on_datachannel(channel):
             if self._closed:
                 return
+            if getattr(channel, "label", "") == "video":
+                import teleop_video
+
+                prev_vid = self._video_feeder
+                if prev_vid is not None:
+                    _spawn(prev_vid.close())
+
+                src = self._video_source if self._video_source is not None else teleop_video.default_video_source()
+                if getattr(src, "mode", None) == "none":
+                    return
+
+                def _send_video(buf: bytes) -> None:
+                    if getattr(channel, "readyState", "") != "open":
+                        return
+                    try:
+                        channel.send(buf)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                try:
+                    feeder = teleop_video.VideoStreamFeeder(
+                        source=src,
+                        send_bytes=_send_video,
+                        get_buffered_amount=lambda: int(getattr(channel, "bufferedAmount", 0)),
+                    )
+                except ValueError as exc:
+                    logging.warning("rejected invalid teleop video source: %s", exc)
+                    return
+
+                self._video_feeder = feeder
+                feeder.start()
+
+                @channel.on("close")
+                def _on_vid_close():
+                    if self._video_feeder is feeder:
+                        self._video_feeder = None
+                    _spawn(feeder.close())
+
+                return
+
             prev_fwd = self._forwarder
             if prev_fwd is not None:
                 _spawn(prev_fwd.close())
@@ -230,6 +272,10 @@ class WebRTCTeleopPeer:
         if self._closed:
             return
         self._closed = True
+        if self._video_feeder is not None:
+            feeder = self._video_feeder
+            self._video_feeder = None
+            await feeder.close()
         if self._forwarder is not None:
             await self._forwarder.close()
         try:
@@ -249,12 +295,13 @@ async def accept_webrtc_offer(
     forward_fn: Callable[[dict[str, Any]], Awaitable[tuple[int, dict[str, Any]]]],
     on_close: Callable[[str], Awaitable[None]],
     ice_servers_raw: str | None = None,
+    video_source=None,
 ) -> tuple[WebRTCTeleopPeer, dict[str, str]]:
     """Create host `RTCPeerConnection`, accept offer, gather ICE, and return `(peer, answer)`."""
     from aiortc import RTCPeerConnection, RTCSessionDescription
 
     pc = RTCPeerConnection(configuration=build_rtc_configuration(ice_servers_raw))
-    peer = WebRTCTeleopPeer(pc, session_id, forward_fn, on_close)
+    peer = WebRTCTeleopPeer(pc, session_id, forward_fn, on_close, video_source=video_source)
     try:
         await pc.setRemoteDescription(RTCSessionDescription(sdp=offer_sdp, type=offer_type))
         answer = await pc.createAnswer()
@@ -262,6 +309,9 @@ async def accept_webrtc_offer(
         await wait_for_ice_gathering(pc)
     except Exception:
         peer._closed = True
+        if peer._video_feeder is not None:
+            await peer._video_feeder.close()
+            peer._video_feeder = None
         try:
             await pc.close()
         except Exception:  # noqa: BLE001

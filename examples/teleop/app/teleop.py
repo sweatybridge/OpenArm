@@ -20,9 +20,16 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
+import sys
 
 import numpy as np
+
+_HERE = Path(__file__).resolve().parent
+_HOST_APP = _HERE.parents[1] / "host" / "app"
+if _HOST_APP.is_dir() and str(_HOST_APP) not in sys.path:
+    sys.path.append(str(_HOST_APP))
 
 import multi_arm
 import rebot_ik

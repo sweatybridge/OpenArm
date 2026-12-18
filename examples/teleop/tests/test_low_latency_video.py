@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Deterministic CPU unit tests for the Sunshine-style low-latency video stack.
+
+Covers:
+1. `usb_camera_stream`: single-frame VBV math and FFmpeg CLI flags (libx264 & h264_nvenc).
+2. `teleop_video`: URL validation (rejecting non-RTSP / injection), H.264 Annex-B splitter
+   (SPS/PPS caching, IDR keyframe tagging, multi-slice `sliced-threads` grouping, SEI
+   attachment, incremental feed/flush), and MTU-safe 13-byte binary chunking.
+3. Cross-language round-trip: Python `chunk_access_unit` -> Node.js `webcodecs-player.js`
+   (`parseChunkHeader`, `extractAvcCodecFromAnnexB`, out-of-order `FrameReassembler`,
+   latest-wins incomplete-frame drop, intra-refresh startup, and VideoDecoder error recovery).
+4. `teleop_webrtc.WebRTCTeleopPeer`: handling a `"video"` DataChannel cleanly alongside `"teleop"`.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import shutil
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HOST_DIR = Path(__file__).resolve().parents[1]
+APP_DIR = HOST_DIR / "app"
+WEB_DIR = HOST_DIR / "web"
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+import teleop_video  # noqa: E402
+import teleop_webrtc  # noqa: E402
+import usb_camera_stream  # noqa: E402
+
+
+# Minimal synthetic H.264 Annex-B NALUs:
+# SPS (type 7): profile=0x42 (Baseline), constraints=0xe0, level=0x1f (3.1) -> avc1.42e01f
+SPS_NAL = b"\x00\x00\x00\x01\x67\x42\xe0\x1f\xda\x01\x40\x16\xec\x04\x40"
+# PPS (type 8)
+PPS_NAL = b"\x00\x00\x00\x01\x68\xce\x3c\x80"
+# SEI (type 6)
+SEI_NAL = b"\x00\x00\x00\x01\x06\x06\x01\x80"
+# IDR keyframe (type 5), first_mb_in_slice=0 (0x88 has MSB=1)
+IDR_NAL = b"\x00\x00\x00\x01\x65\x88\x84\x00\x10" + b"\xaa" * 64
+# Non-IDR P-slice (type 1), first_mb_in_slice=0 (0x9a has MSB=1)
+SLICE_NAL = b"\x00\x00\x01\x41\x9a\x22\x11" + b"\xbb" * 32
+# Continuation P-slice of the SAME picture (type 1), first_mb_in_slice>0 (0x41 has MSB=0)
+SLICE_CONT_NAL = b"\x00\x00\x01\x41\x41\x33\x44" + b"\xdd" * 24
+
+
+class TestUsbCameraStream(unittest.TestCase):
+    def test_single_frame_vbv_kbps(self) -> None:
+        # 2500 kbps / 60 fps = 41.67 -> 42 kbit
+        self.assertEqual(usb_camera_stream.single_frame_vbv_kbps(2500, 60), 42)
+        # Floor at 16 kbit
+        self.assertEqual(usb_camera_stream.single_frame_vbv_kbps(200, 60), 16)
+
+    def test_build_ffmpeg_cmd_libx264_rtsp(self) -> None:
+        cmd = usb_camera_stream.build_ffmpeg_cmd(
+            device="/dev/video2",
+            width=1280,
+            height=720,
+            fps=60,
+            bitrate_kbps=2500,
+            encoder="libx264",
+            output_url="rtsp://mediamtx:8554/usb",
+        )
+        self.assertIn("libx264", cmd)
+        self.assertIn("constrained_baseline", cmd)
+        self.assertIn("zerolatency", cmd)
+        self.assertIn("-bf", cmd)
+        self.assertEqual(cmd[cmd.index("-bf") + 1], "0")
+        self.assertEqual(cmd[cmd.index("-bufsize") + 1], "42k")
+        x264_params = cmd[cmd.index("-x264-params") + 1]
+        self.assertIn("intra-refresh=1", x264_params)
+        self.assertIn("vbv-bufsize=42", x264_params)
+        self.assertIn("vbv-maxrate=2500", x264_params)
+        self.assertIn("repeat-headers=1", x264_params)
+        self.assertEqual(cmd[-3:], ["-rtsp_transport", "tcp", "rtsp://mediamtx:8554/usb"])
+
+    def test_build_ffmpeg_cmd_nvenc_stdout(self) -> None:
+        cmd = usb_camera_stream.build_ffmpeg_cmd(
+            fps=60,
+            bitrate_kbps=3000,
+            encoder="h264_nvenc",
+            stdout_annexb=True,
+        )
+        self.assertIn("h264_nvenc", cmd)
+        self.assertIn("ull", cmd)
+        self.assertIn("-intra-refresh", cmd)
+        self.assertEqual(cmd[cmd.index("-bufsize") + 1], "50k")
+        self.assertEqual(cmd[-2:], ["h264", "pipe:1"])
+
+
+class TestAnnexBSplitterAndChunking(unittest.TestCase):
+    def test_validate_video_source_url_enforces_rtsp_only(self) -> None:
+        self.assertIsNone(teleop_video.validate_video_source_url(None))
+        self.assertIsNone(teleop_video.validate_video_source_url("   "))
+        self.assertEqual(
+            teleop_video.validate_video_source_url("rtsp://mediamtx:8554/usb"),
+            "rtsp://mediamtx:8554/usb",
+        )
+        self.assertEqual(
+            teleop_video.validate_video_source_url("rtsps://cam.example:8322/live"),
+            "rtsps://cam.example:8322/live",
+        )
+        for bad in (
+            "/etc/passwd",
+            "file:///etc/passwd",
+            "http://169.254.169.254/latest/meta-data",
+            "-f lavfi -i testsrc",
+            "rtsp://mediamtx:8554/usb\n-f",
+            "rtsp:///missing-host",
+        ):
+            with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
+                teleop_video.validate_video_source_url(bad)
+
+    def test_splitter_caches_sps_pps_and_tags_keyframes(self) -> None:
+        splitter = teleop_video.AnnexBSplitter()
+        stream = SPS_NAL + PPS_NAL + IDR_NAL + SLICE_NAL + IDR_NAL
+
+        # Feed in small arbitrary chunks to verify incremental boundary handling
+        units: list[teleop_video.AccessUnit] = []
+        for i in range(0, len(stream), 11):
+            units.extend(splitter.feed(stream[i : i + 11]))
+        units.extend(splitter.flush())
+
+        self.assertEqual(len(units), 3)
+        # Unit 0: IDR with SPS+PPS prepended
+        self.assertTrue(units[0].is_key)
+        self.assertTrue(units[0].has_config)
+        self.assertEqual(units[0].data, SPS_NAL + PPS_NAL + IDR_NAL)
+        # Unit 1: P-slice without repeated SPS+PPS
+        self.assertFalse(units[1].is_key)
+        self.assertFalse(units[1].has_config)
+        self.assertEqual(units[1].data, SLICE_NAL)
+        # Unit 2: Second IDR gets cached SPS+PPS automatically
+        self.assertTrue(units[2].is_key)
+        self.assertTrue(units[2].has_config)
+        self.assertEqual(units[2].data, SPS_NAL + PPS_NAL + IDR_NAL)
+
+    def test_splitter_groups_multi_slice_frames_and_leading_sei(self) -> None:
+        # Simulate x264 sliced-threads=1 + intra-refresh=1:
+        # Frame 1: SPS + PPS + SEI + slice0(mb=0) + slice1(mb>0)
+        # Frame 2: slice0(mb=0) + slice1(mb>0)
+        splitter = teleop_video.AnnexBSplitter()
+        stream = SPS_NAL + PPS_NAL + SEI_NAL + SLICE_NAL + SLICE_CONT_NAL + SLICE_NAL + SLICE_CONT_NAL
+        units = splitter.feed(stream) + splitter.flush()
+
+        self.assertEqual(len(units), 2)
+        self.assertFalse(units[0].is_key)
+        self.assertTrue(units[0].has_config)
+        self.assertEqual(units[0].data, SPS_NAL + PPS_NAL + SEI_NAL + SLICE_NAL + SLICE_CONT_NAL)
+        self.assertFalse(units[1].is_key)
+        self.assertFalse(units[1].has_config)
+        self.assertEqual(units[1].data, SLICE_NAL + SLICE_CONT_NAL)
+
+    def test_chunk_access_unit_mtu_and_header(self) -> None:
+        au = teleop_video.AccessUnit(data=b"\x01" * 100, is_key=True, has_config=True)
+        pkts = teleop_video.chunk_access_unit(frame_id=7, au=au, ts_us=123456, max_chunk_bytes=40)
+        self.assertEqual(len(pkts), 3)
+        self.assertEqual(len(pkts[0]), teleop_video.HEADER_BYTES + 40)
+        self.assertEqual(len(pkts[1]), teleop_video.HEADER_BYTES + 40)
+        self.assertEqual(len(pkts[2]), teleop_video.HEADER_BYTES + 20)
+
+        flags, fid, idx, total, ts = teleop_video.HEADER_STRUCT.unpack_from(pkts[1], 0)
+        self.assertEqual(flags, teleop_video.FLAG_KEYFRAME | teleop_video.FLAG_HAS_CONFIG)
+        self.assertEqual(fid, 7)
+        self.assertEqual(idx, 1)
+        self.assertEqual(total, 3)
+        self.assertEqual(ts, 123456)
+
+    def test_build_rtsp_annexb_cmd(self) -> None:
+        copy_cmd = teleop_video.build_rtsp_annexb_cmd("rtsp://mediamtx:8554/usb", copy_codec=True)
+        self.assertIn("h264_mp4toannexb", copy_cmd)
+        self.assertEqual(copy_cmd[-2:], ["h264", "pipe:1"])
+
+        reenc_cmd = teleop_video.build_rtsp_annexb_cmd("rtsp://mediamtx:8554/phone", copy_codec=False, fps=60, bitrate_kbps=2400)
+        self.assertIn("libx264", reenc_cmd)
+        self.assertIn("intra-refresh=1", reenc_cmd[reenc_cmd.index("-x264-params") + 1])
+
+
+class TestWebCodecsJsRoundTrip(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "node is required for JS round-trip tests")
+    def test_python_to_js_reassembly_and_latest_wins(self) -> None:
+        au1 = teleop_video.AccessUnit(data=SPS_NAL + PPS_NAL + IDR_NAL, is_key=True, has_config=True)
+        au2 = teleop_video.AccessUnit(data=SLICE_NAL, is_key=False, has_config=False)
+        au3 = teleop_video.AccessUnit(data=b"\x00\x00\x01\x41\x9a\x33" + b"\xcc" * 50, is_key=False, has_config=False)
+
+        # Frame 1 in 3 chunks, delivered out of order (2, 0, 1)
+        f1_pkts = teleop_video.chunk_access_unit(1, au1, 10_000, max_chunk_bytes=40)
+        self.assertEqual(len(f1_pkts), 3)
+        # Frame 2 in 2 chunks, but we intentionally drop chunk 1 so frame 2 stays incomplete
+        f2_pkts = teleop_video.chunk_access_unit(2, au2, 26_666, max_chunk_bytes=24)
+        self.assertGreaterEqual(len(f2_pkts), 2)
+        # Frame 3 in 2 chunks, delivered complete -> should supersede & drop incomplete frame 2
+        f3_pkts = teleop_video.chunk_access_unit(3, au3, 43_333, max_chunk_bytes=32)
+
+        wire_sequence = [
+            f1_pkts[2],
+            f1_pkts[0],
+            f1_pkts[1],
+            f2_pkts[0],  # incomplete frame 2
+            f3_pkts[0],  # triggers latest-wins drop of frame 2
+            f2_pkts[1],  # stale packet for frame 2 -> ignored
+            f3_pkts[1],
+        ]
+        encoded_packets = [base64.b64encode(p).decode("ascii") for p in wire_sequence]
+
+        js_script = f"""
+const player = require({json.dumps(str(WEB_DIR / "webcodecs-player.js"))});
+const pkts = {json.dumps(encoded_packets)}.map((b64) => new Uint8Array(Buffer.from(b64, "base64")));
+const reassembler = new player.FrameReassembler();
+const out = [];
+for (const p of pkts) {{
+  const res = reassembler.push(p);
+  if (res) {{
+    out.push({{
+      frameId: res.frameId,
+      isKey: res.isKey,
+      hasConfig: res.hasConfig,
+      tsUs: res.tsUs,
+      codec: player.extractAvcCodecFromAnnexB(res.data),
+      dataB64: Buffer.from(res.data).toString("base64"),
+    }});
+  }}
+}}
+console.log(JSON.stringify({{ out, droppedIncomplete: reassembler.droppedIncomplete }}));
+"""
+        proc = subprocess.run(
+            ["node", "-e", js_script],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        result = json.loads(proc.stdout)
+        self.assertEqual(result["droppedIncomplete"], 1)
+        self.assertEqual(len(result["out"]), 2)
+
+        # Frame 1 reassembled identically despite out-of-order chunks
+        self.assertEqual(result["out"][0]["frameId"], 1)
+        self.assertTrue(result["out"][0]["isKey"])
+        self.assertTrue(result["out"][0]["hasConfig"])
+        self.assertEqual(result["out"][0]["tsUs"], 10_000)
+        self.assertEqual(result["out"][0]["codec"], "avc1.42e01f")
+        self.assertEqual(base64.b64decode(result["out"][0]["dataB64"]), au1.data)
+
+        # Frame 3 reassembled cleanly; Frame 2 was dropped
+        self.assertEqual(result["out"][1]["frameId"], 3)
+        self.assertFalse(result["out"][1]["isKey"])
+        self.assertEqual(base64.b64decode(result["out"][1]["dataB64"]), au3.data)
+
+    @unittest.skipUnless(shutil.which("node"), "node is required for JS round-trip tests")
+    def test_webcodecs_player_recovers_from_error_and_handles_intra_refresh(self) -> None:
+        # Intra-refresh AU: hasConfig=True (SPS+PPS), isKey=False (P-slice)
+        au_ir = teleop_video.AccessUnit(data=SPS_NAL + PPS_NAL + SLICE_NAL, is_key=False, has_config=True)
+        au_p = teleop_video.AccessUnit(data=SLICE_NAL, is_key=False, has_config=False)
+        pkt1 = base64.b64encode(teleop_video.chunk_access_unit(1, au_ir, 1_000)[0]).decode("ascii")
+        pkt2 = base64.b64encode(teleop_video.chunk_access_unit(2, au_p, 17_000)[0]).decode("ascii")
+        pkt3 = base64.b64encode(teleop_video.chunk_access_unit(3, au_ir, 33_000)[0]).decode("ascii")
+
+        js_script = f"""
+const assert = require("assert");
+const playerMod = require({json.dumps(str(WEB_DIR / "webcodecs-player.js"))});
+
+let instances = 0;
+let decoded = [];
+let lastErrorCb = null;
+
+global.EncodedVideoChunk = class EncodedVideoChunk {{
+  constructor(init) {{
+    this.type = init.type;
+    this.timestamp = init.timestamp;
+    this.data = init.data;
+  }}
+}};
+
+global.VideoDecoder = class VideoDecoder {{
+  constructor(init) {{
+    instances += 1;
+    this._output = init.output;
+    this._error = init.error;
+    lastErrorCb = init.error;
+    this.state = "unconfigured";
+    this.decodeQueueSize = 0;
+  }}
+  configure(cfg) {{
+    this.codec = cfg.codec;
+    this.state = "configured";
+  }}
+  decode(chunk) {{
+    if (this.state !== "configured") throw new Error("decode on non-configured decoder");
+    decoded.push({{ type: chunk.type, ts: chunk.timestamp, inst: instances }});
+  }}
+  close() {{
+    this.state = "closed";
+  }}
+}};
+
+const fakeCanvas = {{ width: 0, height: 0, getContext: () => ({{ drawImage() {{}} }}) }};
+const p = new playerMod.WebCodecsCanvasPlayer(fakeCanvas);
+
+// 1. Intra-refresh frame (hasConfig=true, isKey=false) configures and seeds with type="key"
+assert.strictEqual(p.feedPacket(new Uint8Array(Buffer.from({json.dumps(pkt1)}, "base64"))), true);
+assert.strictEqual(decoded[0].type, "key");
+assert.strictEqual(instances, 1);
+
+// 2. Subsequent delta frame decodes as delta
+assert.strictEqual(p.feedPacket(new Uint8Array(Buffer.from({json.dumps(pkt2)}, "base64"))), true);
+assert.strictEqual(decoded[1].type, "delta");
+
+// 3. Simulate WebCodecs error (which permanently closes the VideoDecoder)
+p._decoder.state = "closed";
+lastErrorCb(new Error("synthetic decode failure"));
+
+// 4. Next config/key frame must recreate a fresh VideoDecoder instead of crashing
+assert.strictEqual(p.feedPacket(new Uint8Array(Buffer.from({json.dumps(pkt3)}, "base64"))), true);
+assert.strictEqual(instances, 2);
+assert.strictEqual(decoded[2].type, "key");
+p.close();
+console.log("WEBCODECS_RECOVERY_OK");
+"""
+        proc = subprocess.run(["node", "-e", js_script], check=True, capture_output=True, text=True)
+        self.assertIn("WEBCODECS_RECOVERY_OK", proc.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "node is required for JS round-trip tests")
+    def test_teleop_js_attaches_and_closes_webcodecs_player(self) -> None:
+        js_script = f"""
+const assert = require("assert");
+const teleopMod = require({json.dumps(str(WEB_DIR / "teleop.js"))});
+
+let created = 0;
+let closed = 0;
+let fed = 0;
+
+globalThis.RebotWebCodecsPlayer = {{
+  isSupported: () => true,
+  WebCodecsCanvasPlayer: class FakePlayer {{
+    constructor(canvas, opts) {{
+      created += 1;
+      this.canvas = canvas;
+      this.opts = opts;
+    }}
+    feedPacket(buf) {{
+      fed += 1;
+      return true;
+    }}
+    close() {{
+      closed += 1;
+    }}
+  }},
+}};
+
+class FakeChannel {{
+  constructor(label) {{
+    this.label = label;
+    this.readyState = "open";
+    this.binaryType = "arraybuffer";
+    this.onmessage = null;
+    this.onclose = null;
+    this.onopen = null;
+  }}
+  send() {{}}
+  close() {{ this.readyState = "closed"; }}
+}}
+
+class FakePC {{
+  constructor() {{
+    this.channels = [];
+    this.iceGatheringState = "complete";
+    this.localDescription = {{ sdp: "v=0\\r\\n", type: "offer" }};
+    this.connectionState = "connected";
+    this.onconnectionstatechange = null;
+  }}
+  createDataChannel(label) {{
+    const ch = new FakeChannel(label);
+    this.channels.push(ch);
+    return ch;
+  }}
+  async createOffer() {{ return {{ type: "offer", sdp: "v=0\\r\\n" }}; }}
+  async setLocalDescription(d) {{ this.localDescription = d; }}
+  async setRemoteDescription() {{}}
+  close() {{}}
+}}
+
+globalThis.RTCPeerConnection = FakePC;
+globalThis.fetch = async () => ({{
+  ok: true,
+  status: 200,
+  json: async () => ({{ ok: true, sdp: "v=0\\r\\n", type: "answer", session_id: "s1" }}),
+}});
+
+(async () => {{
+  // 1. Happy path + remote disconnect closes videoPlayer cleanly
+  let pcRef = null;
+  const OrigPC = globalThis.RTCPeerConnection;
+  globalThis.RTCPeerConnection = class extends OrigPC {{
+    constructor() {{ super(); pcRef = this; }}
+  }};
+  const conn = await teleopMod.connectWebRTCTeleop({{
+    arm: "so101",
+    videoCanvas: {{}},
+    videoSource: "rtsp://mediamtx:8554/usb",
+  }});
+  assert.strictEqual(created, 1);
+  const vidCh = pcRef.channels.find((c) => c.label === "video");
+  assert.ok(vidCh);
+  vidCh.onmessage({{ data: new Uint8Array([1, 2, 3]).buffer }});
+  assert.strictEqual(fed, 1);
+  pcRef.connectionState = "failed";
+  pcRef.onconnectionstatechange();
+  assert.strictEqual(closed, 1);
+  // Idempotent stop must not double-close
+  await conn.stop();
+  assert.strictEqual(closed, 1);
+
+  // 2. Handshake failure closes already-created videoPlayer
+  globalThis.fetch = async () => ({{
+    ok: false,
+    status: 500,
+    json: async () => ({{ error: "boom" }}),
+  }});
+  let threw = false;
+  try {{
+    await teleopMod.connectWebRTCTeleop({{ arm: "so101", videoCanvas: {{}} }});
+  }} catch (e) {{
+    threw = true;
+  }}
+  assert.strictEqual(threw, true);
+  assert.strictEqual(created, 2);
+  assert.strictEqual(closed, 2);
+  console.log("TELEOP_JS_VIDEO_OK");
+}})().catch((err) => {{ console.error(err); process.exit(1); }});
+"""
+        proc = subprocess.run(["node", "-e", js_script], check=True, capture_output=True, text=True)
+        self.assertIn("TELEOP_JS_VIDEO_OK", proc.stdout)
+
+
+class _FakeChannel:
+    def __init__(self, label: str) -> None:
+        self.label = label
+        self.readyState = "open"
+        self.bufferedAmount = 0
+        self._handlers: dict[str, list] = {}
+        self.sent: list = []
+
+    def on(self, event: str):
+        def _reg(fn):
+            self._handlers.setdefault(event, []).append(fn)
+            return fn
+        return _reg
+
+    def emit(self, event: str, *args) -> None:
+        for fn in self._handlers.get(event, []):
+            fn(*args)
+
+    def send(self, data) -> None:
+        self.sent.append(data)
+
+
+class _FakePC:
+    def __init__(self) -> None:
+        self.connectionState = "connected"
+        self._handlers: dict[str, list] = {}
+        self.closed = False
+
+    def on(self, event: str):
+        def _reg(fn):
+            self._handlers.setdefault(event, []).append(fn)
+            return fn
+        return _reg
+
+    def emit(self, event: str, *args) -> None:
+        for fn in self._handlers.get(event, []):
+            fn(*args)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class TestWebRTCVideoChannel(unittest.TestCase):
+    def test_resolve_video_source_and_direct_usb_cmd(self) -> None:
+        usb_default = teleop_video.VideoSourceSpec(mode="usb", usb_device="/dev/video0", fps=60, bitrate_kbps=2500)
+        self.assertEqual(teleop_video.resolve_video_source("", default=usb_default), usb_default)
+        self.assertEqual(teleop_video.resolve_video_source("usb", default=usb_default), usb_default)
+        self.assertEqual(teleop_video.resolve_video_source("none", default=usb_default).mode, "none")
+        rtsp_spec = teleop_video.resolve_video_source("rtsp://cam.local:8554/live", default=usb_default)
+        self.assertEqual(rtsp_spec.mode, "rtsp")
+        self.assertEqual(rtsp_spec.rtsp_url, "rtsp://cam.local:8554/live")
+        with self.assertRaises(ValueError):
+            teleop_video.resolve_video_source("/dev/video9", default=usb_default)
+
+        usb_cmd = teleop_video.build_annexb_cmd(usb_default)
+        self.assertIn("-f", usb_cmd)
+        self.assertIn("v4l2", usb_cmd)
+        self.assertEqual(usb_cmd[-2:], ["h264", "pipe:1"])
+
+    def test_video_datachannel_starts_and_closes_feeder(self) -> None:
+        async def _run() -> None:
+            pc = _FakePC()
+            closed_sessions: list[str] = []
+            started_sources: list[teleop_video.VideoSourceSpec] = []
+            closed_feeders: list[bool] = []
+
+            class _StubFeeder:
+                def __init__(self, source, send_bytes, get_buffered_amount, **kwargs) -> None:
+                    self.source = source
+
+                def start(self) -> None:
+                    started_sources.append(self.source)
+
+                async def close(self) -> None:
+                    closed_feeders.append(True)
+
+            async def _forward(payload):
+                return 200, {"ok": True}
+
+            async def _on_close(sid: str):
+                closed_sessions.append(sid)
+
+            usb_src = teleop_video.VideoSourceSpec(mode="usb", usb_device="/dev/video0")
+            with mock.patch.object(teleop_video, "VideoStreamFeeder", _StubFeeder):
+                peer = teleop_webrtc.WebRTCTeleopPeer(
+                    pc, "sess-video-1", _forward, _on_close, video_source=usb_src,
+                )
+
+                vid_ch = _FakeChannel("video")
+                pc.emit("datachannel", vid_ch)
+                self.assertEqual(started_sources, [usb_src])
+
+                await peer.close()
+                self.assertEqual(closed_feeders, [True])
+                self.assertEqual(closed_sessions, ["sess-video-1"])
+                self.assertTrue(pc.closed)
+
+            # mode="none" must not start a video feeder at all
+            started_sources.clear()
+            pc2 = _FakePC()
+            with mock.patch.object(teleop_video, "VideoStreamFeeder", _StubFeeder):
+                peer2 = teleop_webrtc.WebRTCTeleopPeer(
+                    pc2, "sess-video-none", _forward, _on_close,
+                    video_source=teleop_video.VideoSourceSpec(mode="none"),
+                )
+                pc2.emit("datachannel", _FakeChannel("video"))
+                self.assertEqual(started_sources, [])
+                await peer2.close()
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -20,8 +20,10 @@ from pathlib import Path
 import numpy as np
 
 APP_DIR = Path(__file__).resolve().parent.parent / "app"
-if str(APP_DIR) not in sys.path:
-    sys.path.insert(0, str(APP_DIR))
+HOST_APP_DIR = Path(__file__).resolve().parents[2] / "host" / "app"
+for _p in (APP_DIR, HOST_APP_DIR):
+    if _p.is_dir() and str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import multi_arm  # noqa: E402
 import rebot_ik  # noqa: E402
@@ -540,24 +542,100 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
             b_srv.shutdown()
             b_srv.server_close()
 
-    def test_capture_server_teleop_auth_uses_client_token_not_planner_token(self):
-        import capture_server
+    def test_standalone_teleop_server_routes_auth_and_offer_lifecycle(self):
+        import asyncio
+        from unittest import mock
+        from aiohttp.test_utils import TestClient, TestServer
+        import teleop_server
+        import teleop_video
+        import teleop_webrtc
 
-        class _FakeReq:
-            def __init__(self, app, headers=None, query=None):
-                self.app = app
-                self.headers = headers or {}
-                self.query = query or {}
+        s_state = _MockEdgeState("so101", [0.0, 0.0, 0.0, 0.0, 0.0, 0.5])
+        s_srv, s_url = _start_mock_edge(s_state)
 
-        app = {"token": "client-secret", "planner_token": "different-backend-secret"}
-        self.assertTrue(capture_server._teleop_token_ok(_FakeReq(app, headers={"X-Rebot-Token": "client-secret"})))
-        self.assertFalse(capture_server._teleop_token_ok(_FakeReq(app, query={"token": "client-secret"})))
-        self.assertFalse(capture_server._teleop_token_ok(_FakeReq(app, headers={"X-Rebot-Token": "different-backend-secret"})))
-        self.assertFalse(capture_server._teleop_token_ok(_FakeReq(app)))
+        async def _run():
+            arms = {"so101": multi_arm.ArmSpec("so101", "so101", s_url)}
+            app = teleop_server.create_app(
+                token="teleop-secret",
+                execute=True,
+                arms=arms,
+                default_video_source=teleop_video.VideoSourceSpec(mode="usb", usb_device="/dev/video0"),
+            )
+            closed_peers: list[str] = []
 
-        # When client token is set and planner_token is empty, unauthenticated request must STILL be rejected
-        app_no_planner_tok = {"token": "client-secret", "planner_token": ""}
-        self.assertFalse(capture_server._teleop_token_ok(_FakeReq(app_no_planner_tok)))
+            class _StubPeer:
+                def __init__(self, sid: str, on_close):
+                    self.session_id = sid
+                    self._on_close = on_close
+
+                async def close(self):
+                    closed_peers.append(self.session_id)
+                    await self._on_close(self.session_id)
+
+            async def _fake_accept(offer_sdp, offer_type, session_id, forward_fn, on_close, **kwargs):
+                # Exercise the in-process forward_fn directly (no planner HTTP hop)
+                code, reply = await forward_fn({"seq": 1, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.5], "clutch": True})
+                self.assertEqual(code, 200)
+                self.assertTrue(reply["ok"])
+                return _StubPeer(session_id, on_close), {"sdp": "v=0\r\n", "type": "answer"}
+
+            async with TestClient(TestServer(app)) as client:
+                # 1. Public health + static UI assets
+                r_health = await client.get("/health")
+                self.assertEqual(r_health.status, 200)
+                h = await r_health.json()
+                self.assertTrue(h["ok"])
+                self.assertTrue(h["auth_required"])
+                self.assertEqual(h["video"]["mode"], "usb")
+                self.assertEqual([a["id"] for a in h["arms"]], ["so101"])
+
+                for asset in ("/", "/teleop.js", "/webcodecs-player.js"):
+                    r_a = await client.get(asset)
+                    self.assertEqual(r_a.status, 200, f"failed to fetch {asset}")
+
+                # 2. Protected endpoints reject missing/wrong/query token
+                r_unauth = await client.get("/teleop/status")
+                self.assertEqual(r_unauth.status, 401)
+                r_q = await client.get("/teleop/status?token=teleop-secret")
+                self.assertEqual(r_q.status, 401)
+
+                headers = {"X-Rebot-Token": "teleop-secret"}
+                r_st = await client.get("/teleop/status", headers=headers)
+                self.assertEqual(r_st.status, 200)
+                self.assertFalse((await r_st.json())["active"])
+
+                # 3. Invalid video_source rejected with 400 BEFORE acquiring edge lease
+                r_bad_vid = await client.post(
+                    "/teleop/webrtc/offer",
+                    headers=headers,
+                    json={"sdp": "v=0\r\n", "type": "offer", "arm": "so101", "video_source": "/etc/passwd"},
+                )
+                self.assertEqual(r_bad_vid.status, 400)
+                self.assertFalse(s_state.active)
+
+                # 4. Valid offer acquires lease, runs in-process forward_fn, and /teleop/stop releases cleanly
+                with mock.patch.object(teleop_webrtc, "accept_webrtc_offer", side_effect=_fake_accept):
+                    r_ok = await client.post(
+                        "/teleop/webrtc/offer",
+                        headers=headers,
+                        json={"sdp": "v=0\r\n", "type": "offer", "arm": "so101", "video_source": "none"},
+                    )
+                    self.assertEqual(r_ok.status, 200)
+                    ans = await r_ok.json()
+                    self.assertTrue(ans["ok"])
+                    self.assertEqual(ans["video"]["mode"], "none")
+                    self.assertTrue(s_state.active)
+
+                r_stop = await client.post("/teleop/stop", headers=headers, json={})
+                self.assertEqual(r_stop.status, 200)
+                self.assertEqual(len(closed_peers), 1)
+                self.assertFalse(s_state.active)
+
+        try:
+            asyncio.run(_run())
+        finally:
+            s_srv.shutdown()
+            s_srv.server_close()
 
 
 if __name__ == "__main__":

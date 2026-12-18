@@ -67,7 +67,6 @@ import rebot_ik  # noqa: E402
 import multi_arm  # noqa: E402
 import so101_ik  # noqa: E402
 import sweep  # noqa: E402
-import teleop  # noqa: E402
 import traj  # noqa: E402
 
 _planner_mod = None
@@ -988,64 +987,9 @@ def move_one(body):
     return answer
 
 
-_teleop_manager = None
-
-
-def get_teleop_manager() -> teleop.TeleopManager:
-    global _teleop_manager
-    if _teleop_manager is None:
-        _teleop_manager = teleop.TeleopManager(
-            get_arms=get_arm_registry,
-            is_execute_enabled=lambda: EXECUTE,
-        )
-    return _teleop_manager
-
-
-def teleop_start_request(body):
-    try:
-        return get_teleop_manager().start(body or {})
-    except PermissionError as exc:
-        raise GatewayError(str(exc), 403) from exc
-    except KeyError as exc:
-        raise GatewayError(str(exc), 404) from exc
-    except (TypeError, ValueError) as exc:
-        raise GatewayError(str(exc), 400) from exc
-    except RuntimeError as exc:
-        msg = str(exc)
-        status = 409 if "already active" in msg else 502
-        raise GatewayError(msg, status) from exc
-
-
-def teleop_frame_request(body):
-    try:
-        return get_teleop_manager().frame(body or {})
-    except PermissionError as exc:
-        raise GatewayError(str(exc), 403) from exc
-    except (TypeError, ValueError) as exc:
-        raise GatewayError(str(exc), 400) from exc
-    except RuntimeError as exc:
-        raise GatewayError(str(exc), 409) from exc
-
-
-def teleop_stop_request(body=None):
-    try:
-        sid = str((body or {}).get("session_id") or "") or None
-        return get_teleop_manager().stop(session_id=sid)
-    except PermissionError as exc:
-        raise GatewayError(str(exc), 403) from exc
-
-
-def teleop_status_request():
-    return get_teleop_manager().status()
-
-
 def stop_playback(body=None):
     """Interrupt in-progress edge playback (one arm, or arm='all' to stop every configured arm)."""
     arm = str((body or {}).get("arm") or "").strip()
-    mgr = get_teleop_manager()
-    active_teleop_arm = mgr.active_arm_id()
-    if active_teleop_arm is not None and (not arm or arm == "all" or arm == active_teleop_arm):
-        mgr.stop()
     if arm == "all":
         reg = get_arm_registry()
         results = {}
@@ -1473,8 +1417,6 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/pose":
                 arm = (query.get("arm") or [None])[0]
                 self._send(200, {"ok": True, "arm": arm or PG_ARM, "pose": dump_pose(arm=arm)})
-            elif path == "/teleop/status":
-                self._send(200, teleop_status_request())
             elif path.startswith("/telemetry/"):
                 # GET is open on the other routes, but a playback log carries
                 # the whole motion record: the token is checked here explicitly.
@@ -1510,12 +1452,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, check_inter_arm_request(self._body()))
             elif path == "/stop":
                 self._send(200, stop_playback(self._body()))
-            elif path == "/teleop/start":
-                self._send(200, teleop_start_request(self._body()))
-            elif path == "/teleop/frame":
-                self._send(200, teleop_frame_request(self._body()))
-            elif path == "/teleop/stop":
-                self._send(200, teleop_stop_request(self._body()))
             elif path == "/move":
                 self._send(200, move_one(self._body()))
             elif path == "/fk":

@@ -1,0 +1,6 @@
+# Linux host USB UVC camera device passthrough override:
+#   docker compose -f compose.yaml -f compose.usb.yaml up -d --build
+services:
+  teleop:
+    devices:
+      - "${REBOT_USB_DEVICE:-/dev/video0}:${REBOT_USB_DEVICE:-/dev/video0}"

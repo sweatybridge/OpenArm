@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Standalone low-latency SO-101 teleoperation server (Web Serial + WebRTC + WebCodecs).
+
+Runs completely independently of the capture/planner/Postgres/MediaMTX stack:
+- Control: Browser Web Serial -> unordered WebRTC DataChannel -> in-process TeleopManager
+  (pure-NumPy SO-101 / B601 kinematics) -> direct HTTP to `rebot-edge` / `so101-edge`.
+- Video: Direct host USB UVC camera (`ffmpeg` Annex-B stdout -> `AnnexBSplitter` ->
+  binary WebRTC DataChannel -> Browser WebCodecs `<canvas>`), with optional `rtsp://`
+  source fallback or `none` (audio/video disabled).
+
+Usage:
+    REBOT_EXECUTE=1 SO101_EDGE_URL=http://192.168.1.50:8082 \\
+        python examples/teleop/app/teleop_server.py --port 8444
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hmac
+import logging
+import os
+import ssl
+import sys
+from pathlib import Path
+from typing import Any
+
+from aiohttp import web
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+WEB_DIR = ROOT / "web"
+HOST_APP = ROOT.parent / "host" / "app"
+for _p in (HERE, HOST_APP):
+    if _p.is_dir() and str(_p) not in sys.path:
+        sys.path.append(str(_p))
+
+import multi_arm  # noqa: E402
+import teleop  # noqa: E402
+import teleop_video  # noqa: E402
+import teleop_webrtc  # noqa: E402
+
+VERSION = "0.1.0"
+OFFER_MAX_BYTES = 256 * 1024
+STATIC_ASSETS: dict[str, tuple[str, str]] = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/teleop.js": ("teleop.js", "application/javascript; charset=utf-8"),
+    "/webcodecs-player.js": ("webcodecs-player.js", "application/javascript; charset=utf-8"),
+}
+
+APP_TOKEN = web.AppKey("token", str)
+APP_EXECUTE_FN = web.AppKey("is_execute_enabled", object)
+APP_ARMS_FN = web.AppKey("get_arms", object)
+APP_DEFAULT_ARM = web.AppKey("default_arm", str)
+APP_MANAGER = web.AppKey("teleop_manager", teleop.TeleopManager)
+APP_PEERS = web.AppKey("teleop_peers", dict)
+APP_ICE_SERVERS = web.AppKey("ice_servers", str)
+APP_DEFAULT_VIDEO = web.AppKey("default_video_source", teleop_video.VideoSourceSpec)
+
+
+def _env_truthy(name: str, default: str = "0") -> bool:
+    return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _extract_token(request: web.Request) -> str:
+    tok = request.headers.get("X-Rebot-Token", "").strip()
+    if tok:
+        return tok
+    auth = request.headers.get("Authorization", "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+def _check_auth(request: web.Request) -> web.Response | None:
+    expected: str = request.app[APP_TOKEN]
+    if not expected:
+        return None
+    provided = _extract_token(request)
+    if not provided or not hmac.compare_digest(provided, expected):
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    return None
+
+
+def _build_asset_handler(filename: str, content_type: str):
+    async def _serve(_request: web.Request) -> web.Response:
+        path = WEB_DIR / filename
+        if not path.is_file():
+            return web.json_response({"ok": False, "error": f"asset {filename} not found"}, status=404)
+        return web.Response(
+            body=path.read_bytes(),
+            content_type=content_type.split(";")[0],
+            charset="utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    return _serve
+
+
+async def handle_health(request: web.Request) -> web.Response:
+    arms: dict[str, multi_arm.ArmSpec] = request.app[APP_ARMS_FN]()
+    manager: teleop.TeleopManager = request.app[APP_MANAGER]
+    default_vid: teleop_video.VideoSourceSpec = request.app[APP_DEFAULT_VIDEO]
+    return web.json_response({
+        "ok": True,
+        "service": "rebot-teleop",
+        "version": VERSION,
+        "execute": bool(request.app[APP_EXECUTE_FN]()),
+        "auth_required": bool(request.app[APP_TOKEN]),
+        "arms": [
+            {"id": spec.arm_id, "kind": spec.kind}
+            for spec in arms.values()
+        ],
+        "video": default_vid.public_summary(),
+        "active": manager.active_arm_id() is not None,
+        "active_arm": manager.active_arm_id(),
+    })
+
+
+async def handle_teleop_status(request: web.Request) -> web.Response:
+    denied = _check_auth(request)
+    if denied is not None:
+        return denied
+    manager: teleop.TeleopManager = request.app[APP_MANAGER]
+    peers: dict[str, teleop_webrtc.WebRTCTeleopPeer] = request.app[APP_PEERS]
+    default_vid: teleop_video.VideoSourceSpec = request.app[APP_DEFAULT_VIDEO]
+    out = manager.status()
+    out["webrtc_peers"] = len(peers)
+    out["video"] = default_vid.public_summary()
+    return web.json_response(out)
+
+
+async def handle_teleop_stop(request: web.Request) -> web.Response:
+    denied = _check_auth(request)
+    if denied is not None:
+        return denied
+    body: dict[str, Any] = {}
+    if request.can_read_body:
+        try:
+            parsed = await request.json()
+            if isinstance(parsed, dict):
+                body = parsed
+        except Exception:  # noqa: BLE001
+            body = {}
+    session_id = str(body.get("session_id") or "").strip() or None
+    peers: dict[str, teleop_webrtc.WebRTCTeleopPeer] = request.app[APP_PEERS]
+    to_close = (
+        [peers.pop(session_id)] if (session_id and session_id in peers) else list(peers.values())
+    )
+    if session_id is None:
+        peers.clear()
+    for peer in to_close:
+        await peer.close()
+    manager: teleop.TeleopManager = request.app[APP_MANAGER]
+    result = await asyncio.to_thread(manager.stop, session_id)
+    return web.json_response(result)
+
+
+async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
+    denied = _check_auth(request)
+    if denied is not None:
+        return denied
+    try:
+        raw = await request.read()
+        if len(raw) > OFFER_MAX_BYTES:
+            return web.json_response({"ok": False, "error": "offer payload too large"}, status=413)
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": "invalid JSON body"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "JSON object required"}, status=400)
+
+    offer_sdp = str(body.get("sdp") or "")
+    offer_type = str(body.get("type") or "offer")
+    if not offer_sdp:
+        return web.json_response({"ok": False, "error": "missing 'sdp'"}, status=400)
+
+    default_vid: teleop_video.VideoSourceSpec = request.app[APP_DEFAULT_VIDEO]
+    try:
+        video_spec = teleop_video.resolve_video_source(body.get("video_source"), default=default_vid)
+    except ValueError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    manager: teleop.TeleopManager = request.app[APP_MANAGER]
+    start_body = {
+        "arm": body.get("arm") or request.app[APP_DEFAULT_ARM],
+        "mode": body.get("mode") or "",
+        "hz": body.get("hz") or teleop.DEFAULT_HZ,
+        "watchdog_ms": body.get("watchdog_ms") or teleop.DEFAULT_WATCHDOG_MS,
+        "pos_scale": body.get("pos_scale") or teleop.DEFAULT_POS_SCALE,
+        "relative_clutch": bool(body.get("relative_clutch", False)),
+    }
+    try:
+        started = await asyncio.to_thread(manager.start, start_body)
+    except PermissionError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=403)
+    except KeyError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=404)
+    except ValueError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    except RuntimeError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=409)
+    except ConnectionError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=502)
+
+    session_id = str(started["session_id"])
+    peers: dict[str, teleop_webrtc.WebRTCTeleopPeer] = request.app[APP_PEERS]
+
+    async def _forward_frame(frame_payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            reply = await asyncio.to_thread(manager.frame, frame_payload)
+            return 200, reply
+        except KeyError as exc:
+            return 404, {"ok": False, "error": str(exc)}
+        except ValueError as exc:
+            return 400, {"ok": False, "error": str(exc)}
+        except ConnectionError as exc:
+            return 502, {"ok": False, "error": str(exc)}
+
+    async def _on_peer_close(sid: str) -> None:
+        peers.pop(sid, None)
+        await asyncio.to_thread(manager.stop, sid)
+
+    try:
+        peer, answer = await teleop_webrtc.accept_webrtc_offer(
+            offer_sdp=offer_sdp,
+            offer_type=offer_type,
+            session_id=session_id,
+            forward_fn=_forward_frame,
+            on_close=_on_peer_close,
+            ice_servers_raw=request.app[APP_ICE_SERVERS],
+            video_source=video_spec,
+        )
+    except ImportError:
+        await asyncio.to_thread(manager.stop, session_id)
+        return web.json_response(
+            {"ok": False, "error": "aiortc is not installed on the teleop server"},
+            status=503,
+        )
+    except Exception as exc:  # noqa: BLE001
+        await asyncio.to_thread(manager.stop, session_id)
+        logging.exception("WebRTC offer failed")
+        return web.json_response({"ok": False, "error": f"webrtc offer failed: {exc}"}, status=500)
+
+    peers[session_id] = peer
+    return web.json_response({
+        "ok": True,
+        "sdp": answer["sdp"],
+        "type": answer["type"],
+        "session_id": session_id,
+        "arm": started["arm"],
+        "arm_kind": started["arm_kind"],
+        "mode": started["mode"],
+        "video": video_spec.public_summary(),
+    })
+
+
+async def _on_shutdown(app: web.Application) -> None:
+    peers: dict[str, teleop_webrtc.WebRTCTeleopPeer] = app[APP_PEERS]
+    for peer in list(peers.values()):
+        try:
+            await peer.close()
+        except Exception:  # noqa: BLE001
+            pass
+    peers.clear()
+
+
+def create_app(
+    *,
+    token: str | None = None,
+    execute: bool | None = None,
+    arms: dict[str, multi_arm.ArmSpec] | None = None,
+    manager: teleop.TeleopManager | None = None,
+    ice_servers: str | None = None,
+    default_video_source: teleop_video.VideoSourceSpec | None = None,
+    default_arm: str | None = None,
+) -> web.Application:
+    app = web.Application(client_max_size=1024 * 1024)
+    app[APP_TOKEN] = (os.environ.get("REBOT_TOKEN", "") if token is None else token).strip()
+    execute_flag = _env_truthy("REBOT_EXECUTE", "0") if execute is None else bool(execute)
+    app[APP_EXECUTE_FN] = lambda: execute_flag
+    resolved_arms = arms if arms is not None else multi_arm.load_arms_from_env()
+    app[APP_ARMS_FN] = lambda: resolved_arms
+    app[APP_DEFAULT_ARM] = default_arm or ("so101" if "so101" in resolved_arms else next(iter(resolved_arms), "b601"))
+    app[APP_MANAGER] = manager or teleop.TeleopManager(
+        get_arms=app[APP_ARMS_FN],
+        is_execute_enabled=app[APP_EXECUTE_FN],
+    )
+    app[APP_PEERS] = {}
+    app[APP_ICE_SERVERS] = os.environ.get("REBOT_ICE_SERVERS", "") if ice_servers is None else ice_servers
+    app[APP_DEFAULT_VIDEO] = default_video_source or teleop_video.default_video_source()
+
+    for route, (fname, ctype) in STATIC_ASSETS.items():
+        app.router.add_get(route, _build_asset_handler(fname, ctype))
+    app.router.add_get("/health", handle_health)
+    app.router.add_get("/teleop/status", handle_teleop_status)
+    app.router.add_post("/teleop/stop", handle_teleop_stop)
+    app.router.add_post("/teleop/webrtc/offer", handle_teleop_webrtc_offer)
+    app.on_shutdown.append(_on_shutdown)
+    return app
+
+
+def _build_ssl_context(cert_path: str, key_path: str) -> ssl.SSLContext | None:
+    if not cert_path or not key_path:
+        return None
+    if not Path(cert_path).is_file() or not Path(key_path).is_file():
+        logging.warning("TLS cert/key not found (%s, %s); serving plain HTTP", cert_path, key_path)
+        return None
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+    return ctx
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Standalone low-latency SO-101 teleoperation server")
+    p.add_argument("--host", default=os.environ.get("REBOT_TELEOP_HOST", "0.0.0.0"))
+    p.add_argument("--port", type=int, default=int(os.environ.get("REBOT_TELEOP_PORT", "8444")))
+    p.add_argument("--cert", default=os.environ.get("REBOT_CERT", ""))
+    p.add_argument("--key", default=os.environ.get("REBOT_KEY", ""))
+    p.add_argument("--log-level", default=os.environ.get("REBOT_LOG_LEVEL", "INFO"))
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    logging.basicConfig(
+        level=getattr(logging, args.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)-7s %(message)s",
+    )
+    app = create_app()
+    ssl_ctx = _build_ssl_context(args.cert, args.key)
+    scheme = "https" if ssl_ctx else "http"
+    vid = app["default_video_source"].public_summary()
+    logging.info(
+        "reBot standalone teleop server v%s listening on %s://%s:%d (arms=%s, execute=%s, video=%s)",
+        VERSION,
+        scheme,
+        args.host,
+        args.port,
+        list(app["get_arms"]().keys()),
+        app["is_execute_enabled"](),
+        vid,
+    )
+    web.run_app(app, host=args.host, port=args.port, ssl_context=ssl_ctx, print=None)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
