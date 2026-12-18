@@ -22,6 +22,7 @@
   "use strict";
 
   const HEADER_BYTES = 13;
+  const MAX_CHUNKS_PER_FRAME = 512;
   const FLAG_KEYFRAME = 1 << 0;
   const FLAG_HAS_CONFIG = 1 << 1;
 
@@ -33,7 +34,7 @@
     const chunkIdx = view.getUint16(5, false);
     const chunkCount = view.getUint16(7, false);
     const tsUs = view.getUint32(9, false);
-    if (chunkCount === 0 || chunkIdx >= chunkCount) return null;
+    if (chunkCount === 0 || chunkCount > MAX_CHUNKS_PER_FRAME || chunkIdx >= chunkCount) return null;
     return {
       flags,
       isKey: Boolean(flags & FLAG_KEYFRAME),
@@ -146,6 +147,7 @@
       this._onError = onError;
       this._reassembler = new FrameReassembler();
       this._decoder = null;
+      this._codec = null;
       this._configured = false;
       this._waitingForKey = true;
       this.decodedFrames = 0;
@@ -162,12 +164,20 @@
         }
         this._decoder = null;
       }
+      this._codec = null;
       this._configured = false;
       this._waitingForKey = true;
     }
 
     _ensureDecoder(codec) {
-      if (this._decoder && this._decoder.state === "configured" && this._configured) return;
+      if (
+        this._decoder &&
+        this._decoder.state === "configured" &&
+        this._configured &&
+        this._codec === codec
+      ) {
+        return;
+      }
       if (!isSupported()) {
         throw new Error("WebCodecs VideoDecoder is not supported in this browser");
       }
@@ -193,6 +203,7 @@
             // Per WebCodecs spec, an errored VideoDecoder transitions to "closed"
             // permanently; drop it so the next key/config frame creates a fresh one.
             this._decoder = null;
+            this._codec = null;
             this._configured = false;
             this._waitingForKey = true;
             if (this._onError) this._onError(err);
@@ -204,7 +215,9 @@
         optimizeForLatency: true,
         hardwareAcceleration: "prefer-hardware",
       });
+      this._codec = codec;
       this._configured = true;
+      this._waitingForKey = true;
     }
 
     feedPacket(rawBytes) {
@@ -213,10 +226,15 @@
       // Accept either an IDR keyframe or a config-bearing intra-refresh frame (SPS+PPS)
       // to configure and seed the decoder (x264 intra-refresh=1 emits no periodic IDRs).
       const canSeed = au.isKey || au.hasConfig;
-      if (!this._configured || !this._decoder || this._decoder.state !== "configured") {
+      const needsConfig = !this._configured || !this._decoder || this._decoder.state !== "configured";
+      if (needsConfig) {
         if (!canSeed) return false;
-        const codec = extractAvcCodecFromAnnexB(au.data);
-        this._ensureDecoder(codec);
+        this._ensureDecoder(extractAvcCodecFromAnnexB(au.data));
+      } else if (au.hasConfig) {
+        const nextCodec = extractAvcCodecFromAnnexB(au.data);
+        if (nextCodec !== this._codec) {
+          this._ensureDecoder(nextCodec);
+        }
       }
       let chunkType = au.isKey ? "key" : "delta";
       if (this._waitingForKey) {

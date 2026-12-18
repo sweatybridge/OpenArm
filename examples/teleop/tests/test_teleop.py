@@ -789,6 +789,55 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
             s_srv.shutdown()
             s_srv.server_close()
 
+    def test_start_uses_edge_initial_q_and_unreachable_edge_returns_502(self):
+        import asyncio
+        from aiohttp.test_utils import TestClient, TestServer
+        import teleop_server
+        import teleop_video
+
+        pose_calls = 0
+
+        def _fake_edge(spec, method, path, body=None, timeout=10.0):
+            if path == "/teleop/start":
+                return 200, {"ok": True, "arm_kind": "so101", "initial_q": [0.1, 0.2, 0.0, 0.0, 0.0, 0.6]}
+            if path == "/teleop/stop":
+                return 200, {"ok": True, "stopping": True}
+            raise AssertionError(f"unexpected edge call {method} {path}")
+
+        def _fail_dump(_spec):
+            nonlocal pose_calls
+            pose_calls += 1
+            raise AssertionError("GET /pose must not be called when /teleop/start returns initial_q")
+
+        arms = {"so101": multi_arm.ArmSpec("so101", "so101", "http://127.0.0.1:1")}
+        mgr = teleop.TeleopManager(
+            get_arms=lambda: arms,
+            is_execute_enabled=lambda: True,
+            edge_request_fn=_fake_edge,
+            dump_pose_fn=_fail_dump,
+        )
+        started = mgr.start({"arm": "so101"})
+        self.assertEqual(pose_calls, 0)
+        self.assertEqual(started["initial_q"], [0.1, 0.2, 0.0, 0.0, 0.0, 0.6])
+        mgr.stop()
+
+        async def _check_502():
+            app = teleop_server.create_app(
+                token="sec",
+                execute=True,
+                arms={"so101": multi_arm.ArmSpec("so101", "so101", "http://127.0.0.1:1")},
+                default_video_source=teleop_video.VideoSourceSpec(mode="none"),
+            )
+            async with TestClient(TestServer(app)) as client:
+                r = await client.post(
+                    "/teleop/webrtc/offer",
+                    headers={"X-Rebot-Token": "sec"},
+                    json={"sdp": "v=0\r\n", "type": "offer", "arm": "so101", "video_source": "none"},
+                )
+                self.assertEqual(r.status, 502)
+
+        asyncio.run(_check_502())
+
 
 if __name__ == "__main__":
     unittest.main()

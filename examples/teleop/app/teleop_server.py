@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hmac
+import json
 import logging
 import os
 import ssl
@@ -175,7 +176,7 @@ async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
         raw = await request.read()
         if len(raw) > OFFER_MAX_BYTES:
             return web.json_response({"ok": False, "error": "offer payload too large"}, status=413)
-        body = await request.json()
+        body = json.loads(raw.decode("utf-8"))
     except Exception:  # noqa: BLE001
         return web.json_response({"ok": False, "error": "invalid JSON body"}, status=400)
     if not isinstance(body, dict):
@@ -193,14 +194,14 @@ async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
     manager: teleop.TeleopManager = request.app[APP_MANAGER]
-    start_body = {
+    start_body: dict[str, Any] = {
         "arm": body.get("arm") or request.app[APP_DEFAULT_ARM],
         "mode": body.get("mode") or "",
-        "hz": body.get("hz") or teleop.DEFAULT_HZ,
-        "watchdog_ms": body.get("watchdog_ms") or teleop.DEFAULT_WATCHDOG_MS,
-        "pos_scale": body.get("pos_scale") or teleop.DEFAULT_POS_SCALE,
         "relative_clutch": bool(body.get("relative_clutch", False)),
     }
+    for key in ("hz", "watchdog_ms", "pos_scale"):
+        if body.get(key) is not None:
+            start_body[key] = body[key]
     try:
         started = await asyncio.to_thread(manager.start, start_body)
     except PermissionError as exc:
