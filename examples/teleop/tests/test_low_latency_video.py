@@ -32,7 +32,6 @@ if str(APP_DIR) not in sys.path:
 
 import teleop_video  # noqa: E402
 import teleop_webrtc  # noqa: E402
-import usb_camera_stream  # noqa: E402
 
 
 # Minimal synthetic H.264 Annex-B NALUs:
@@ -53,24 +52,25 @@ SLICE_CONT_NAL = b"\x00\x00\x01\x41\x41\x33\x44" + b"\xdd" * 24
 class TestUsbCameraStream(unittest.TestCase):
     def test_single_frame_vbv_kbps(self) -> None:
         # 2500 kbps / 60 fps = 41.67 -> 42 kbit
-        self.assertEqual(usb_camera_stream.single_frame_vbv_kbps(2500, 60), 42)
+        self.assertEqual(teleop_video.single_frame_vbv_kbps(2500, 60), 42)
         # Floor at 16 kbit
-        self.assertEqual(usb_camera_stream.single_frame_vbv_kbps(200, 60), 16)
+        self.assertEqual(teleop_video.single_frame_vbv_kbps(200, 60), 16)
 
-    def test_build_ffmpeg_cmd_libx264_rtsp(self) -> None:
-        cmd = usb_camera_stream.build_ffmpeg_cmd(
+    def test_build_usb_annexb_cmd_libx264_linux(self) -> None:
+        cmd = teleop_video.build_usb_annexb_cmd(
+            backend="v4l2",
             device="/dev/video2",
             width=1280,
             height=720,
             fps=60,
             bitrate_kbps=2500,
             encoder="libx264",
-            output_url="rtsp://mediamtx:8554/usb",
         )
+        self.assertEqual(cmd[cmd.index("-f") + 1], "v4l2")
+        self.assertEqual(cmd[cmd.index("-i") + 1], "/dev/video2")
         self.assertIn("libx264", cmd)
         self.assertIn("constrained_baseline", cmd)
         self.assertIn("zerolatency", cmd)
-        self.assertIn("-bf", cmd)
         self.assertEqual(cmd[cmd.index("-bf") + 1], "0")
         self.assertEqual(cmd[cmd.index("-bufsize") + 1], "42k")
         x264_params = cmd[cmd.index("-x264-params") + 1]
@@ -78,14 +78,14 @@ class TestUsbCameraStream(unittest.TestCase):
         self.assertIn("vbv-bufsize=42", x264_params)
         self.assertIn("vbv-maxrate=2500", x264_params)
         self.assertIn("repeat-headers=1", x264_params)
-        self.assertEqual(cmd[-3:], ["-rtsp_transport", "tcp", "rtsp://mediamtx:8554/usb"])
+        self.assertEqual(cmd[-2:], ["h264", "pipe:1"])
 
-    def test_build_ffmpeg_cmd_nvenc_stdout(self) -> None:
-        cmd = usb_camera_stream.build_ffmpeg_cmd(
+    def test_build_usb_annexb_cmd_nvenc(self) -> None:
+        cmd = teleop_video.build_usb_annexb_cmd(
+            backend="v4l2",
             fps=60,
             bitrate_kbps=3000,
             encoder="h264_nvenc",
-            stdout_annexb=True,
         )
         self.assertIn("h264_nvenc", cmd)
         self.assertIn("ull", cmd)
@@ -93,19 +93,18 @@ class TestUsbCameraStream(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-bufsize") + 1], "50k")
         self.assertEqual(cmd[-2:], ["h264", "pipe:1"])
 
-    def test_build_ffmpeg_cmd_windows_dshow_and_macos_avfoundation(self) -> None:
-        self.assertEqual(usb_camera_stream.default_capture_backend("win32"), "dshow")
-        self.assertEqual(usb_camera_stream.default_capture_backend("darwin"), "avfoundation")
-        self.assertEqual(usb_camera_stream.default_capture_backend("linux"), "v4l2")
+    def test_build_usb_annexb_cmd_windows_dshow_and_macos_avfoundation(self) -> None:
+        self.assertEqual(teleop_video.default_capture_backend("win32"), "dshow")
+        self.assertEqual(teleop_video.default_capture_backend("darwin"), "avfoundation")
+        self.assertEqual(teleop_video.default_capture_backend("linux"), "v4l2")
 
-        win_cmd = usb_camera_stream.build_ffmpeg_cmd(
+        win_cmd = teleop_video.build_usb_annexb_cmd(
             backend="dshow",
             device="USB Video Device",
             width=1280,
             height=720,
             fps=60,
             input_format="mjpeg",
-            stdout_annexb=True,
         )
         self.assertEqual(win_cmd[win_cmd.index("-f") + 1], "dshow")
         self.assertEqual(win_cmd[win_cmd.index("-vcodec") + 1], "mjpeg")
@@ -113,18 +112,16 @@ class TestUsbCameraStream(unittest.TestCase):
         self.assertEqual(win_cmd[-2:], ["h264", "pipe:1"])
 
         # Already-prefixed dshow device string is not double-prefixed
-        win_cmd2 = usb_camera_stream.build_ffmpeg_cmd(
+        win_cmd2 = teleop_video.build_usb_annexb_cmd(
             backend="dshow",
             device="video=Logitech BRIO",
-            stdout_annexb=True,
         )
         self.assertEqual(win_cmd2[win_cmd2.index("-i") + 1], "video=Logitech BRIO")
 
-        mac_cmd = usb_camera_stream.build_ffmpeg_cmd(
+        mac_cmd = teleop_video.build_usb_annexb_cmd(
             backend="avfoundation",
             device="0",
             fps=60,
-            stdout_annexb=True,
         )
         self.assertEqual(mac_cmd[mac_cmd.index("-f") + 1], "avfoundation")
         self.assertEqual(mac_cmd[mac_cmd.index("-i") + 1], "0")
@@ -217,13 +214,9 @@ class TestAnnexBSplitterAndChunking(unittest.TestCase):
         self.assertEqual(ts, 123456)
 
     def test_build_rtsp_annexb_cmd(self) -> None:
-        copy_cmd = teleop_video.build_rtsp_annexb_cmd("rtsp://mediamtx:8554/usb", copy_codec=True)
+        copy_cmd = teleop_video.build_rtsp_annexb_cmd("rtsp://mediamtx:8554/usb")
         self.assertIn("h264_mp4toannexb", copy_cmd)
         self.assertEqual(copy_cmd[-2:], ["h264", "pipe:1"])
-
-        reenc_cmd = teleop_video.build_rtsp_annexb_cmd("rtsp://mediamtx:8554/phone", copy_codec=False, fps=60, bitrate_kbps=2400)
-        self.assertIn("libx264", reenc_cmd)
-        self.assertIn("intra-refresh=1", reenc_cmd[reenc_cmd.index("-x264-params") + 1])
 
 
 class TestWebCodecsJsRoundTrip(unittest.TestCase):

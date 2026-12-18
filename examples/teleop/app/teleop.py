@@ -46,6 +46,8 @@ DEFAULT_POS_SCALE = 1.2  # B601 reach (~600 mm) / SO-101 reach (~500 mm)
 DEFAULT_ROT_WEIGHT = 0.25  # soft orientation weight for 5-DOF leader -> 6-DOF follower
 DEFAULT_MIN_Z_M = 0.015
 DEFAULT_INTER_ARM_CLEARANCE_M = 0.02
+MAX_IK_POS_ERR_M = 0.05  # hold instead of chasing unreachable targets > 5 cm away
+MAX_IK_JUMP_RAD = 0.60  # hold instead of executing sudden elbow-flip IK jumps
 
 
 class OneEuroFilter:
@@ -131,7 +133,7 @@ def _validate_leader_q(raw_q: Any) -> np.ndarray:
 class TeleopConfig:
     arm_id: str
     arm_kind: str  # "so101" | "b601"
-    mode: str = ""  # defaults to "joint" for so101, "cartesian" for b601
+    mode: str = ""  # "joint" for so101, "cartesian" for b601
     hz: int = DEFAULT_HZ
     watchdog_ms: int = DEFAULT_WATCHDOG_MS
     max_step_rad: float = DEFAULT_MAX_STEP_RAD
@@ -143,22 +145,17 @@ class TeleopConfig:
     inter_arm_min_clearance_m: float = DEFAULT_INTER_ARM_CLEARANCE_M
     filter_min_cutoff: float = 1.5
     filter_beta: float = 0.04
-    joint_signs: tuple[float, ...] = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
-    joint_offsets: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    kp: float | None = None
-    kd: float | None = None
 
     def __post_init__(self) -> None:
         self.arm_kind = self.arm_kind.lower().strip()
         if self.arm_kind not in ("so101", "b601"):
             raise ValueError(f"unsupported arm_kind {self.arm_kind!r}")
+        expected_mode = "joint" if self.arm_kind == "so101" else "cartesian"
         if not self.mode:
-            self.mode = "joint" if self.arm_kind == "so101" else "cartesian"
+            self.mode = expected_mode
         self.mode = self.mode.lower().strip()
-        if self.arm_kind == "b601" and self.mode != "cartesian":
-            raise ValueError("B601-RS follower requires 'cartesian' retargeting mode from an SO-101 leader")
-        if self.arm_kind == "so101" and self.mode not in ("joint", "cartesian"):
-            raise ValueError(f"unsupported teleop mode {self.mode!r}")
+        if self.mode != expected_mode:
+            raise ValueError(f"{self.arm_kind} follower requires {expected_mode!r} retargeting mode")
         self.hz = max(10, min(100, int(self.hz)))
         self.watchdog_ms = max(100, min(2000, int(self.watchdog_ms)))
         self.max_step_rad = max(0.005, min(0.25, float(self.max_step_rad)))
@@ -200,11 +197,6 @@ class TeleopSession:
         self._leader_ref_T: np.ndarray | None = None
         self._follower_ref_T: np.ndarray | None = None
         self.state: str = "waiting_match" if (self.config.mode == "joint" and not self.config.relative_clutch) else "disengaged"
-
-    def _apply_leader_calibration(self, q_raw: np.ndarray) -> np.ndarray:
-        signs = np.asarray(self.config.joint_signs, dtype=float)
-        offsets = np.asarray(self.config.joint_offsets, dtype=float)
-        return signs * q_raw + offsets
 
     def _clamp_so101(self, q6: np.ndarray) -> np.ndarray:
         out = np.asarray(q6, dtype=float).copy()
@@ -265,24 +257,16 @@ class TeleopSession:
         self.last_rx_monotonic = t_now
         self.frames_ok += 1
 
-        q_leader = self._apply_leader_calibration(q_raw)
-        q_filt = self.filter.filter(q_leader, t_now)
-
-        if self.config.arm_kind == "so101" and self.config.mode == "joint":
-            return self._step_so101_joint(seq, q_filt, clutch, partner_q)
-        return self._step_cartesian(seq, q_filt, clutch, partner_q)
-
-    def _step_so101_joint(
-        self,
-        seq: int,
-        q_filt: np.ndarray,
-        clutch: bool,
-        partner_q: list[float] | None,
-    ) -> dict[str, Any]:
         if not clutch:
+            # Reset filter, clutch refs, and pose-match gate while disengaged so
+            # repositioning the leader never causes post-engage drift or sudden slew.
+            self.filter.reset()
             self.clutch_active = False
+            self.matched = False
             self._leader_ref_q = None
             self._follower_ref_q = None
+            self._leader_ref_T = None
+            self._follower_ref_T = None
             self.state = "disengaged"
             return {
                 "ok": True,
@@ -293,6 +277,18 @@ class TeleopSession:
                 "q_cmd": [round(float(v), 5) for v in self.q_cmd],
             }
 
+        q_filt = self.filter.filter(q_raw, t_now)
+
+        if self.config.arm_kind == "so101":
+            return self._step_so101_joint(seq, q_filt, partner_q)
+        return self._step_b601_cartesian(seq, q_filt, partner_q)
+
+    def _step_so101_joint(
+        self,
+        seq: int,
+        q_filt: np.ndarray,
+        partner_q: list[float] | None,
+    ) -> dict[str, Any]:
         if self.config.relative_clutch:
             if not self.clutch_active:
                 self.clutch_active = True
@@ -345,35 +341,17 @@ class TeleopSession:
             "clearance_m": round(clearance, 4) if clearance is not None else None,
         }
 
-    def _step_cartesian(
+    def _step_b601_cartesian(
         self,
         seq: int,
         q_filt: np.ndarray,
-        clutch: bool,
         partner_q: list[float] | None,
     ) -> dict[str, Any]:
-        if not clutch:
-            self.clutch_active = False
-            self._leader_ref_T = None
-            self._follower_ref_T = None
-            self.state = "disengaged"
-            return {
-                "ok": True,
-                "dropped": False,
-                "seq": seq,
-                "state": self.state,
-                "send_to_edge": False,
-                "q_cmd": [round(float(v), 5) for v in self.q_cmd],
-            }
-
         T_leader = so101_ik.forward(q_filt[:5])
         if not self.clutch_active or self._leader_ref_T is None or self._follower_ref_T is None:
             self.clutch_active = True
             self._leader_ref_T = T_leader.copy()
-            if self.config.arm_kind == "b601":
-                self._follower_ref_T = rebot_ik.forward(self.q_cmd[:6]).copy()
-            else:
-                self._follower_ref_T = so101_ik.forward(self.q_cmd[:5]).copy()
+            self._follower_ref_T = rebot_ik.forward(self.q_cmd[:6]).copy()
 
         dp = self.config.pos_scale * (T_leader[:3, 3] - self._leader_ref_T[:3, 3])
         dR = T_leader[:3, :3] @ self._leader_ref_T[:3, :3].T
@@ -382,59 +360,40 @@ class TeleopSession:
             p_target[2] = self.config.min_z
         R_target = dR @ self._follower_ref_T[:3, :3]
 
-        ik_err_m = 0.0
-        tau_ff: list[float] | None = None
+        T_target = rebot_ik.pose(p_target, R_target)
+        q_sol, info = rebot_ik.ik(
+            T_target,
+            seed=self.q_cmd[:6],
+            tol_pos=1e-3,
+            tol_rot=5e-3,
+            max_iters=60,
+            damping=0.03,
+            rot_weight=self.config.rot_weight,
+        )
+        ik_err_m = float(info.get("pos_err", 0.0))
+        max_jump = float(np.max(np.abs(q_sol - self.q_cmd[:6]))) if np.all(np.isfinite(q_sol)) else float("inf")
+        if (
+            info.get("reason") == "singular"
+            or not np.all(np.isfinite(q_sol))
+            or ik_err_m > MAX_IK_POS_ERR_M
+            or max_jump > MAX_IK_JUMP_RAD
+        ):
+            self.state = "ik_hold"
+            return {
+                "ok": True,
+                "dropped": False,
+                "seq": seq,
+                "state": self.state,
+                "ik_err_m": round(ik_err_m, 5),
+                "send_to_edge": False,
+                "q_cmd": [round(float(v), 5) for v in self.q_cmd],
+            }
 
-        if self.config.arm_kind == "b601":
-            T_target = rebot_ik.pose(p_target, R_target)
-            q_sol, info = rebot_ik.ik(
-                T_target,
-                seed=self.q_cmd[:6],
-                tol_pos=1e-3,
-                tol_rot=5e-3,
-                max_iters=60,
-                damping=0.03,
-                rot_weight=self.config.rot_weight,
-            )
-            ik_err_m = float(info.get("pos_err", 0.0))
-            if info.get("reason") == "singular" or not np.all(np.isfinite(q_sol)):
-                self.state = "ik_hold"
-                return {
-                    "ok": True,
-                    "dropped": False,
-                    "seq": seq,
-                    "state": self.state,
-                    "ik_err_m": round(ik_err_m, 5),
-                    "send_to_edge": False,
-                    "q_cmd": [round(float(v), 5) for v in self.q_cmd],
-                }
-            grip_b601 = map_so101_gripper_to_b601(float(q_filt[5]))
-            target_q = np.concatenate([q_sol, [grip_b601]])
-            candidate = self._clamp_b601(clamp_slew(self.q_cmd, target_q, self.config.max_step_rad))
-            tau = rebot_ik.motor_gravity_torques(candidate[:6])
-            tau_ff = [round(float(v), 4) for v in tau] + [0.0]
-        else:
-            q_sol, err_m, _conv = so101_ik.solve_ik(
-                p_target,
-                q_seed=self.q_cmd[:5],
-                pos_tol=0.003,
-                max_iters=60,
-                damping=0.03,
-            )
-            ik_err_m = float(err_m)
-            if not np.all(np.isfinite(q_sol)):
-                self.state = "ik_hold"
-                return {
-                    "ok": True,
-                    "dropped": False,
-                    "seq": seq,
-                    "state": self.state,
-                    "ik_err_m": round(ik_err_m, 5),
-                    "send_to_edge": False,
-                    "q_cmd": [round(float(v), 5) for v in self.q_cmd],
-                }
-            target_q = np.concatenate([q_sol, [float(q_filt[5])]])
-            candidate = self._clamp_so101(clamp_slew(self.q_cmd, target_q, self.config.max_step_rad))
+        grip_b601 = map_so101_gripper_to_b601(float(q_filt[5]))
+        target_q = np.concatenate([q_sol, [grip_b601]])
+        candidate = self._clamp_b601(clamp_slew(self.q_cmd, target_q, self.config.max_step_rad))
+        tau = rebot_ik.motor_gravity_torques(candidate[:6])
+        tau_ff = [round(float(v), 4) for v in tau] + [0.0]
 
         safe, clearance = self._check_inter_arm(candidate, partner_q)
         if not safe:
@@ -452,7 +411,7 @@ class TeleopSession:
 
         self.q_cmd = candidate
         self.state = "tracking"
-        out: dict[str, Any] = {
+        return {
             "ok": True,
             "dropped": False,
             "seq": seq,
@@ -461,10 +420,8 @@ class TeleopSession:
             "send_to_edge": True,
             "q_cmd": [round(float(v), 5) for v in self.q_cmd],
             "clearance_m": round(clearance, 4) if clearance is not None else None,
+            "tau_ff": tau_ff,
         }
-        if tau_ff is not None:
-            out["tau_ff"] = tau_ff
-        return out
 
     def status_dict(self) -> dict[str, Any]:
         return {
@@ -536,8 +493,6 @@ class TeleopManager:
                 pos_scale=float(body["pos_scale"]) if body.get("pos_scale") is not None else DEFAULT_POS_SCALE,
                 rot_weight=float(body["rot_weight"]) if body.get("rot_weight") is not None else DEFAULT_ROT_WEIGHT,
                 min_z=float(body["min_z"]) if body.get("min_z") is not None else DEFAULT_MIN_Z_M,
-                kp=float(body["kp"]) if body.get("kp") is not None else None,
-                kd=float(body["kd"]) if body.get("kd") is not None else None,
             )
         except (TypeError, ValueError) as exc:
             raise ValueError(f"invalid teleop configuration: {exc}") from exc
@@ -569,10 +524,6 @@ class TeleopManager:
                 "watchdog_ms": cfg.watchdog_ms,
                 "max_step_rad": cfg.max_step_rad,
             }
-            if cfg.kp is not None:
-                start_payload["kp"] = cfg.kp
-            if cfg.kd is not None:
-                start_payload["kd"] = cfg.kd
 
             st, resp = self._edge_request(spec, "POST", "/teleop/start", body=start_payload, timeout=10.0)
             if st != 200 or not resp.get("ok", False):

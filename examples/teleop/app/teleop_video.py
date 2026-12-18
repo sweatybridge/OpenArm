@@ -2,10 +2,11 @@
 # -*- coding: utf-8 -*-
 """Raw H.264 Annex-B splitter and MTU-safe binary DataChannel feeder for WebCodecs.
 
-Supports two zero-MediaMTX / low-latency video ingest modes:
-1. Direct host USB UVC camera (`mode="usb"`, default): spawns FFmpeg reading V4L2
-   straight to raw H.264 Annex-B stdout (`intra-refresh=1`, `sliced-threads=1`,
-   single-frame VBV) and pipes Access Units directly into the WebRTC DataChannel.
+Supports two low-latency video ingest modes:
+1. Direct host USB UVC camera (`mode="usb"`, default): spawns FFmpeg using the native
+   OS backend (Linux `v4l2`, Windows `dshow`, macOS `avfoundation`) straight to raw
+   H.264 Annex-B stdout (`intra-refresh=1`, `sliced-threads=1`, single-frame VBV) and
+   pipes Access Units directly into the WebRTC `"video"` DataChannel.
 2. Optional RTSP fallback (`mode="rtsp"`): pulls an existing `rtsp://` or `rtsps://`
    stream into Annex-B stdout with `-fflags +nobuffer+discardcorrupt -flags low_delay`.
 
@@ -23,12 +24,11 @@ import asyncio
 import logging
 import os
 import struct
+import sys
 import time
 import urllib.parse
 from dataclasses import dataclass
 from typing import Callable
-
-import usb_camera_stream
 
 HEADER_STRUCT = struct.Struct(">BIHHI")
 HEADER_BYTES = HEADER_STRUCT.size  # 13 bytes
@@ -45,6 +45,49 @@ NAL_SEI = 6
 NAL_SPS = 7
 NAL_PPS = 8
 NAL_AUD = 9
+
+VALID_BACKENDS = ("v4l2", "dshow", "avfoundation")
+
+
+def default_capture_backend(platform: str | None = None) -> str:
+    """Select the native FFmpeg USB camera input backend for the current OS."""
+    plat = (sys.platform if platform is None else platform).lower()
+    if plat.startswith("win"):
+        return "dshow"
+    if plat == "darwin":
+        return "avfoundation"
+    return "v4l2"
+
+
+def resolve_capture_backend(backend: str | None = None, *, platform: str | None = None) -> str:
+    raw = (backend or "auto").strip().lower()
+    if raw in ("", "auto"):
+        return default_capture_backend(platform)
+    if raw not in VALID_BACKENDS:
+        raise ValueError(f"unsupported capture backend {backend!r} (expected auto, {', '.join(VALID_BACKENDS)})")
+    return raw
+
+
+def default_capture_device(backend: str) -> str:
+    if backend == "dshow":
+        return "video=USB Video Device"
+    if backend == "avfoundation":
+        return "0"
+    return "/dev/video0"
+
+
+def format_dshow_device(device: str) -> str:
+    text = device.strip()
+    if not text:
+        return "video=USB Video Device"
+    if text.lower().startswith("video="):
+        return text
+    return f"video={text}"
+
+
+def single_frame_vbv_kbps(bitrate_kbps: int, fps: int) -> int:
+    """Compute a ~1-frame VBV buffer size in kbit (minimum 16 kbit)."""
+    return max(16, int(round(max(100, bitrate_kbps) / max(1, fps))))
 
 
 @dataclass(frozen=True)
@@ -70,11 +113,11 @@ class VideoSourceSpec:
     encoder: str = "libx264"
 
     def resolved_backend(self) -> str:
-        return usb_camera_stream.resolve_capture_backend(self.backend)
+        return resolve_capture_backend(self.backend)
 
     def resolved_device(self) -> str:
         backend = self.resolved_backend()
-        return self.usb_device.strip() or usb_camera_stream.default_capture_device(backend)
+        return self.usb_device.strip() or default_capture_device(backend)
 
     def public_summary(self) -> dict[str, str]:
         if self.mode == "none":
@@ -112,8 +155,8 @@ def validate_video_source_url(raw: str | None) -> str | None:
 
 
 def _usb_spec_from_env() -> VideoSourceSpec:
-    backend = usb_camera_stream.resolve_capture_backend(os.environ.get("REBOT_USB_BACKEND", "auto"))
-    device = os.environ.get("REBOT_USB_DEVICE", "").strip() or usb_camera_stream.default_capture_device(backend)
+    backend = resolve_capture_backend(os.environ.get("REBOT_USB_BACKEND", "auto"))
+    device = os.environ.get("REBOT_USB_DEVICE", "").strip() or default_capture_device(backend)
     return VideoSourceSpec(
         mode="usb",
         backend=backend,
@@ -328,31 +371,78 @@ def chunk_access_unit(
     return packets
 
 
-def build_rtsp_annexb_cmd(
-    source_url: str,
+def build_usb_annexb_cmd(
     *,
-    copy_codec: bool = True,
+    device: str | None = None,
+    backend: str = "auto",
+    width: int = 1280,
+    height: int = 720,
     fps: int = 60,
     bitrate_kbps: int = 2500,
+    input_format: str = "mjpeg",
+    encoder: str = "libx264",
 ) -> list[str]:
-    """Build FFmpeg command pulling RTSP into raw H.264 Annex-B stdout with zero buffering."""
-    validated = validate_video_source_url(source_url)
-    if not validated:
-        raise ValueError("source_url is required")
+    """Build an FFmpeg command capturing a USB camera straight to raw H.264 Annex-B stdout."""
+    resolved_backend = resolve_capture_backend(backend)
+    resolved_device = (device or "").strip() or default_capture_device(resolved_backend)
+    vbv_buf = single_frame_vbv_kbps(bitrate_kbps, fps)
+
     cmd = [
         "ffmpeg",
         "-hide_banner",
         "-loglevel", "warning",
         "-fflags", "+nobuffer+discardcorrupt",
         "-flags", "low_delay",
-        "-rtsp_transport", "tcp",
-        "-i", validated,
-        "-an",
     ]
-    if copy_codec:
-        cmd.extend(["-c:v", "copy", "-bsf:v", "h264_mp4toannexb"])
+    if resolved_backend == "dshow":
+        cmd.extend(["-f", "dshow", "-rtbufsize", "32M"])
+        if input_format:
+            cmd.extend(["-vcodec", input_format])
+        cmd.extend([
+            "-video_size", f"{width}x{height}",
+            "-framerate", str(fps),
+            "-i", format_dshow_device(resolved_device),
+        ])
+    elif resolved_backend == "avfoundation":
+        cmd.extend([
+            "-f", "avfoundation",
+            "-framerate", str(fps),
+            "-video_size", f"{width}x{height}",
+        ])
+        if input_format and input_format.lower() != "mjpeg":
+            cmd.extend(["-pixel_format", input_format])
+        cmd.extend(["-i", resolved_device])
     else:
-        vbv = usb_camera_stream.single_frame_vbv_kbps(bitrate_kbps, fps)
+        cmd.extend(["-f", "v4l2"])
+        if input_format:
+            cmd.extend(["-input_format", input_format])
+        cmd.extend([
+            "-video_size", f"{width}x{height}",
+            "-framerate", str(fps),
+            "-i", resolved_device,
+        ])
+
+    cmd.extend(["-an", "-pix_fmt", "yuv420p"])
+    if encoder.lower().strip() == "h264_nvenc":
+        cmd.extend([
+            "-c:v", "h264_nvenc",
+            "-preset", "p1",
+            "-tune", "ull",
+            "-zerolatency", "1",
+            "-rc", "cbr",
+            "-bf", "0",
+            "-intra-refresh", "1",
+            "-b:v", f"{bitrate_kbps}k",
+            "-maxrate", f"{bitrate_kbps}k",
+            "-bufsize", f"{vbv_buf}k",
+            "-g", str(fps * 2),
+        ])
+    else:
+        x264_params = (
+            f"intra-refresh=1:sliced-threads=1:sync-lookahead=0:rc-lookahead=0:"
+            f"bframes=0:scenecut=0:repeat-headers=1:"
+            f"vbv-maxrate={bitrate_kbps}:vbv-bufsize={vbv_buf}"
+        )
         cmd.extend([
             "-c:v", "libx264",
             "-profile:v", "constrained_baseline",
@@ -361,17 +451,39 @@ def build_rtsp_annexb_cmd(
             "-bf", "0",
             "-b:v", f"{bitrate_kbps}k",
             "-maxrate", f"{bitrate_kbps}k",
-            "-bufsize", f"{vbv}k",
-            "-x264-params", f"intra-refresh=1:sliced-threads=1:sync-lookahead=0:rc-lookahead=0:bframes=0:repeat-headers=1:vbv-maxrate={bitrate_kbps}:vbv-bufsize={vbv}",
+            "-bufsize", f"{vbv_buf}k",
+            "-g", str(fps * 2),
+            "-x264-params", x264_params,
         ])
     cmd.extend(["-f", "h264", "pipe:1"])
     return cmd
 
 
-def build_annexb_cmd(source: VideoSourceSpec, *, copy_codec: bool = True) -> list[str]:
+def build_rtsp_annexb_cmd(source_url: str) -> list[str]:
+    """Build FFmpeg command copying an RTSP H.264 stream into raw Annex-B stdout with zero buffering."""
+    validated = validate_video_source_url(source_url)
+    if not validated:
+        raise ValueError("source_url is required")
+    return [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel", "warning",
+        "-fflags", "+nobuffer+discardcorrupt",
+        "-flags", "low_delay",
+        "-rtsp_transport", "tcp",
+        "-i", validated,
+        "-an",
+        "-c:v", "copy",
+        "-bsf:v", "h264_mp4toannexb",
+        "-f", "h264",
+        "pipe:1",
+    ]
+
+
+def build_annexb_cmd(source: VideoSourceSpec) -> list[str]:
     """Build the FFmpeg Annex-B stdout command for either direct USB or RTSP ingest."""
     if source.mode == "usb":
-        return usb_camera_stream.build_ffmpeg_cmd(
+        return build_usb_annexb_cmd(
             device=source.resolved_device(),
             backend=source.resolved_backend(),
             width=source.width,
@@ -380,10 +492,9 @@ def build_annexb_cmd(source: VideoSourceSpec, *, copy_codec: bool = True) -> lis
             bitrate_kbps=source.bitrate_kbps,
             input_format=source.input_format,
             encoder=source.encoder,
-            stdout_annexb=True,
         )
     if source.mode == "rtsp":
-        return build_rtsp_annexb_cmd(source.rtsp_url, copy_codec=copy_codec)
+        return build_rtsp_annexb_cmd(source.rtsp_url)
     raise ValueError(f"cannot build ffmpeg command for video mode {source.mode!r}")
 
 
@@ -395,19 +506,13 @@ class VideoStreamFeeder:
         source: VideoSourceSpec | str,
         send_bytes: Callable[[bytes], None],
         get_buffered_amount: Callable[[], int],
-        *,
-        copy_codec: bool = True,
     ) -> None:
-        if isinstance(source, VideoSourceSpec):
-            spec = source
-        else:
-            spec = resolve_video_source(source)
+        spec = source if isinstance(source, VideoSourceSpec) else resolve_video_source(source)
         if spec.mode == "rtsp":
             validate_video_source_url(spec.rtsp_url)
         self.source = spec
         self._send_bytes = send_bytes
         self._get_buffered_amount = get_buffered_amount
-        self._copy_codec = copy_codec
         self._proc: asyncio.subprocess.Process | None = None
         self._task: asyncio.Task | None = None
         self._closed = False
@@ -445,7 +550,7 @@ class VideoStreamFeeder:
                 )
                 return
 
-        cmd = build_annexb_cmd(self.source, copy_codec=self._copy_codec)
+        cmd = build_annexb_cmd(self.source)
         try:
             self._proc = await asyncio.create_subprocess_exec(
                 *cmd,
