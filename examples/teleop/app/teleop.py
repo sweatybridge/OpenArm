@@ -470,6 +470,21 @@ class TeleopManager:
                 return {"ok": True, "active": False}
             return {"ok": True, "active": True, "session": self._session.status_dict()}
 
+    def _call_edge(
+        self,
+        spec: multi_arm.ArmSpec,
+        method: str,
+        path: str,
+        body: Any = None,
+        timeout: float = 10.0,
+    ) -> tuple[int, dict]:
+        try:
+            return self._edge_request(spec, method, path, body=body, timeout=timeout)
+        except RuntimeError as exc:
+            if isinstance(exc.__cause__, (OSError, TimeoutError)):
+                raise ConnectionError(str(exc)) from exc
+            raise
+
     def start(self, body: dict[str, Any]) -> dict[str, Any]:
         if not self._is_execute_enabled():
             raise PermissionError("execution is disabled (set REBOT_EXECUTE=1 to enable teleop)")
@@ -503,9 +518,6 @@ class TeleopManager:
                     f"teleop session {self._session.session_id} is already active on {self._session.config.arm_id}; stop it first"
                 )
 
-            pose = self._dump_pose(spec)
-            q0 = np.asarray(pose["q"], dtype=float)
-
             # Snapshot partner pose once at start for inter-arm collision checking if a second arm exists.
             partner_q: list[float] | None = None
             partner_spec: multi_arm.ArmSpec | None = None
@@ -525,9 +537,23 @@ class TeleopManager:
                 "max_step_rad": cfg.max_step_rad,
             }
 
-            st, resp = self._edge_request(spec, "POST", "/teleop/start", body=start_payload, timeout=10.0)
+            st, resp = self._call_edge(spec, "POST", "/teleop/start", body=start_payload, timeout=10.0)
             if st != 200 or not resp.get("ok", False):
                 raise RuntimeError(resp.get("error") or f"{spec.arm_id} edge refused /teleop/start ({st})")
+
+            raw_initial_q = resp.get("initial_q")
+            if isinstance(raw_initial_q, list) and raw_initial_q:
+                q0 = np.asarray(raw_initial_q, dtype=float)
+            else:
+                try:
+                    pose = self._dump_pose(spec)
+                    q0 = np.asarray(pose["q"], dtype=float)
+                except Exception:
+                    try:
+                        self._call_edge(spec, "POST", "/teleop/stop", body={}, timeout=5.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise
 
             if spec.kind == "b601":
                 b601_base = spec.base_pose
@@ -585,7 +611,7 @@ class TeleopManager:
             }
             if "tau_ff" in res:
                 sp_body["tau_ff"] = res["tau_ff"]
-            st, edge_resp = self._edge_request(spec, "POST", "/teleop/setpoint", body=sp_body, timeout=2.0)
+            st, edge_resp = self._call_edge(spec, "POST", "/teleop/setpoint", body=sp_body, timeout=2.0)
             if st != 200 or not edge_resp.get("ok", False):
                 res["edge_ok"] = False
                 res["edge_error"] = edge_resp.get("error") or f"edge returned {st}"
@@ -628,7 +654,7 @@ class TeleopManager:
         edge_ok = False
         edge_err = None
         try:
-            st, resp = self._edge_request(spec, "POST", "/teleop/stop", body={}, timeout=5.0)
+            st, resp = self._call_edge(spec, "POST", "/teleop/stop", body={}, timeout=5.0)
             edge_ok = st == 200 and bool(resp.get("ok", True))
             if not edge_ok:
                 edge_err = resp.get("error") or f"edge returned {st}"

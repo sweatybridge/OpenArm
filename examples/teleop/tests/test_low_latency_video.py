@@ -292,17 +292,26 @@ console.log(JSON.stringify({{ out, droppedIncomplete: reassembler.droppedIncompl
     @unittest.skipUnless(shutil.which("node"), "node is required for JS round-trip tests")
     def test_webcodecs_player_recovers_from_error_and_handles_intra_refresh(self) -> None:
         # Intra-refresh AU: hasConfig=True (SPS+PPS), isKey=False (P-slice)
+        sps_high = b"\x00\x00\x00\x01\x67\x64\x00\x28\xda\x01\x40\x16\xec\x04\x40"
         au_ir = teleop_video.AccessUnit(data=SPS_NAL + PPS_NAL + SLICE_NAL, is_key=False, has_config=True)
         au_p = teleop_video.AccessUnit(data=SLICE_NAL, is_key=False, has_config=False)
+        au_reconf = teleop_video.AccessUnit(data=sps_high + PPS_NAL + SLICE_NAL, is_key=False, has_config=True)
         pkt1 = base64.b64encode(teleop_video.chunk_access_unit(1, au_ir, 1_000)[0]).decode("ascii")
         pkt2 = base64.b64encode(teleop_video.chunk_access_unit(2, au_p, 17_000)[0]).decode("ascii")
         pkt3 = base64.b64encode(teleop_video.chunk_access_unit(3, au_ir, 33_000)[0]).decode("ascii")
+        pkt4 = base64.b64encode(teleop_video.chunk_access_unit(4, au_reconf, 50_000)[0]).decode("ascii")
 
         js_script = f"""
 const assert = require("assert");
 const playerMod = require({json.dumps(str(WEB_DIR / "webcodecs-player.js"))});
 
+// Oversized chunkCount (> 512) must be rejected before allocating array
+const badHdr = new Uint8Array(16);
+new DataView(badHdr.buffer).setUint16(7, 1000, false);
+assert.strictEqual(playerMod.parseChunkHeader(badHdr), null);
+
 let instances = 0;
+let configuredCodecs = [];
 let decoded = [];
 let lastErrorCb = null;
 
@@ -325,6 +334,7 @@ global.VideoDecoder = class VideoDecoder {{
   }}
   configure(cfg) {{
     this.codec = cfg.codec;
+    configuredCodecs.push(cfg.codec);
     this.state = "configured";
   }}
   decode(chunk) {{
@@ -356,6 +366,11 @@ lastErrorCb(new Error("synthetic decode failure"));
 assert.strictEqual(p.feedPacket(new Uint8Array(Buffer.from({json.dumps(pkt3)}, "base64"))), true);
 assert.strictEqual(instances, 2);
 assert.strictEqual(decoded[2].type, "key");
+
+// 5. New SPS changing avc1.PPCCLL must reconfigure VideoDecoder and re-seed with type="key"
+assert.strictEqual(p.feedPacket(new Uint8Array(Buffer.from({json.dumps(pkt4)}, "base64"))), true);
+assert.strictEqual(configuredCodecs[configuredCodecs.length - 1], "avc1.640028");
+assert.strictEqual(decoded[3].type, "key");
 p.close();
 console.log("WEBCODECS_RECOVERY_OK");
 """
