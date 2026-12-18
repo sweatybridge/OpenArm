@@ -60,13 +60,21 @@ class VideoSourceSpec:
 
     mode: str = "usb"  # "usb" | "rtsp" | "none"
     rtsp_url: str = ""
-    usb_device: str = "/dev/video0"
+    backend: str = "auto"  # "auto" | "v4l2" | "dshow" | "avfoundation"
+    usb_device: str = ""
     width: int = 1280
     height: int = 720
     fps: int = 60
     bitrate_kbps: int = 2500
     input_format: str = "mjpeg"
     encoder: str = "libx264"
+
+    def resolved_backend(self) -> str:
+        return usb_camera_stream.resolve_capture_backend(self.backend)
+
+    def resolved_device(self) -> str:
+        backend = self.resolved_backend()
+        return self.usb_device.strip() or usb_camera_stream.default_capture_device(backend)
 
     def public_summary(self) -> dict[str, str]:
         if self.mode == "none":
@@ -76,9 +84,10 @@ class VideoSourceSpec:
             host = parsed.hostname or ""
             path = parsed.path or ""
             return {"mode": "rtsp", "detail": f"{host}{path}"}
+        backend = self.resolved_backend()
         return {
             "mode": "usb",
-            "detail": f"{self.usb_device} {self.width}x{self.height}@{self.fps}",
+            "detail": f"{backend}:{self.resolved_device()} {self.width}x{self.height}@{self.fps}",
         }
 
 
@@ -103,9 +112,12 @@ def validate_video_source_url(raw: str | None) -> str | None:
 
 
 def _usb_spec_from_env() -> VideoSourceSpec:
+    backend = usb_camera_stream.resolve_capture_backend(os.environ.get("REBOT_USB_BACKEND", "auto"))
+    device = os.environ.get("REBOT_USB_DEVICE", "").strip() or usb_camera_stream.default_capture_device(backend)
     return VideoSourceSpec(
         mode="usb",
-        usb_device=os.environ.get("REBOT_USB_DEVICE", "/dev/video0").strip() or "/dev/video0",
+        backend=backend,
+        usb_device=device,
         width=max(160, int(os.environ.get("REBOT_USB_WIDTH", "1280"))),
         height=max(120, int(os.environ.get("REBOT_USB_HEIGHT", "720"))),
         fps=max(5, int(os.environ.get("REBOT_USB_FPS", "60"))),
@@ -360,7 +372,8 @@ def build_annexb_cmd(source: VideoSourceSpec, *, copy_codec: bool = True) -> lis
     """Build the FFmpeg Annex-B stdout command for either direct USB or RTSP ingest."""
     if source.mode == "usb":
         return usb_camera_stream.build_ffmpeg_cmd(
-            device=source.usb_device,
+            device=source.resolved_device(),
+            backend=source.resolved_backend(),
             width=source.width,
             height=source.height,
             fps=source.fps,
@@ -423,12 +436,14 @@ class VideoStreamFeeder:
             self._task = None
 
     async def _run(self) -> None:
-        if self.source.mode == "usb" and not os.path.exists(self.source.usb_device):
-            logging.warning(
-                "USB camera %s not found; teleop control active without video stream",
-                self.source.usb_device,
-            )
-            return
+        if self.source.mode == "usb" and self.source.resolved_backend() == "v4l2":
+            dev = self.source.resolved_device()
+            if not os.path.exists(dev):
+                logging.warning(
+                    "USB camera %s not found; teleop control active without video stream",
+                    dev,
+                )
+                return
 
         cmd = build_annexb_cmd(self.source, copy_codec=self._copy_codec)
         try:
