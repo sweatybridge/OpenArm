@@ -34,6 +34,10 @@ services:
       SO101_EDGE_TOKEN: ${SO101_EDGE_TOKEN:-}
       SO101_BASE_POSE: ${SO101_BASE_POSE:-}
       REBOT_ARMS_JSON: ${REBOT_ARMS_JSON:-}
+      # Optional server-side SO-101 leader calibration JSON (LeRobot / so101-edge format).
+      # Defaults automatically to /app/config/leader-calibration.json if mounted.
+      REBOT_LEADER_CALIBRATION: ${REBOT_LEADER_CALIBRATION:-}
+      REBOT_LEADER_APPLY_HOMING_OFFSET: ${REBOT_LEADER_APPLY_HOMING_OFFSET:-}
       # WebRTC ICE servers (STUN/TURN JSON or comma-separated URLs).
       REBOT_ICE_SERVERS: ${REBOT_ICE_SERVERS:-}
       # Video ingest: `usb` (default, direct V4L2 -> Annex-B stdout -> WebRTC DC),

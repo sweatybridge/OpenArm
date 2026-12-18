@@ -14,8 +14,10 @@ Supports two target follower kinds from one SO-101 5+1 DOF leader stream:
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
+import os
 import secrets
 import threading
 import time
@@ -37,6 +39,9 @@ import so101_ik
 
 SO101_LEADER_DOF = 6  # 5 arm joints + motor 6 gripper
 B601_FOLLOWER_DOF = 7  # 6 arm joints + motor 7 gripper
+STS_RESOLUTION = 4096
+STS_MIDPOINT = 2047
+RAD_PER_TICK = (2.0 * math.pi) / STS_RESOLUTION
 
 DEFAULT_HZ = 50
 DEFAULT_WATCHDOG_MS = 250
@@ -127,6 +132,181 @@ def _validate_leader_q(raw_q: Any) -> np.ndarray:
     return arr
 
 
+@dataclass(frozen=True)
+class MotorCalibration:
+    """Single Feetech STS3215 joint entry from a LeRobot / `so101-edge` calibration JSON."""
+
+    motor_id: int
+    drive_mode: int = 0
+    homing_offset: int = 0
+    range_min: int | None = None
+    range_max: int | None = None
+
+
+@dataclass(frozen=True)
+class LeaderCalibration:
+    """Server-side SO-101 leader calibration (LeRobot / `so101-edge calibrate` JSON schema)."""
+
+    by_id: dict[int, MotorCalibration]
+    source: str = ""
+    apply_homing_offset: bool = False
+
+    @classmethod
+    def from_dict(
+        cls,
+        raw: dict[str, Any],
+        *,
+        source: str = "",
+        apply_homing_offset: bool | None = None,
+    ) -> "LeaderCalibration":
+        if not isinstance(raw, dict):
+            raise ValueError("leader calibration JSON must be an object")
+        apply_ho = (
+            bool(raw.get("apply_homing_offset", False))
+            if apply_homing_offset is None
+            else bool(apply_homing_offset)
+        )
+        by_id: dict[int, MotorCalibration] = {}
+        for key, entry in raw.items():
+            if not isinstance(entry, dict) or "id" not in entry:
+                continue
+            mid = int(entry["id"])
+            if mid < 1 or mid > SO101_LEADER_DOF:
+                raise ValueError(f"calibration entry {key!r} has invalid motor id {mid} (expected 1..{SO101_LEADER_DOF})")
+            drive_mode = int(entry.get("drive_mode", 0))
+            if drive_mode not in (0, 1):
+                raise ValueError(f"calibration entry {key!r} has invalid drive_mode {drive_mode} (expected 0 or 1)")
+            homing_offset = int(entry.get("homing_offset", 0))
+            rmin = int(entry["range_min"]) if entry.get("range_min") is not None else None
+            rmax = int(entry["range_max"]) if entry.get("range_max") is not None else None
+            if rmin is not None and (rmin < 0 or rmin >= STS_RESOLUTION):
+                raise ValueError(f"calibration entry {key!r} range_min {rmin} out of [0, {STS_RESOLUTION - 1}]")
+            if rmax is not None and (rmax < 0 or rmax >= STS_RESOLUTION):
+                raise ValueError(f"calibration entry {key!r} range_max {rmax} out of [0, {STS_RESOLUTION - 1}]")
+            if rmin is not None and rmax is not None and rmax <= rmin:
+                raise ValueError(f"calibration entry {key!r} requires range_max > range_min ({rmax} <= {rmin})")
+            by_id[mid] = MotorCalibration(
+                motor_id=mid,
+                drive_mode=drive_mode,
+                homing_offset=homing_offset,
+                range_min=rmin,
+                range_max=rmax,
+            )
+        if not by_id:
+            raise ValueError("leader calibration JSON contains no valid motor entries with 'id'")
+        return cls(by_id=by_id, source=source, apply_homing_offset=apply_ho)
+
+    @classmethod
+    def from_file(cls, path: str | Path, *, apply_homing_offset: bool | None = None) -> "LeaderCalibration":
+        p = Path(path)
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return cls.from_dict(data, source=p.name, apply_homing_offset=apply_homing_offset)
+
+    def public_summary(self) -> dict[str, Any]:
+        return {
+            "loaded": True,
+            "source": self.source or "custom",
+            "ids": sorted(self.by_id.keys()),
+            "apply_homing_offset": self.apply_homing_offset,
+        }
+
+
+def load_leader_calibration_from_env(
+    *,
+    default_path: Path | None = None,
+) -> LeaderCalibration | None:
+    """Load server-side leader calibration from `REBOT_LEADER_CALIBRATION` or default config path."""
+    apply_env = os.environ.get("REBOT_LEADER_APPLY_HOMING_OFFSET", "").strip().lower()
+    apply_ho: bool | None = None
+    if apply_env in ("1", "true", "yes", "on"):
+        apply_ho = True
+    elif apply_env in ("0", "false", "no", "off"):
+        apply_ho = False
+
+    explicit = os.environ.get("REBOT_LEADER_CALIBRATION", "").strip()
+    if explicit:
+        p = Path(explicit)
+        if not p.is_file():
+            raise FileNotFoundError(f"REBOT_LEADER_CALIBRATION file not found: {p}")
+        return LeaderCalibration.from_file(p, apply_homing_offset=apply_ho)
+
+    fallback = default_path or (_HERE.parent / "config" / "leader-calibration.json")
+    if fallback.is_file():
+        return LeaderCalibration.from_file(fallback, apply_homing_offset=apply_ho)
+    return None
+
+
+def ticks_to_radians(
+    raw_ticks: Any,
+    calibration: LeaderCalibration | None = None,
+) -> np.ndarray:
+    """Convert 6 raw 12-bit STS3215 encoder ticks (`[0..4095]`) to SO-101 joint radians.
+
+    - Arm joints (IDs 1..5): centered around `STS_MIDPOINT` (2047) with optional `drive_mode`
+      inversion and optional software `homing_offset` (disabled by default since EEPROM already
+      applies `homing_offset` on calibrated STS3215 servos).
+    - Gripper (ID 6): linearly maps calibrated `[range_min, range_max]` to `[0.0, 1.5]` rad
+      (respecting `drive_mode`), falling back to midpoint-relative radians clamped to `[0.0, 1.5]`.
+    """
+    if isinstance(raw_ticks, dict):
+        ordered = []
+        for mid in range(1, SO101_LEADER_DOF + 1):
+            val = raw_ticks.get(mid, raw_ticks.get(str(mid)))
+            if val is None:
+                raise ValueError(f"leader 'ticks' dict missing motor id {mid}")
+            ordered.append(val)
+        tick_seq = ordered
+    elif isinstance(raw_ticks, (list, tuple)) and len(raw_ticks) == SO101_LEADER_DOF:
+        tick_seq = list(raw_ticks)
+    else:
+        raise ValueError(f"leader 'ticks' must be a {SO101_LEADER_DOF}-element list of 12-bit integers")
+
+    vals = np.asarray([float(v) for v in tick_seq], dtype=float)
+    if not np.all(np.isfinite(vals)):
+        raise ValueError("leader 'ticks' contains non-finite values")
+    if np.any(vals < 0.0) or np.any(vals >= float(STS_RESOLUTION)):
+        raise ValueError(f"leader 'ticks' must be in [0, {STS_RESOLUTION - 1}]")
+
+    by_id = calibration.by_id if calibration is not None else {}
+    apply_ho = calibration.apply_homing_offset if calibration is not None else False
+    q = np.zeros(SO101_LEADER_DOF, dtype=float)
+
+    for idx in range(5):
+        mid = idx + 1
+        mc = by_id.get(mid)
+        t = float(vals[idx])
+        if apply_ho and mc is not None and mc.homing_offset:
+            t = (t - float(mc.homing_offset)) % float(STS_RESOLUTION)
+        rad = (t - float(STS_MIDPOINT)) * RAD_PER_TICK
+        if mc is not None and mc.drive_mode == 1:
+            rad = -rad
+        q[idx] = round(rad, 5)
+
+    g_cal = by_id.get(6)
+    g_tick = float(vals[5])
+    if apply_ho and g_cal is not None and g_cal.homing_offset:
+        g_tick = (g_tick - float(g_cal.homing_offset)) % float(STS_RESOLUTION)
+    grip_open = float(so101_ik.GRIPPER["motor6_open"])
+    if (
+        g_cal is not None
+        and g_cal.range_min is not None
+        and g_cal.range_max is not None
+        and g_cal.range_max > g_cal.range_min
+    ):
+        frac = (g_tick - float(g_cal.range_min)) / float(g_cal.range_max - g_cal.range_min)
+        frac = max(0.0, min(1.0, frac))
+        if g_cal.drive_mode == 1:
+            frac = 1.0 - frac
+        q[5] = round(frac * grip_open, 5)
+    else:
+        rad = (g_tick - float(STS_MIDPOINT)) * RAD_PER_TICK
+        if g_cal is not None and g_cal.drive_mode == 1:
+            rad = -rad
+        q[5] = round(max(0.0, min(grip_open, rad)), 5)
+
+    return q
+
+
 @dataclass
 class TeleopConfig:
     arm_id: str
@@ -175,6 +355,7 @@ class TeleopSession:
     initial_follower_q: np.ndarray
     b601_base_pose: tuple[float, ...] = tuple(multi_arm.DEFAULT_B601_BASE_POSE)
     so101_base_pose: tuple[float, ...] = tuple(multi_arm.DEFAULT_SO101_BASE_POSE)
+    leader_calibration: LeaderCalibration | None = None
     created_at: float = field(default_factory=time.monotonic)
 
     def __post_init__(self) -> None:
@@ -239,7 +420,7 @@ class TeleopSession:
         now_s: float | None = None,
         partner_q: list[float] | None = None,
     ) -> dict[str, Any]:
-        """Process one incoming SO-101 leader frame and produce the next follower setpoint."""
+        """Process one incoming SO-101 leader frame (`ticks` or `q`) and produce the next follower setpoint."""
         t_now = time.monotonic() if now_s is None else float(now_s)
         raw_seq = frame.get("seq", self.last_seq + 1)
         try:
@@ -259,7 +440,10 @@ class TeleopSession:
                 "q_cmd": [round(float(v), 5) for v in self.q_cmd],
             }
 
-        q_raw = _validate_leader_q(frame.get("q"))
+        if frame.get("ticks") is not None:
+            q_raw = ticks_to_radians(frame["ticks"], self.leader_calibration)
+        else:
+            q_raw = _validate_leader_q(frame.get("q"))
         clutch = bool(frame.get("clutch", True))
         self.last_seq = seq
         self.last_rx_monotonic = t_now
@@ -485,7 +669,7 @@ class TeleopSession:
 
 
 class TeleopManager:
-    """Single-operator lease coordinator between planner_server and edge servers."""
+    """Single-operator lease coordinator between teleop_server and edge servers."""
 
     def __init__(
         self,
@@ -493,11 +677,13 @@ class TeleopManager:
         is_execute_enabled: Callable[[], bool],
         edge_request_fn: Callable[..., tuple[int, dict]] = multi_arm.arm_edge_request,
         dump_pose_fn: Callable[[multi_arm.ArmSpec], dict] = multi_arm.dump_arm_pose,
+        leader_calibration: LeaderCalibration | None = None,
     ) -> None:
         self._get_arms = get_arms
         self._is_execute_enabled = is_execute_enabled
         self._edge_request = edge_request_fn
         self._dump_pose = dump_pose_fn
+        self._leader_calibration = leader_calibration
         self._lock = threading.Lock()
         self._session: TeleopSession | None = None
         self._spec: multi_arm.ArmSpec | None = None
@@ -509,9 +695,19 @@ class TeleopManager:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
+            cal_info = (
+                self._leader_calibration.public_summary()
+                if self._leader_calibration is not None
+                else {"loaded": False, "source": "default"}
+            )
             if self._session is None:
-                return {"ok": True, "active": False}
-            return {"ok": True, "active": True, "session": self._session.status_dict()}
+                return {"ok": True, "active": False, "leader_calibration": cal_info}
+            return {
+                "ok": True,
+                "active": True,
+                "leader_calibration": cal_info,
+                "session": self._session.status_dict(),
+            }
 
     def start(self, body: dict[str, Any]) -> dict[str, Any]:
         if not self._is_execute_enabled():
@@ -599,6 +795,7 @@ class TeleopManager:
                 initial_follower_q=q0,
                 b601_base_pose=b601_base,
                 so101_base_pose=so101_base,
+                leader_calibration=self._leader_calibration,
             )
             self._session = session
             self._spec = spec
