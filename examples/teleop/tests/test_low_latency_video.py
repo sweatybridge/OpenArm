@@ -557,11 +557,17 @@ class TestWebRTCVideoChannel(unittest.TestCase):
         self.assertEqual(teleop_video.resolve_video_source("", default=usb_default), usb_default)
         self.assertEqual(teleop_video.resolve_video_source("usb", default=usb_default), usb_default)
         self.assertEqual(teleop_video.resolve_video_source("none", default=usb_default).mode, "none")
-        rtsp_spec = teleop_video.resolve_video_source("rtsp://cam.local:8554/live", default=usb_default)
-        self.assertEqual(rtsp_spec.mode, "rtsp")
-        self.assertEqual(rtsp_spec.rtsp_url, "rtsp://cam.local:8554/live")
+        # Untrusted client requests must NOT inject arbitrary RTSP URLs or local paths.
+        with self.assertRaises(ValueError):
+            teleop_video.resolve_video_source("rtsp://cam.local:8554/live", default=usb_default)
         with self.assertRaises(ValueError):
             teleop_video.resolve_video_source("/dev/video9", default=usb_default)
+        # Explicit internal/server-side resolution still supports RTSP URLs.
+        rtsp_spec = teleop_video.resolve_video_source(
+            "rtsp://cam.local:8554/live", default=usb_default, allow_client_rtsp=True
+        )
+        self.assertEqual(rtsp_spec.mode, "rtsp")
+        self.assertEqual(rtsp_spec.rtsp_url, "rtsp://cam.local:8554/live")
 
         usb_cmd = teleop_video.build_annexb_cmd(usb_default)
         self.assertIn("-f", usb_cmd)
@@ -603,8 +609,9 @@ class TestWebRTCVideoChannel(unittest.TestCase):
             created_hubs: list = []
 
             class _StubHub:
-                def __init__(self, source) -> None:
+                def __init__(self, source, *, wait_for_prev=None) -> None:
                     self.source = source
+                    self.wait_for_prev = wait_for_prev
                     self._subs: dict[str, tuple] = {}
                     self.closed = False
                     created_hubs.append(self)
@@ -616,9 +623,12 @@ class TestWebRTCVideoChannel(unittest.TestCase):
                 def subscribe(self, sub_id, send_bytes, get_buffered_amount) -> None:
                     self._subs[sub_id] = (send_bytes, get_buffered_amount)
 
-                async def unsubscribe(self, sub_id) -> None:
+                def remove_subscriber(self, sub_id) -> int:
                     self._subs.pop(sub_id, None)
-                    if not self._subs:
+                    return len(self._subs)
+
+                async def unsubscribe(self, sub_id) -> None:
+                    if self.remove_subscriber(sub_id) == 0:
                         self.closed = True
 
                 async def close(self) -> None:
@@ -675,6 +685,56 @@ class TestWebRTCVideoChannel(unittest.TestCase):
                 pc3.emit("datachannel", _FakeChannel("video"))
                 self.assertEqual(created_hubs, [])
                 await peer3.close()
+
+        asyncio.run(_run())
+
+    def test_video_hub_registry_unsubscribe_resubscribe_chains_cleanly(self) -> None:
+        async def _run() -> None:
+            close_gate = asyncio.Event()
+            created: list = []
+
+            class _SlowCloseHub:
+                def __init__(self, source, *, wait_for_prev=None) -> None:
+                    self.source = source
+                    self.wait_for_prev = wait_for_prev
+                    self._subs: dict[str, tuple] = {}
+                    self.closed = False
+                    created.append(self)
+
+                def subscribe(self, sub_id, send_bytes, get_buffered_amount) -> None:
+                    self._subs[sub_id] = (send_bytes, get_buffered_amount)
+
+                def remove_subscriber(self, sub_id) -> int:
+                    self._subs.pop(sub_id, None)
+                    return len(self._subs)
+
+                async def close(self) -> None:
+                    self._subs.clear()
+                    if len(created) == 1:
+                        await close_gate.wait()
+                    self.closed = True
+
+            src = teleop_video.VideoSourceSpec(mode="usb", usb_device="/dev/video0")
+            reg = teleop_video.VideoHubRegistry()
+            with mock.patch.object(teleop_video, "VideoHub", _SlowCloseHub):
+                reg.subscribe(src, "v1", lambda _b: None, lambda: 0)
+                # Start unsubscribing v1 (blocks on close_gate, simulating slow FFmpeg exit).
+                unsub_task = asyncio.create_task(reg.unsubscribe(src, "v1"))
+                await asyncio.sleep(0)
+                # v2 subscribes while hub #1 is still closing: must get a NEW hub chained after hub #1.
+                hub2 = reg.subscribe(src, "v2", lambda _b: None, lambda: 0)
+                self.assertEqual(len(created), 2)
+                self.assertIs(hub2, created[1])
+                self.assertIsNotNone(hub2.wait_for_prev)
+                self.assertFalse(hub2.wait_for_prev.done())
+
+                close_gate.set()
+                await unsub_task
+                self.assertTrue(created[0].closed)
+                self.assertTrue(hub2.wait_for_prev.done())
+                self.assertFalse(hub2.closed)
+                await reg.close_all()
+                self.assertTrue(hub2.closed)
 
         asyncio.run(_run())
 

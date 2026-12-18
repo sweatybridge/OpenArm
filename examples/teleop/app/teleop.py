@@ -40,15 +40,21 @@ B601_FOLLOWER_DOF = 7  # 6 arm joints + motor 7 gripper
 
 DEFAULT_HZ = 50
 DEFAULT_WATCHDOG_MS = 250
+MAX_WATCHDOG_MS = 500
 DEFAULT_MAX_STEP_RAD = 0.08  # 4.0 rad/s at 50 Hz
+MAX_STEP_RAD = 0.12
 DEFAULT_POSE_MATCH_TOL_RAD = 0.15
 DEFAULT_POS_SCALE = 1.2  # B601 reach (~600 mm) / SO-101 reach (~500 mm)
+MAX_POS_SCALE = 1.5
 DEFAULT_ROT_WEIGHT = 0.25  # soft orientation weight for 5-DOF leader -> 6-DOF follower
 DEFAULT_MIN_Z_M = 0.015
+MIN_Z_FLOOR_M = 0.015
 DEFAULT_INTER_ARM_CLEARANCE_M = 0.02
 MAX_IK_POS_ERR_M = 0.05  # hold instead of chasing unreachable targets > 5 cm away
 MAX_IK_JUMP_RAD = 0.60  # hold instead of executing sudden elbow-flip IK jumps
 KEEPALIVE_INTERVAL_S = 1.0  # refresh edge watchdog while operator is live with clutch released
+IDLE_REAP_GRACE_S = 11.0  # slightly longer than edge TELEOP_IDLE_ABORT_S (10s)
+MAX_CONSECUTIVE_EDGE_ERRORS = 5
 
 
 class OneEuroFilter:
@@ -154,11 +160,16 @@ class TeleopConfig:
         self.arm_kind = self.arm_kind.lower().strip()
         if self.arm_kind not in ("so101", "b601"):
             raise ValueError(f"unsupported arm_kind {self.arm_kind!r}")
+        for name in ("max_step_rad", "pose_match_tol_rad", "pos_scale", "rot_weight", "min_z"):
+            val = float(getattr(self, name))
+            if not math.isfinite(val):
+                raise ValueError(f"{name} must be finite")
         self.hz = max(10, min(100, int(self.hz)))
-        self.watchdog_ms = max(100, min(2000, int(self.watchdog_ms)))
-        self.max_step_rad = max(0.005, min(0.25, float(self.max_step_rad)))
-        self.pos_scale = max(0.1, min(3.0, float(self.pos_scale)))
+        self.watchdog_ms = max(100, min(MAX_WATCHDOG_MS, int(self.watchdog_ms)))
+        self.max_step_rad = max(0.005, min(MAX_STEP_RAD, float(self.max_step_rad)))
+        self.pos_scale = max(0.1, min(MAX_POS_SCALE, float(self.pos_scale)))
         self.rot_weight = max(0.0, min(1.0, float(self.rot_weight)))
+        self.min_z = max(MIN_Z_FLOOR_M, float(self.min_z))
 
 
 @dataclass
@@ -189,6 +200,7 @@ class TeleopSession:
         self.frames_dropped: int = 0
         self.last_rx_monotonic: float = self.created_at
         self._last_edge_send_monotonic: float | None = None
+        self._consecutive_edge_errors: int = 0
         self._last_tau_ff: list[float] | None = (
             [round(float(v), 4) for v in rebot_ik.motor_gravity_torques(self.q_cmd[:6])] + [0.0]
             if self.config.arm_kind == "b601"
@@ -217,10 +229,11 @@ class TeleopSession:
     @staticmethod
     def _b601_min_link_z(q6: np.ndarray) -> float:
         _tool, links = rebot_ik.forward(q6[:6], with_links=True)
-        # Check elbow/wrist/tool links (skip base-adjacent link1/link2 collars).
+        # Check intermediate elbow/wrist links (skip base collars and gripper_end,
+        # which is already guarded at the tip by `min_z`).
         return min(
             float(links[i][2, 3]) - float(rebot_ik.LINK_RADII[i])
-            for i in range(2, len(links))
+            for i in range(2, len(links) - 1)
         )
 
     def _check_inter_arm(self, q_candidate: np.ndarray, partner_q: list[float] | None) -> tuple[bool, float | None]:
@@ -289,7 +302,8 @@ class TeleopSession:
             }
 
         q_raw = _validate_leader_q(frame.get("q"))
-        clutch = bool(frame.get("clutch", True))
+        # Fail closed: omitting "clutch" holds still instead of engaging motion.
+        clutch = bool(frame.get("clutch", False))
         self.last_seq = seq
         self.last_rx_monotonic = t_now
         self.frames_ok += 1
@@ -485,6 +499,7 @@ class TeleopManager:
         self._dump_pose = dump_pose_fn
         self._lock = threading.Lock()
         self._starting = False
+        self._starting_peer_id: str | None = None
         self._start_gen = 0
         self._session: TeleopSession | None = None
         self._spec: multi_arm.ArmSpec | None = None
@@ -555,6 +570,7 @@ class TeleopManager:
             if self._starting:
                 raise RuntimeError("a teleop session is already starting; try again shortly")
             self._starting = True
+            self._starting_peer_id = owner_peer_id
             self._start_gen += 1
             my_gen = self._start_gen
 
@@ -621,8 +637,9 @@ class TeleopManager:
 
             with self._lock:
                 self._starting = False
+                self._starting_peer_id = None
                 if self._start_gen != my_gen:
-                    # Stop was requested while edge /teleop/start was in flight.
+                    # Stop (or owner peer disconnect) was requested while edge /teleop/start was in flight.
                     aborted = True
                 else:
                     aborted = False
@@ -652,6 +669,7 @@ class TeleopManager:
         except Exception:
             with self._lock:
                 self._starting = False
+                self._starting_peer_id = None
             if edge_started and self._session is None:
                 try:
                     self._call_edge(spec, "POST", "/teleop/stop", body={}, timeout=15.0)
@@ -672,6 +690,9 @@ class TeleopManager:
             session = self._session
             spec = self._spec
             partner_q = self._partner_q
+            prev_q_cmd = session.q_cmd.copy()
+            prev_tau_ff = list(session._last_tau_ff) if session._last_tau_ff is not None else None
+            prev_edge_send = session._last_edge_send_monotonic
             res = session.process_frame(body, partner_q=partner_q)
 
         if res.get("send_to_edge"):
@@ -681,22 +702,44 @@ class TeleopManager:
             }
             if "tau_ff" in res:
                 sp_body["tau_ff"] = res["tau_ff"]
-            st, edge_resp = self._call_edge(spec, "POST", "/teleop/setpoint", body=sp_body, timeout=2.0)
+            try:
+                st, edge_resp = self._call_edge(spec, "POST", "/teleop/setpoint", body=sp_body, timeout=2.0)
+            except ConnectionError:
+                with self._lock:
+                    if self._session is session:
+                        session.q_cmd = prev_q_cmd
+                        session._last_tau_ff = prev_tau_ff
+                        session._last_edge_send_monotonic = prev_edge_send
+                        self._session = None
+                        self._spec = None
+                        self._partner_q = None
+                raise
             if st != 200 or not edge_resp.get("ok", False):
                 res["edge_ok"] = False
                 res["edge_error"] = edge_resp.get("error") or f"edge returned {st}"
                 if edge_resp.get("fault"):
                     res["fault"] = edge_resp["fault"]
-                if st == 409 or edge_resp.get("fault"):
-                    with self._lock:
-                        if self._session is session:
+                with self._lock:
+                    if self._session is session:
+                        # Roll back speculative q_cmd so it never diverges from the real arm.
+                        session.q_cmd = prev_q_cmd
+                        session._last_tau_ff = prev_tau_ff
+                        session._last_edge_send_monotonic = prev_edge_send
+                        session._consecutive_edge_errors += 1
+                        if (
+                            st == 409
+                            or edge_resp.get("fault")
+                            or session._consecutive_edge_errors >= MAX_CONSECUTIVE_EDGE_ERRORS
+                        ):
                             self._session = None
                             self._spec = None
                             self._partner_q = None
+                            res["session_released"] = True
             else:
                 res["edge_ok"] = True
                 with self._lock:
                     if self._session is session:
+                        session._consecutive_edge_errors = 0
                         if isinstance(edge_resp.get("q_meas"), list):
                             res["q_meas"] = edge_resp["q_meas"]
                         if edge_resp.get("watchdog_tripped"):
@@ -706,7 +749,20 @@ class TeleopManager:
                             self._session = None
                             self._spec = None
                             self._partner_q = None
+                            res["session_released"] = True
         return res
+
+    def reap_idle_session(self, *, now_s: float | None = None) -> dict[str, Any] | None:
+        """Release an active session whose operator stopped sending frames past edge's idle timeout."""
+        now = time.monotonic() if now_s is None else float(now_s)
+        with self._lock:
+            if self._session is None:
+                return None
+            limit_s = self._session.config.watchdog_ms / 1000.0 + IDLE_REAP_GRACE_S
+            if (now - self._session.last_rx_monotonic) < limit_s:
+                return None
+            sid = self._session.session_id
+        return self.stop(session_id=sid)
 
     def stop(
         self,
@@ -716,7 +772,11 @@ class TeleopManager:
     ) -> dict[str, Any]:
         with self._lock:
             if self._session is None or self._spec is None:
-                if self._starting and session_id is None and owner_peer_id is None:
+                can_abort_start = self._starting and (
+                    (session_id is None and owner_peer_id is None)
+                    or (owner_peer_id is not None and self._starting_peer_id == owner_peer_id)
+                )
+                if can_abort_start:
                     self._start_gen += 1
                     return {"ok": True, "stopped": True, "aborted_start": True}
                 return {"ok": True, "stopped": False}

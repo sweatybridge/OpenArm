@@ -22,12 +22,15 @@ pip install -r examples/teleop/requirements.txt
 # Dry-run UI check (REBOT_EXECUTE=0 allows viewing video but refuses arm motion):
 python examples/teleop/app/teleop_server.py --port 8444
 
-# Linux (direct V4L2 USB camera, default /dev/video0):
+# Linux (direct V4L2 USB camera, default /dev/video0; set REBOT_TOKEN when binding 0.0.0.0):
 REBOT_EXECUTE=1 \
+REBOT_TOKEN=change-me \
 SO101_EDGE_URL=http://192.168.1.50:8082 \
 REBOT_EDGE_URL=http://192.168.1.51:8081 \
 python examples/teleop/app/teleop_server.py --port 8444
 ```
+
+> On `127.0.0.1` (`--host 127.0.0.1`), `REBOT_TOKEN` is optional. On non-loopback interfaces (`0.0.0.0`) with `REBOT_EXECUTE=1`, the server refuses to start without `REBOT_TOKEN` unless `--allow-no-token` (or `REBOT_ALLOW_NO_TOKEN=1`) is explicitly passed for a trusted private LAN.
 
 On **Windows** (PowerShell, native DirectShow capture — no Docker/WSL2 USB passthrough needed):
 
@@ -36,6 +39,7 @@ On **Windows** (PowerShell, native DirectShow capture — no Docker/WSL2 USB pas
 ffmpeg -list_devices true -f dshow -i dummy
 
 $env:REBOT_EXECUTE="1"
+$env:REBOT_TOKEN="change-me"
 $env:SO101_EDGE_URL="http://192.168.1.50:8082"
 $env:REBOT_USB_DEVICE="USB Video Device"
 python examples/teleop/app/teleop_server.py --port 8444
@@ -44,7 +48,7 @@ python examples/teleop/app/teleop_server.py --port 8444
 On **macOS** (`avfoundation`, list devices with `ffmpeg -f avfoundation -list_devices true -i ""`):
 
 ```bash
-REBOT_EXECUTE=1 SO101_EDGE_URL=http://192.168.1.50:8082 REBOT_USB_DEVICE=0 \
+REBOT_EXECUTE=1 REBOT_TOKEN=change-me SO101_EDGE_URL=http://192.168.1.50:8082 REBOT_USB_DEVICE=0 \
 python examples/teleop/app/teleop_server.py --port 8444
 ```
 
@@ -59,11 +63,14 @@ No calibration JSON files are needed on client or server for any SO-101 leader c
 - Because calibration lives in each leader arm's EEPROM, different operators can swap in different physical SO-101 leaders without changing server configuration.
 - Joints `1..5` use each servo's hardware-applied EEPROM `homing_offset`; gripper (`id: 6`) maps its EEPROM `[range_min, range_max]` linearly to `[0.0, 1.5]` rad.
 
-## Safety Guarantees
+## Safety Kernel Guarantees
 
-- **Multi-viewer camera, exclusive control lease & deadman watchdog**: Multiple clients can view the live camera simultaneously, while only one operator holds control of an arm at a time. Both `examples/edge-rust` and `examples/so101-edge` hold an exclusive lease and stop/hold the arm automatically if frames pause longer than `watchdog_ms` (default 250 ms). Do not run `examples/host` planner executions against the same arm concurrently.
-- **Pose-match gate & deadman clutch**: SO-101→SO-101 waits until the leader matches the follower pose within `0.15 rad` (or uses `relative_clutch`), and SO-101→B601 requires holding **Space** (or press-and-hold **Hold Clutch**) for relative Cartesian retargeting.
-- **Gentle return home on every stop**: Releasing control (**Disconnect Leader**), idle timeout, or pressing **Esc** / **E-Stop** (available to any viewer) stops teleop immediately and gently returns B601 home while holding the current gripper jaw position before disabling torque (matching agent mode so the arm never drops under gravity).
+The browser, WebRTC link, and Python proxy are treated as untrusted setpoint generators constrained by a small Rust safety base:
+
+- **Unbypassable edge ceilings (`edge-rust` / `so101-edge`)**: Joint limits, effort limits, per-tick slew clamping (`<= 0.12 rad/tick`), setpoint watchdog (`<= 500 ms`, default `250 ms`), explicit monotonic integer `seq`, and 10 s idle auto-return-home are enforced unconditionally on edge. `POST /stop` atomically joins even an in-flight bring-up thread before returning `200`.
+- **Server-owned motion & video policy (`teleop_server.py`)**: Clients cannot loosen `watchdog_ms`, `max_step_rad`, `pos_scale`, `min_z`, or `relative_clutch`, nor inject arbitrary `rtsp://` URLs (RTSP is configured server-side via `REBOT_VIDEO_MODE=rtsp`). Concurrent viewers are capped (`REBOT_MAX_PEERS`, default `16`).
+- **Non-speculative proxy & automatic lease recovery**: `TeleopManager` rolls back `q_cmd` on failed edge setpoints, releases control immediately on edge `ConnectionError`/faults or mid-start peer/USB disconnects, and runs a background idle reaper so frozen tabs can never wedge the arm in `In use`.
+- **Fail-closed deadman clutch & unconditional E-Stop**: Omitting `"clutch"` holds still (`false`). SO-101→SO-101 waits until the leader matches the follower within `0.15 rad`, and SO-101→B601 requires holding **Space** (or press-and-hold **Hold Clutch**). **Esc** / **E-Stop** works regardless of focused UI controls and gently returns B601 home while holding the current gripper jaw position before disabling torque (matching agent mode so the arm never drops under gravity). Keep a physical power/E-Stop switch within reach of the arm.
 
 ## Tests
 

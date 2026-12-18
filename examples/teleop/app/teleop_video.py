@@ -197,14 +197,17 @@ def resolve_video_source(
     raw: str | None,
     *,
     default: VideoSourceSpec | None = None,
+    allow_client_rtsp: bool = False,
 ) -> VideoSourceSpec:
     """Resolve a client-supplied `video_source` field safely against server policy.
 
-    Clients may request:
-    - empty / omitted -> server default
-    - `"none"` / `"off"` -> disable video for this session
-    - `"usb"` -> server-configured USB camera (never an arbitrary client path)
-    - `"rtsp://..."` / `"rtsps://..."` -> validated RTSP URL
+    By default (`allow_client_rtsp=False`), clients may only select:
+    - empty / omitted -> server default (`usb`, `rtsp`, or `none`)
+    - `"none"` / `"off"` -> disable video for this viewer
+    - `"usb"` -> allowed only when the server default is already `"usb"`
+
+    Arbitrary client-supplied `rtsp://` URLs are rejected unless `allow_client_rtsp=True`
+    (internal/server-side construction), preventing SSRF and FFmpeg spawn DoS.
     """
     base = default if default is not None else default_video_source()
     if raw is None:
@@ -216,7 +219,15 @@ def resolve_video_source(
     if low in ("none", "off"):
         return VideoSourceSpec(mode="none")
     if low == "usb":
-        return _usb_spec_from_env() if base.mode != "usb" else base
+        if base.mode == "usb":
+            return base
+        if allow_client_rtsp:
+            return _usb_spec_from_env()
+        raise ValueError("video_source='usb' is disabled (server video mode is not usb)")
+    if not allow_client_rtsp:
+        raise ValueError(
+            "client-supplied RTSP video_source is disabled; configure REBOT_VIDEO_MODE=rtsp on the server"
+        )
     validated = validate_video_source_url(text)
     assert validated is not None
     return VideoSourceSpec(mode="rtsp", rtsp_url=validated)
@@ -531,11 +542,21 @@ class VideoHub:
     down automatically when the last viewer unsubscribes.
     """
 
-    def __init__(self, source: VideoSourceSpec | str) -> None:
-        spec = source if isinstance(source, VideoSourceSpec) else resolve_video_source(source)
+    def __init__(
+        self,
+        source: VideoSourceSpec | str,
+        *,
+        wait_for_prev: asyncio.Task | None = None,
+    ) -> None:
+        spec = (
+            source
+            if isinstance(source, VideoSourceSpec)
+            else resolve_video_source(source, allow_client_rtsp=True)
+        )
         if spec.mode == "rtsp":
             validate_video_source_url(spec.rtsp_url)
         self.source = spec
+        self._wait_for_prev = wait_for_prev
         self._subscribers: dict[str, _VideoSubscriber] = {}
         self._proc: asyncio.subprocess.Process | None = None
         self._task: asyncio.Task | None = None
@@ -567,9 +588,12 @@ class VideoHub:
             self._stopping = False
             self._task = asyncio.create_task(self._run())
 
-    async def unsubscribe(self, sub_id: str) -> None:
+    def remove_subscriber(self, sub_id: str) -> int:
         self._subscribers.pop(sub_id, None)
-        if not self._subscribers:
+        return len(self._subscribers)
+
+    async def unsubscribe(self, sub_id: str) -> None:
+        if self.remove_subscriber(sub_id) == 0:
             await self._stop_process()
 
     async def close(self) -> None:
@@ -578,9 +602,10 @@ class VideoHub:
 
     async def _stop_process(self) -> None:
         self._stopping = True
-        if self._proc is not None and self._proc.returncode is None:
+        proc = self._proc
+        if proc is not None and proc.returncode is None:
             try:
-                self._proc.terminate()
+                proc.terminate()
             except ProcessLookupError:
                 pass
         if self._task is not None:
@@ -651,6 +676,17 @@ class VideoHub:
             pass
 
     async def _run(self) -> None:
+        prev_task = self._wait_for_prev
+        self._wait_for_prev = None
+        if prev_task is not None and not prev_task.done():
+            try:
+                await asyncio.shield(prev_task)
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                if self._stopping:
+                    return
+        if self._stopping or not self._subscribers:
+            return
+
         if self.source.mode == "usb" and self.source.resolved_backend() == "v4l2":
             dev = self.source.resolved_device()
             if not os.path.exists(dev):
@@ -662,26 +698,30 @@ class VideoHub:
 
         cmd = build_annexb_cmd(self.source)
         self._stderr_tail.clear()
+        proc: asyncio.subprocess.Process | None = None
+        stderr_task: asyncio.Task | None = None
         try:
-            self._proc = await asyncio.create_subprocess_exec(
+            proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+            self._proc = proc
         except FileNotFoundError:
             logging.warning("ffmpeg not installed; WebCodecs DataChannel video stream disabled")
             return
 
-        assert self._proc.stdout is not None
-        if self._proc.stderr is not None:
-            self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc.stderr))
+        assert proc.stdout is not None
+        if proc.stderr is not None:
+            stderr_task = asyncio.create_task(self._drain_stderr(proc.stderr))
+            self._stderr_task = stderr_task
 
         splitter = AnnexBSplitter()
         frame_id = 0
         t0 = time.monotonic()
         try:
             while not self._stopping and self._subscribers:
-                raw = await self._proc.stdout.read(8192)
+                raw = await proc.stdout.read(8192)
                 if not raw:
                     break
                 for au in splitter.feed(raw):
@@ -694,30 +734,31 @@ class VideoHub:
             logging.warning("WebCodecs video hub stopped: %s", exc)
         finally:
             rc: int | None = None
-            if self._proc is not None:
-                if self._proc.returncode is None:
+            if proc is not None:
+                if proc.returncode is None:
                     try:
-                        self._proc.terminate()
+                        proc.terminate()
                     except ProcessLookupError:
                         pass
                     try:
-                        rc = await asyncio.wait_for(self._proc.wait(), timeout=2.0)
+                        rc = await asyncio.wait_for(proc.wait(), timeout=2.0)
                     except asyncio.TimeoutError:
                         try:
-                            self._proc.kill()
-                            rc = await asyncio.wait_for(self._proc.wait(), timeout=1.0)
+                            proc.kill()
+                            rc = await asyncio.wait_for(proc.wait(), timeout=1.0)
                         except (ProcessLookupError, asyncio.TimeoutError):
                             pass
                 else:
-                    rc = self._proc.returncode
-                self._proc = None
-            if self._stderr_task is not None:
-                st = self._stderr_task
-                self._stderr_task = None
+                    rc = proc.returncode
+                if self._proc is proc:
+                    self._proc = None
+            if stderr_task is not None:
+                if self._stderr_task is stderr_task:
+                    self._stderr_task = None
                 try:
-                    await asyncio.wait_for(st, timeout=0.5)
+                    await asyncio.wait_for(stderr_task, timeout=0.5)
                 except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
-                    st.cancel()
+                    stderr_task.cancel()
             if not self._stopping and rc not in (None, 0):
                 detail = self._stderr_tail.decode("utf-8", errors="replace").strip()
                 logging.warning(
@@ -733,6 +774,7 @@ class VideoHubRegistry:
 
     def __init__(self) -> None:
         self._hubs: dict[VideoSourceSpec, VideoHub] = {}
+        self._retiring: dict[VideoSourceSpec, asyncio.Task] = {}
 
     def subscribe(
         self,
@@ -745,7 +787,8 @@ class VideoHubRegistry:
             return None
         hub = self._hubs.get(source)
         if hub is None:
-            hub = VideoHub(source)
+            retiring = self._retiring.get(source)
+            hub = VideoHub(source, wait_for_prev=retiring)
             self._hubs[source] = hub
         hub.subscribe(sub_id, send_bytes, get_buffered_amount)
         return hub
@@ -754,12 +797,31 @@ class VideoHubRegistry:
         hub = self._hubs.get(source)
         if hub is None:
             return
-        await hub.unsubscribe(sub_id)
-        if hub.subscriber_count == 0 and self._hubs.get(source) is hub:
+        remaining = hub.remove_subscriber(sub_id)
+        if remaining > 0:
+            return
+        # Evict the empty hub synchronously BEFORE awaiting FFmpeg termination so a
+        # new subscriber creates a fresh hub chained after this close task instead of
+        # colliding on the same V4L2 device or orphaning the subprocess.
+        if self._hubs.get(source) is hub:
             self._hubs.pop(source, None)
+        close_task = asyncio.create_task(hub.close())
+        self._retiring[source] = close_task
+        try:
+            await close_task
+        finally:
+            if self._retiring.get(source) is close_task:
+                self._retiring.pop(source, None)
 
     async def close_all(self) -> None:
         hubs = list(self._hubs.values())
         self._hubs.clear()
+        retiring = list(self._retiring.values())
+        self._retiring.clear()
         for hub in hubs:
             await hub.close()
+        for task in retiring:
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass

@@ -44,6 +44,8 @@ import teleop_webrtc  # noqa: E402
 
 VERSION = "0.1.0"
 OFFER_MAX_BYTES = 256 * 1024
+DEFAULT_MAX_PEERS = 16
+IDLE_REAPER_INTERVAL_S = 2.0
 STATIC_ASSETS: dict[str, tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
@@ -57,6 +59,8 @@ APP_ARMS_FN = web.AppKey("get_arms", object)
 APP_DEFAULT_ARM = web.AppKey("default_arm", str)
 APP_MANAGER = web.AppKey("teleop_manager", teleop.TeleopManager)
 APP_PEERS = web.AppKey("teleop_peers", dict)
+APP_MAX_PEERS = web.AppKey("max_peers", int)
+APP_REAPER_TASK = web.AppKey("idle_reaper_task", object)
 APP_VIDEO_HUBS = web.AppKey("video_hubs", teleop_video.VideoHubRegistry)
 APP_ICE_SERVERS = web.AppKey("ice_servers", str)
 APP_DEFAULT_VIDEO = web.AppKey("default_video_source", teleop_video.VideoSourceSpec)
@@ -190,13 +194,23 @@ async def handle_teleop_start(request: web.Request) -> web.Response:
     if peer_id is not None and peer_id not in peers:
         return web.json_response({"ok": False, "error": "unknown or disconnected peer_id"}, status=404)
 
+    # Safety-critical motion parameters (watchdog_ms, pos_scale, min_z, relative_clutch)
+    # are owned by server configuration/env, never loosened by untrusted client requests.
     start_body: dict[str, Any] = {
         "arm": body.get("arm") or request.app[APP_DEFAULT_ARM],
-        "relative_clutch": bool(body.get("relative_clutch", False)),
+        "relative_clutch": _env_truthy("REBOT_TELEOP_RELATIVE_CLUTCH", "0"),
     }
-    for key in ("hz", "watchdog_ms", "pos_scale"):
-        if body.get(key) is not None:
-            start_body[key] = body[key]
+    if body.get("hz") is not None:
+        start_body["hz"] = body["hz"]
+    for env_name, key in (
+        ("REBOT_TELEOP_WATCHDOG_MS", "watchdog_ms"),
+        ("REBOT_TELEOP_MAX_STEP_RAD", "max_step_rad"),
+        ("REBOT_TELEOP_POS_SCALE", "pos_scale"),
+        ("REBOT_TELEOP_MIN_Z", "min_z"),
+    ):
+        raw_env = os.environ.get(env_name, "").strip()
+        if raw_env:
+            start_body[key] = raw_env
 
     manager: teleop.TeleopManager = request.app[APP_MANAGER]
     try:
@@ -211,6 +225,12 @@ async def handle_teleop_start(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": str(exc)}, status=409)
     except ConnectionError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=502)
+
+    # Guard against the owning peer disconnecting right as manager.start() committed.
+    if peer_id is not None and peer_id not in peers:
+        await asyncio.to_thread(manager.stop, started["session_id"])
+        _broadcast_control_status(request.app, reason="controller_disconnected")
+        return web.json_response({"ok": False, "error": "peer disconnected during start"}, status=409)
 
     _broadcast_control_status(request.app, reason="started")
     return web.json_response(started)
@@ -258,6 +278,13 @@ async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
     denied = _check_auth(request)
     if denied is not None:
         return denied
+    peers: dict[str, teleop_webrtc.WebRTCTeleopPeer] = request.app[APP_PEERS]
+    max_peers = int(request.app[APP_MAX_PEERS])
+    if len(peers) >= max_peers:
+        return web.json_response(
+            {"ok": False, "error": f"too many connected viewers (limit {max_peers})"},
+            status=503,
+        )
     try:
         raw = await request.read()
         if len(raw) > OFFER_MAX_BYTES:
@@ -281,13 +308,12 @@ async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
 
     peer_id = secrets.token_hex(8)
     manager: teleop.TeleopManager = request.app[APP_MANAGER]
-    peers: dict[str, teleop_webrtc.WebRTCTeleopPeer] = request.app[APP_PEERS]
     video_hubs: teleop_video.VideoHubRegistry = request.app[APP_VIDEO_HUBS]
 
     async def _forward_frame(frame_payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         try:
             reply = await asyncio.to_thread(manager.frame, frame_payload, peer_id=peer_id)
-            if reply.get("fault") or reply.get("edge_ok") is False:
+            if reply.get("session_released") or reply.get("fault") or reply.get("edge_ok") is False:
                 # Edge fault/abort released control; notify viewers while keeping video alive.
                 if manager.active_arm_id() is None:
                     _broadcast_control_status(request.app, reason="fault")
@@ -301,7 +327,9 @@ async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
         except ValueError as exc:
             return 400, {"ok": False, "error": str(exc)}
         except ConnectionError as exc:
-            return 502, {"ok": False, "error": str(exc)}
+            if manager.active_arm_id() is None:
+                _broadcast_control_status(request.app, reason="fault")
+            return 502, {"ok": False, "error": str(exc), "session_released": True}
 
     async def _on_stop_control(pid: str, is_estop: bool) -> None:
         res = await asyncio.to_thread(
@@ -359,7 +387,34 @@ async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
     })
 
 
+async def _idle_reaper_loop(app: web.Application) -> None:
+    manager: teleop.TeleopManager = app[APP_MANAGER]
+    try:
+        while True:
+            await asyncio.sleep(IDLE_REAPER_INTERVAL_S)
+            try:
+                res = await asyncio.to_thread(manager.reap_idle_session)
+                if res and res.get("stopped"):
+                    logging.warning("reaped idle teleop control session")
+                    _broadcast_control_status(app, reason="idle_timeout")
+            except Exception as exc:  # noqa: BLE001
+                logging.debug("idle reaper check error: %s", exc)
+    except asyncio.CancelledError:
+        raise
+
+
+async def _on_startup(app: web.Application) -> None:
+    app[APP_REAPER_TASK] = asyncio.create_task(_idle_reaper_loop(app))
+
+
 async def _on_shutdown(app: web.Application) -> None:
+    reaper = app.get(APP_REAPER_TASK)
+    if reaper is not None:
+        reaper.cancel()
+        try:
+            await reaper
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
     manager: teleop.TeleopManager = app[APP_MANAGER]
     try:
         await asyncio.to_thread(manager.stop)
@@ -376,6 +431,11 @@ async def _on_shutdown(app: web.Application) -> None:
     await video_hubs.close_all()
 
 
+def _is_loopback_host(host: str) -> bool:
+    h = host.strip().strip("[]").lower()
+    return h in ("localhost", "::1") or h.startswith("127.")
+
+
 def create_app(
     *,
     token: str | None = None,
@@ -385,12 +445,19 @@ def create_app(
     ice_servers: str | None = None,
     default_video_source: teleop_video.VideoSourceSpec | None = None,
     default_arm: str | None = None,
+    max_peers: int | None = None,
 ) -> web.Application:
     app = web.Application(client_max_size=1024 * 1024)
     app[APP_TOKEN] = (os.environ.get("REBOT_TOKEN", "") if token is None else token).strip()
     execute_flag = _env_truthy("REBOT_EXECUTE", "0") if execute is None else bool(execute)
     app[APP_EXECUTE_FN] = lambda: execute_flag
-    resolved_arms = arms if arms is not None else multi_arm.load_arms_from_env()
+    default_b601_url = os.environ.get("REBOT_EDGE_URL", "http://127.0.0.1:8081").strip()
+    default_b601_token = os.environ.get("REBOT_EDGE_TOKEN", "").strip()
+    resolved_arms = (
+        arms
+        if arms is not None
+        else multi_arm.load_arm_registry(default_b601_url, default_b601_token)
+    )
     app[APP_ARMS_FN] = lambda: resolved_arms
     app[APP_DEFAULT_ARM] = default_arm or ("so101" if "so101" in resolved_arms else next(iter(resolved_arms), "b601"))
     app[APP_MANAGER] = manager or teleop.TeleopManager(
@@ -398,6 +465,10 @@ def create_app(
         is_execute_enabled=app[APP_EXECUTE_FN],
     )
     app[APP_PEERS] = {}
+    raw_max_peers = os.environ.get("REBOT_MAX_PEERS", "").strip()
+    resolved_max_peers = max_peers if max_peers is not None else (int(raw_max_peers) if raw_max_peers else DEFAULT_MAX_PEERS)
+    app[APP_MAX_PEERS] = max(1, int(resolved_max_peers))
+    app[APP_REAPER_TASK] = None
     app[APP_VIDEO_HUBS] = teleop_video.VideoHubRegistry()
     app[APP_ICE_SERVERS] = os.environ.get("REBOT_ICE_SERVERS", "") if ice_servers is None else ice_servers
     app[APP_DEFAULT_VIDEO] = default_video_source or teleop_video.default_video_source()
@@ -410,6 +481,7 @@ def create_app(
     app.router.add_post("/teleop/start", handle_teleop_start)
     app.router.add_post("/teleop/stop", handle_teleop_stop)
     app.router.add_post("/teleop/webrtc/offer", handle_teleop_webrtc_offer)
+    app.on_startup.append(_on_startup)
     app.on_shutdown.append(_on_shutdown)
     return app
 
@@ -432,6 +504,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--cert", default=os.environ.get("REBOT_CERT", ""))
     p.add_argument("--key", default=os.environ.get("REBOT_KEY", ""))
     p.add_argument("--log-level", default=os.environ.get("REBOT_LOG_LEVEL", "INFO"))
+    p.add_argument(
+        "--allow-no-token",
+        action="store_true",
+        default=_env_truthy("REBOT_ALLOW_NO_TOKEN", "0"),
+        help="Allow REBOT_EXECUTE=1 on a non-loopback address without REBOT_TOKEN (trusted LAN only)",
+    )
     return p.parse_args(argv)
 
 
@@ -442,9 +520,16 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)-7s %(message)s",
     )
     app = create_app()
-    if app[APP_EXECUTE_FN]() and not app[APP_TOKEN] and args.host not in ("127.0.0.1", "localhost", "::1"):
+    if app[APP_EXECUTE_FN]() and not app[APP_TOKEN] and not _is_loopback_host(args.host):
+        if not args.allow_no_token:
+            logging.error(
+                "refusing REBOT_EXECUTE=1 on non-loopback %s without REBOT_TOKEN "
+                "(set REBOT_TOKEN, bind 127.0.0.1, or pass --allow-no-token on a trusted LAN)",
+                args.host,
+            )
+            return 2
         logging.warning(
-            "REBOT_EXECUTE=1 on non-loopback %s without REBOT_TOKEN — set REBOT_TOKEN to protect arm control on LAN/WAN",
+            "REBOT_EXECUTE=1 on non-loopback %s without REBOT_TOKEN (--allow-no-token enabled)",
             args.host,
         )
     ssl_ctx = _build_ssl_context(args.cert, args.key)
