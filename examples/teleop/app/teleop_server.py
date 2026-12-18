@@ -233,15 +233,14 @@ async def handle_teleop_stop(request: web.Request) -> web.Response:
             body = {}
     session_id = str(body.get("session_id") or "").strip() or None
     owner_peer_id = str(body.get("peer_id") or "").strip() or None
-    emergency = bool(body.get("emergency", False))
+    is_estop = bool(body.get("emergency", False) or body.get("force", False))
 
     manager: teleop.TeleopManager = request.app[APP_MANAGER]
     try:
         result = await asyncio.to_thread(
             manager.stop,
-            session_id,
-            owner_peer_id=None if emergency else owner_peer_id,
-            emergency=emergency,
+            None if is_estop else session_id,
+            owner_peer_id=None if is_estop else owner_peer_id,
         )
     except PermissionError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=403)
@@ -249,7 +248,7 @@ async def handle_teleop_stop(request: web.Request) -> web.Response:
     if result.get("stopped"):
         _broadcast_control_status(
             request.app,
-            reason="emergency_stop" if emergency else "stopped",
+            reason="emergency_stop" if is_estop else "stopped",
         )
     return web.json_response(result)
 
@@ -304,16 +303,15 @@ async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
         except ConnectionError as exc:
             return 502, {"ok": False, "error": str(exc)}
 
-    async def _on_stop_control(pid: str, emergency: bool) -> None:
+    async def _on_stop_control(pid: str, is_estop: bool) -> None:
         res = await asyncio.to_thread(
             manager.stop,
-            owner_peer_id=None if emergency else pid,
-            emergency=emergency,
+            owner_peer_id=None if is_estop else pid,
         )
         if res.get("stopped"):
             _broadcast_control_status(
                 request.app,
-                reason="emergency_stop" if emergency else "stopped",
+                reason="emergency_stop" if is_estop else "stopped",
             )
 
     async def _on_peer_close(pid: str) -> None:

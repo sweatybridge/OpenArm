@@ -633,7 +633,7 @@ class TeleopManager:
             if aborted:
                 edge_started = False
                 try:
-                    self._call_edge(spec, "POST", "/teleop/stop", body={"emergency": True}, timeout=5.0)
+                    self._call_edge(spec, "POST", "/teleop/stop", body={}, timeout=15.0)
                 except Exception:  # noqa: BLE001
                     pass
                 raise RuntimeError("teleop start aborted by stop")
@@ -654,7 +654,7 @@ class TeleopManager:
                 self._starting = False
             if edge_started and self._session is None:
                 try:
-                    self._call_edge(spec, "POST", "/teleop/stop", body={}, timeout=5.0)
+                    self._call_edge(spec, "POST", "/teleop/stop", body={}, timeout=15.0)
                 except Exception:  # noqa: BLE001
                     pass
             raise
@@ -713,7 +713,6 @@ class TeleopManager:
         session_id: str | None = None,
         *,
         owner_peer_id: str | None = None,
-        emergency: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             if self._session is None or self._spec is None:
@@ -733,10 +732,8 @@ class TeleopManager:
 
         edge_ok = False
         edge_err = None
-        stop_body = {"emergency": True} if emergency else {}
-        stop_timeout = 5.0 if emergency else 15.0
         try:
-            st, resp = self._call_edge(spec, "POST", "/teleop/stop", body=stop_body, timeout=stop_timeout)
+            st, resp = self._call_edge(spec, "POST", "/teleop/stop", body={}, timeout=15.0)
             edge_ok = st == 200 and bool(resp.get("ok", True))
             if not edge_ok:
                 edge_err = resp.get("error") or f"edge returned {st}"
@@ -746,7 +743,6 @@ class TeleopManager:
         return {
             "ok": True,
             "stopped": True,
-            "emergency": emergency,
             "session": summary,
             "edge_ok": edge_ok,
             "edge_error": edge_err,

@@ -4473,7 +4473,6 @@ const TELEOP_GLITCH_RAD: f64 = 0.25;
 struct TeleopSlot {
     active: bool,
     stop_requested: bool,
-    emergency_stop: bool,
     ids: Vec<u8>,
     hz: u64,
     watchdog_ms: u64,
@@ -4493,7 +4492,6 @@ impl Default for TeleopSlot {
         Self {
             active: false,
             stop_requested: false,
-            emergency_stop: false,
             ids: Vec::new(),
             hz: DEFAULT_TELEOP_HZ,
             watchdog_ms: DEFAULT_TELEOP_WATCHDOG_MS,
@@ -4703,13 +4701,13 @@ fn run_teleop_loop<T: Transport>(
         }
     }
 
-    let emergency = slot.lock().unwrap_or_else(|e| e.into_inner()).emergency_stop;
-    if had_fault || emergency {
-        // Immediate torque cut on motor fault or explicit E-Stop.
+    if had_fault {
+        // Immediate torque cut on motor fault so a faulting actuator is never ramped.
         arm.stop_telemetry();
         let _ = arm.disable_owned();
     } else {
-        // Gentle return home holding the current gripper jaw angle (so grasped objects aren't dropped).
+        // Gentle return home holding the current gripper jaw angle (matching agent mode
+        // so the heavy arm never drops under gravity and grasped objects aren't dropped).
         if let Some(g) = arm.ids.iter().position(|id| *id == GRIPPER_ID) {
             arm.start[g] = arm.last[g];
         }
@@ -5063,10 +5061,10 @@ fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
             }
         }
         ("POST", "/play") => handle_play(state, request),
-        ("POST", "/stop") => stop_with_mode(state, true),
+        ("POST", "/stop") => stop(state),
         ("POST", "/teleop/start") => handle_teleop_start(state, request),
         ("POST", "/teleop/setpoint") => handle_teleop_setpoint(state, request),
-        ("POST", "/teleop/stop") => handle_teleop_stop(state, request),
+        ("POST", "/teleop/stop") => handle_teleop_stop(state),
         ("GET", "/play")
         | ("POST", "/pose")
         | ("GET", "/stop")
@@ -5152,7 +5150,6 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
         *s = TeleopSlot {
             active: false,
             stop_requested: false,
-            emergency_stop: false,
             ids: ids.clone(),
             hz,
             watchdog_ms,
@@ -5220,7 +5217,6 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
                 let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
                 s.active = false;
                 s.stop_requested = true;
-                s.emergency_stop = true;
                 state.teleop_wake.notify_all();
             }
             *state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
@@ -5345,12 +5341,8 @@ fn handle_teleop_setpoint(state: &ServerState, request: &Request) -> (u16, serde
     }))
 }
 
-fn handle_teleop_stop(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
-    let emergency = serde_json::from_slice::<serde_json::Value>(&request.body)
-        .ok()
-        .and_then(|v| v.get("emergency").and_then(|e| e.as_bool()))
-        .unwrap_or(false);
-    stop_with_mode(state, emergency)
+fn handle_teleop_stop(state: &ServerState) -> (u16, serde_json::Value) {
+    stop(state)
 }
 
 fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
@@ -5697,7 +5689,7 @@ fn same_arm_cmd(a: Option<&serde_json::Value>, b: Option<&serde_json::Value>) ->
     a.iter().zip(b.iter()).take(6).all(|(x, y)| x == y)
 }
 
-fn stop_with_mode(state: &ServerState, emergency: bool) -> (u16, serde_json::Value) {
+fn stop(state: &ServerState) -> (u16, serde_json::Value) {
     if !state.args.allow_execute {
         return (403, serde_json::json!({
             "ok": false,
@@ -5711,7 +5703,6 @@ fn stop_with_mode(state: &ServerState, emergency: bool) -> (u16, serde_json::Val
         let active = s.active;
         s.active = false;
         s.stop_requested = true;
-        s.emergency_stop |= emergency;
         state.teleop_wake.notify_all();
         active
     };
