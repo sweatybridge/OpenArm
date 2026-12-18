@@ -51,10 +51,10 @@ class TestSo101ToSo101Teleop(unittest.TestCase):
         cfg = teleop.TeleopConfig(
             arm_id="so101",
             arm_kind="so101",
-            mode="joint",
             pose_match_tol_rad=0.15,
             max_step_rad=0.08,
         )
+        self.assertEqual(cfg.mode, "joint")
         sess = teleop.TeleopSession("s1", cfg, initial_follower_q=np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.8]))
 
         # Far leader pose must NOT move follower
@@ -82,7 +82,16 @@ class TestSo101ToSo101Teleop(unittest.TestCase):
         # Releasing clutch and moving leader far away must re-engage the pose-match gate (no sudden snap)
         r_rel = sess.process_frame({"seq": 20, "q": [0.9, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": False}, now_s=1.42)
         self.assertEqual(r_rel["state"], "disengaged")
-        r_re = sess.process_frame({"seq": 21, "q": [0.9, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": True}, now_s=1.44)
+        self.assertFalse(r_rel["send_to_edge"])
+
+        # Holding clutch off for >= 1s must send a hold-pose keepalive so edge doesn't idle-abort
+        r_ka = sess.process_frame({"seq": 21, "q": [0.9, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": False}, now_s=2.50)
+        self.assertEqual(r_ka["state"], "disengaged")
+        self.assertTrue(r_ka["send_to_edge"])
+        self.assertTrue(r_ka["keepalive"])
+        self.assertEqual(r_ka["q_cmd"], r_rel["q_cmd"])
+
+        r_re = sess.process_frame({"seq": 22, "q": [0.9, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": True}, now_s=2.52)
         self.assertEqual(r_re["state"], "waiting_match")
         self.assertFalse(r_re["send_to_edge"])
 
@@ -90,7 +99,6 @@ class TestSo101ToSo101Teleop(unittest.TestCase):
         cfg = teleop.TeleopConfig(
             arm_id="so101",
             arm_kind="so101",
-            mode="joint",
             relative_clutch=True,
             max_step_rad=0.05,
         )
@@ -111,11 +119,11 @@ class TestSo101ToB601CartesianTeleop(unittest.TestCase):
         cfg = teleop.TeleopConfig(
             arm_id="b601",
             arm_kind="b601",
-            mode="cartesian",
             pos_scale=1.2,
             max_step_rad=0.08,
             min_z=0.02,
         )
+        self.assertEqual(cfg.mode, "cartesian")
         sess = teleop.TeleopSession("s3", cfg, initial_follower_q=q_b601_init)
 
         # Disengaged clutch holds steady
@@ -363,8 +371,9 @@ class TestWebRTCTeleopTransport(unittest.TestCase):
                     fn(*args)
 
         class _FakeChannel(_FakeEmitter):
-            def __init__(self):
+            def __init__(self, label: str = "teleop"):
                 super().__init__()
+                self.label = label
                 self.readyState = "open"
                 self.sent: list[dict] = []
 
@@ -383,26 +392,31 @@ class TestWebRTCTeleopTransport(unittest.TestCase):
 
         async def _run():
             pc = _FakePC()
-            ch = _FakeChannel()
-            closed_sids: list[str] = []
+            ch = _FakeChannel("teleop")
+            junk_ch = _FakeChannel("unknown")
+            closed_pids: list[str] = []
 
             async def forward(payload):
                 return 200, {"ok": True, "seq": payload["seq"], "state": "tracking"}
 
-            async def on_close(sid):
-                closed_sids.append(sid)
+            async def on_close(pid):
+                closed_pids.append(pid)
 
-            peer = teleop_webrtc.WebRTCTeleopPeer(pc, "sid_rtc", forward, on_close)
+            peer = teleop_webrtc.WebRTCTeleopPeer(pc, "pid_rtc", forward, on_close, handshake_timeout_s=0)
+            pc.emit("datachannel", junk_ch)
             pc.emit("datachannel", ch)
+            ch.emit("message", "x" * 5000)
             ch.emit("message", json.dumps({"seq": 7, "q": [0.0] * 6, "clutch": True}))
             await asyncio.sleep(0.03)
             ch.emit("message", json.dumps({"type": "stop"}))
             await asyncio.sleep(0.03)
-            return ch.sent, closed_sids, pc.closed, peer
+            return ch.sent, closed_pids, pc.closed, peer
 
-        sent, closed_sids, pc_closed, _peer = asyncio.run(_run())
-        self.assertEqual(sent, [{"ok": True, "seq": 7, "state": "tracking"}])
-        self.assertEqual(closed_sids, ["sid_rtc"])
+        sent, closed_pids, pc_closed, _peer = asyncio.run(_run())
+        self.assertEqual(sent[0]["ok"], False)
+        self.assertIn("too large", sent[0]["error"])
+        self.assertEqual(sent[1], {"ok": True, "seq": 7, "state": "tracking"})
+        self.assertEqual(closed_pids, ["pid_rtc"])
         self.assertTrue(pc_closed)
 
 
@@ -703,27 +717,29 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
                 arms=arms,
                 default_video_source=teleop_video.VideoSourceSpec(mode="usb", usb_device="/dev/video0"),
             )
-            closed_peers: list[str] = []
+            stub_peers: dict[str, object] = {}
 
             class _StubPeer:
-                def __init__(self, sid: str, on_close):
-                    self.session_id = sid
+                def __init__(self, pid: str, forward_fn, on_close):
+                    self.peer_id = pid
+                    self._forward_fn = forward_fn
                     self._on_close = on_close
+                    self._closed = False
+                    self.events: list[dict] = []
+
+                def send_event(self, payload: dict):
+                    self.events.append(payload)
 
                 async def close(self):
-                    closed_peers.append(self.session_id)
-                    await self._on_close(self.session_id)
+                    if self._closed:
+                        return
+                    self._closed = True
+                    await self._on_close(self.peer_id)
 
-            async def _fake_accept(offer_sdp, offer_type, session_id, forward_fn, on_close, **kwargs):
-                # Exercise in-process forward_fn directly (no planner HTTP hop)
-                code, reply = await forward_fn(
-                    {"seq": 1, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 1.5], "clutch": True}
-                )
-                self.assertEqual(code, 200)
-                self.assertTrue(reply["ok"])
-                self.assertEqual(reply["state"], "tracking")
-                self.assertGreater(reply["q_cmd"][5], 0.5)
-                return _StubPeer(session_id, on_close), {"sdp": "v=0\r\n", "type": "answer"}
+            async def _fake_accept(offer_sdp, offer_type, peer_id, forward_fn, on_close, **kwargs):
+                p = _StubPeer(peer_id, forward_fn, on_close)
+                stub_peers[peer_id] = p
+                return p, {"sdp": "v=0\r\n", "type": "answer"}
 
             async with TestClient(TestServer(app)) as client:
                 # 1. Public health + static UI assets
@@ -756,31 +772,112 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
                 self.assertEqual(r_st.status, 200)
                 self.assertFalse((await r_st.json())["active"])
 
-                # 3. Invalid video_source rejected with 400 BEFORE acquiring edge lease
+                # 3. Invalid video_source rejected with 400
                 r_bad_vid = await client.post(
                     "/teleop/webrtc/offer",
                     headers=headers,
-                    json={"sdp": "v=0\r\n", "type": "offer", "arm": "so101", "video_source": "/etc/passwd"},
+                    json={"sdp": "v=0\r\n", "type": "offer", "video_source": "/etc/passwd"},
                 )
                 self.assertEqual(r_bad_vid.status, 400)
                 self.assertFalse(s_state.active)
 
-                # 4. Valid offer acquires lease, runs in-process forward_fn, and /teleop/stop releases cleanly
+                # 4. Two viewers connect simultaneously WITHOUT claiming arm control
                 with mock.patch.object(teleop_webrtc, "accept_webrtc_offer", side_effect=_fake_accept):
-                    r_ok = await client.post(
+                    r_a = await client.post(
                         "/teleop/webrtc/offer",
                         headers=headers,
-                        json={"sdp": "v=0\r\n", "type": "offer", "arm": "so101", "video_source": "none"},
+                        json={"sdp": "v=0\r\n", "type": "offer", "video_source": "none"},
                     )
-                    self.assertEqual(r_ok.status, 200)
-                    ans = await r_ok.json()
-                    self.assertTrue(ans["ok"])
-                    self.assertEqual(ans["video"]["mode"], "none")
-                    self.assertTrue(s_state.active)
+                    self.assertEqual(r_a.status, 200)
+                    peer_a_id = (await r_a.json())["peer_id"]
 
-                r_stop = await client.post("/teleop/stop", headers=headers, json={})
-                self.assertEqual(r_stop.status, 200)
-                self.assertEqual(len(closed_peers), 1)
+                    r_b = await client.post(
+                        "/teleop/webrtc/offer",
+                        headers=headers,
+                        json={"sdp": "v=0\r\n", "type": "offer", "video_source": "none"},
+                    )
+                    self.assertEqual(r_b.status, 200)
+                    peer_b_id = (await r_b.json())["peer_id"]
+
+                self.assertFalse(s_state.active)
+                h2 = await (await client.get("/health")).json()
+                self.assertEqual(h2["viewers"], 2)
+
+                # 5. Peer A claims exclusive control -> Peer B gets 409 & its frames get 403
+                r_claim_a = await client.post(
+                    "/teleop/start",
+                    headers=headers,
+                    json={"peer_id": peer_a_id, "arm": "so101"},
+                )
+                self.assertEqual(r_claim_a.status, 200)
+                sid_a = (await r_claim_a.json())["session_id"]
+                self.assertTrue(s_state.active)
+
+                r_claim_b = await client.post(
+                    "/teleop/start",
+                    headers=headers,
+                    json={"peer_id": peer_b_id, "arm": "so101"},
+                )
+                self.assertEqual(r_claim_b.status, 409)
+
+                code_a, reply_a = await stub_peers[peer_a_id]._forward_fn(
+                    {"seq": 1, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 1.5], "clutch": True}
+                )
+                self.assertEqual(code_a, 200)
+                self.assertEqual(reply_a["state"], "tracking")
+                self.assertGreater(reply_a["q_cmd"][5], 0.5)
+
+                code_b, _ = await stub_peers[peer_b_id]._forward_fn(
+                    {"seq": 1, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "clutch": True}
+                )
+                self.assertEqual(code_b, 403)
+
+                # Wrong session_id returns 403 (never 500 or closing peer A); non-owner stop is a no-op
+                r_wrong_sid = await client.post(
+                    "/teleop/stop",
+                    headers=headers,
+                    json={"session_id": "wrong-sid"},
+                )
+                self.assertEqual(r_wrong_sid.status, 403)
+                self.assertTrue(s_state.active)
+
+                r_non_owner = await client.post(
+                    "/teleop/stop",
+                    headers=headers,
+                    json={"peer_id": peer_b_id},
+                )
+                self.assertEqual(r_non_owner.status, 200)
+                self.assertFalse((await r_non_owner.json())["stopped"])
+                self.assertTrue(s_state.active)
+
+                # 6. Peer A releases control -> video peers stay alive & Peer B immediately takes over
+                r_rel_a = await client.post(
+                    "/teleop/stop",
+                    headers=headers,
+                    json={"peer_id": peer_a_id, "session_id": sid_a},
+                )
+                self.assertEqual(r_rel_a.status, 200)
+                self.assertTrue((await r_rel_a.json())["stopped"])
+                self.assertFalse(s_state.active)
+                self.assertFalse(stub_peers[peer_a_id]._closed)
+                self.assertFalse(stub_peers[peer_b_id]._closed)
+
+                r_claim_b2 = await client.post(
+                    "/teleop/start",
+                    headers=headers,
+                    json={"peer_id": peer_b_id, "arm": "so101"},
+                )
+                self.assertEqual(r_claim_b2.status, 200)
+                self.assertTrue(s_state.active)
+
+                # Global emergency stop frees control from any client
+                r_estop = await client.post(
+                    "/teleop/stop",
+                    headers=headers,
+                    json={"emergency": True},
+                )
+                self.assertEqual(r_estop.status, 200)
+                self.assertTrue((await r_estop.json())["stopped"])
                 self.assertFalse(s_state.active)
 
         try:
@@ -830,9 +927,9 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
             )
             async with TestClient(TestServer(app)) as client:
                 r = await client.post(
-                    "/teleop/webrtc/offer",
+                    "/teleop/start",
                     headers={"X-Rebot-Token": "sec"},
-                    json={"sdp": "v=0\r\n", "type": "offer", "arm": "so101", "video_source": "none"},
+                    json={"arm": "so101"},
                 )
                 self.assertEqual(r.status, 502)
 

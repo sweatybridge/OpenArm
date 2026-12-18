@@ -245,6 +245,7 @@
       }
       if (this._decoder.decodeQueueSize > 2) {
         // Never queue frames behind a stalled decode; drop until next key/intra-refresh frame.
+        this._waitingForKey = true;
         return false;
       }
       try {

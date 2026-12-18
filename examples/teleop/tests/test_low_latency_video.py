@@ -183,20 +183,28 @@ class TestAnnexBSplitterAndChunking(unittest.TestCase):
         self.assertEqual(units[2].data, SPS_NAL + PPS_NAL + IDR_NAL)
 
     def test_splitter_groups_multi_slice_frames_and_leading_sei(self) -> None:
-        # Simulate x264 sliced-threads=1 + intra-refresh=1:
-        # Frame 1: SPS + PPS + SEI + slice0(mb=0) + slice1(mb>0)
-        # Frame 2: slice0(mb=0) + slice1(mb>0)
+        # Simulate x264 sliced-threads=1 + intra-refresh=1 + repeat-headers=1:
+        # Frame 1: SPS + PPS + SEI + slice0(mb=0) + slice1(mb>0) -> has_config=True
+        # Frame 2: slice0(mb=0) + slice1(mb>0) -> has_config=False
+        # Frame 3: periodic SPS + PPS + slice0(mb=0) -> has_config=True (for recovery/late-join)
         splitter = teleop_video.AnnexBSplitter()
-        stream = SPS_NAL + PPS_NAL + SEI_NAL + SLICE_NAL + SLICE_CONT_NAL + SLICE_NAL + SLICE_CONT_NAL
+        stream = (
+            SPS_NAL + PPS_NAL + SEI_NAL + SLICE_NAL + SLICE_CONT_NAL
+            + SLICE_NAL + SLICE_CONT_NAL
+            + SPS_NAL + PPS_NAL + SLICE_NAL
+        )
         units = splitter.feed(stream) + splitter.flush()
 
-        self.assertEqual(len(units), 2)
+        self.assertEqual(len(units), 3)
         self.assertFalse(units[0].is_key)
         self.assertTrue(units[0].has_config)
         self.assertEqual(units[0].data, SPS_NAL + PPS_NAL + SEI_NAL + SLICE_NAL + SLICE_CONT_NAL)
         self.assertFalse(units[1].is_key)
         self.assertFalse(units[1].has_config)
         self.assertEqual(units[1].data, SLICE_NAL + SLICE_CONT_NAL)
+        self.assertFalse(units[2].is_key)
+        self.assertTrue(units[2].has_config)
+        self.assertEqual(units[2].data, SPS_NAL + PPS_NAL + SLICE_NAL)
 
     def test_chunk_access_unit_mtu_and_header(self) -> None:
         au = teleop_video.AccessUnit(data=b"\x01" * 100, is_key=True, has_config=True)
@@ -300,6 +308,9 @@ console.log(JSON.stringify({{ out, droppedIncomplete: reassembler.droppedIncompl
         pkt2 = base64.b64encode(teleop_video.chunk_access_unit(2, au_p, 17_000)[0]).decode("ascii")
         pkt3 = base64.b64encode(teleop_video.chunk_access_unit(3, au_ir, 33_000)[0]).decode("ascii")
         pkt4 = base64.b64encode(teleop_video.chunk_access_unit(4, au_reconf, 50_000)[0]).decode("ascii")
+        pkt5 = base64.b64encode(teleop_video.chunk_access_unit(5, au_p, 66_000)[0]).decode("ascii")
+        pkt6 = base64.b64encode(teleop_video.chunk_access_unit(6, au_p, 83_000)[0]).decode("ascii")
+        pkt7 = base64.b64encode(teleop_video.chunk_access_unit(7, au_reconf, 100_000)[0]).decode("ascii")
 
         js_script = f"""
 const assert = require("assert");
@@ -371,6 +382,14 @@ assert.strictEqual(decoded[2].type, "key");
 assert.strictEqual(p.feedPacket(new Uint8Array(Buffer.from({json.dumps(pkt4)}, "base64"))), true);
 assert.strictEqual(configuredCodecs[configuredCodecs.length - 1], "avc1.640028");
 assert.strictEqual(decoded[3].type, "key");
+
+// 6. decodeQueueSize > 2 drops the frame AND waits for the next key/config frame before resuming
+p._decoder.decodeQueueSize = 3;
+assert.strictEqual(p.feedPacket(new Uint8Array(Buffer.from({json.dumps(pkt5)}, "base64"))), false);
+p._decoder.decodeQueueSize = 0;
+assert.strictEqual(p.feedPacket(new Uint8Array(Buffer.from({json.dumps(pkt6)}, "base64"))), false);
+assert.strictEqual(p.feedPacket(new Uint8Array(Buffer.from({json.dumps(pkt7)}, "base64"))), true);
+assert.strictEqual(decoded[4].type, "key");
 p.close();
 console.log("WEBCODECS_RECOVERY_OK");
 """
@@ -441,7 +460,7 @@ globalThis.RTCPeerConnection = FakePC;
 globalThis.fetch = async () => ({{
   ok: true,
   status: 200,
-  json: async () => ({{ ok: true, sdp: "v=0\\r\\n", type: "answer", session_id: "s1" }}),
+  json: async () => ({{ ok: true, sdp: "v=0\\r\\n", type: "answer", peer_id: "p1" }}),
 }});
 
 (async () => {{
@@ -452,10 +471,10 @@ globalThis.fetch = async () => ({{
     constructor() {{ super(); pcRef = this; }}
   }};
   const conn = await teleopMod.connectWebRTCTeleop({{
-    arm: "so101",
     videoCanvas: {{}},
     videoSource: "rtsp://mediamtx:8554/usb",
   }});
+  assert.strictEqual(conn.peerId, "p1");
   assert.strictEqual(created, 1);
   const vidCh = pcRef.channels.find((c) => c.label === "video");
   assert.ok(vidCh);
@@ -476,7 +495,7 @@ globalThis.fetch = async () => ({{
   }});
   let threw = false;
   try {{
-    await teleopMod.connectWebRTCTeleop({{ arm: "so101", videoCanvas: {{}} }});
+    await teleopMod.connectWebRTCTeleop({{ videoCanvas: {{}} }});
   }} catch (e) {{
     threw = true;
   }}
@@ -549,55 +568,113 @@ class TestWebRTCVideoChannel(unittest.TestCase):
         self.assertIn("v4l2", usb_cmd)
         self.assertEqual(usb_cmd[-2:], ["h264", "pipe:1"])
 
-    def test_video_datachannel_starts_and_closes_feeder(self) -> None:
+    def test_video_hub_fans_out_to_multiple_viewers_and_primes_late_joiner(self) -> None:
+        hub = teleop_video.VideoHub(teleop_video.VideoSourceSpec(mode="usb", usb_device="/dev/video0"))
+        v1_pkts: list[bytes] = []
+        v2_pkts: list[bytes] = []
+        v2_buf = [0]
+
+        # Register viewer 1 directly (without spawning real ffmpeg) and broadcast frame 1 (SPS+PPS+IDR)
+        hub._subscribers["v1"] = teleop_video._VideoSubscriber("v1", v1_pkts.append, lambda: 0, needs_config=True)
+        au1 = teleop_video.AccessUnit(data=SPS_NAL + PPS_NAL + IDR_NAL, is_key=True, has_config=True)
+        hub._broadcast_au(1, au1, 1_000, SPS_NAL, PPS_NAL)
+        self.assertEqual(len(v1_pkts), 1)
+
+        # Late-joining viewer 2 arrives on frame 2 (P-slice without SPS/PPS) -> must be primed with SPS+PPS
+        hub._subscribers["v2"] = teleop_video._VideoSubscriber("v2", v2_pkts.append, lambda: v2_buf[0], needs_config=True)
+        au2 = teleop_video.AccessUnit(data=SLICE_NAL, is_key=False, has_config=False)
+        hub._broadcast_au(2, au2, 17_000, SPS_NAL, PPS_NAL)
+        self.assertEqual(len(v1_pkts), 2)
+        self.assertEqual(len(v2_pkts), 1)
+        flags_v2, fid_v2, *_ = teleop_video.HEADER_STRUCT.unpack_from(v2_pkts[0], 0)
+        self.assertEqual(fid_v2, 2)
+        self.assertTrue(flags_v2 & teleop_video.FLAG_HAS_CONFIG)
+        self.assertTrue(v2_pkts[0][teleop_video.HEADER_BYTES:].startswith(SPS_NAL + PPS_NAL))
+
+        # Backpressure on viewer 2 only drops viewer 2's frame; viewer 1 still receives frame 3
+        v2_buf[0] = teleop_video.MAX_BUFFERED_AMOUNT + 1
+        hub._broadcast_au(3, au2, 33_000, SPS_NAL, PPS_NAL)
+        self.assertEqual(len(v1_pkts), 3)
+        self.assertEqual(len(v2_pkts), 1)
+        self.assertEqual(hub.frames_dropped_backpressure, 1)
+
+    def test_video_datachannel_shares_single_hub_across_multiple_peers(self) -> None:
         async def _run() -> None:
-            pc = _FakePC()
-            closed_sessions: list[str] = []
-            started_sources: list[teleop_video.VideoSourceSpec] = []
-            closed_feeders: list[bool] = []
+            created_hubs: list = []
 
-            class _StubFeeder:
-                def __init__(self, source, send_bytes, get_buffered_amount, **kwargs) -> None:
+            class _StubHub:
+                def __init__(self, source) -> None:
                     self.source = source
+                    self._subs: dict[str, tuple] = {}
+                    self.closed = False
+                    created_hubs.append(self)
 
-                def start(self) -> None:
-                    started_sources.append(self.source)
+                @property
+                def subscriber_count(self) -> int:
+                    return len(self._subs)
+
+                def subscribe(self, sub_id, send_bytes, get_buffered_amount) -> None:
+                    self._subs[sub_id] = (send_bytes, get_buffered_amount)
+
+                async def unsubscribe(self, sub_id) -> None:
+                    self._subs.pop(sub_id, None)
+                    if not self._subs:
+                        self.closed = True
 
                 async def close(self) -> None:
-                    closed_feeders.append(True)
+                    self._subs.clear()
+                    self.closed = True
 
             async def _forward(payload):
                 return 200, {"ok": True}
 
-            async def _on_close(sid: str):
-                closed_sessions.append(sid)
+            closed_peers: list[str] = []
+
+            async def _on_close(pid: str):
+                closed_peers.append(pid)
 
             usb_src = teleop_video.VideoSourceSpec(mode="usb", usb_device="/dev/video0")
-            with mock.patch.object(teleop_video, "VideoStreamFeeder", _StubFeeder):
-                peer = teleop_webrtc.WebRTCTeleopPeer(
-                    pc, "sess-video-1", _forward, _on_close, video_source=usb_src,
+            registry = teleop_video.VideoHubRegistry()
+            with mock.patch.object(teleop_video, "VideoHub", _StubHub):
+                pc1, pc2 = _FakePC(), _FakePC()
+                peer1 = teleop_webrtc.WebRTCTeleopPeer(
+                    pc1, "viewer-1", _forward, _on_close,
+                    video_source=usb_src, video_hubs=registry, handshake_timeout_s=0,
                 )
-
-                vid_ch = _FakeChannel("video")
-                pc.emit("datachannel", vid_ch)
-                self.assertEqual(started_sources, [usb_src])
-
-                await peer.close()
-                self.assertEqual(closed_feeders, [True])
-                self.assertEqual(closed_sessions, ["sess-video-1"])
-                self.assertTrue(pc.closed)
-
-            # mode="none" must not start a video feeder at all
-            started_sources.clear()
-            pc2 = _FakePC()
-            with mock.patch.object(teleop_video, "VideoStreamFeeder", _StubFeeder):
                 peer2 = teleop_webrtc.WebRTCTeleopPeer(
-                    pc2, "sess-video-none", _forward, _on_close,
-                    video_source=teleop_video.VideoSourceSpec(mode="none"),
+                    pc2, "viewer-2", _forward, _on_close,
+                    video_source=usb_src, video_hubs=registry, handshake_timeout_s=0,
                 )
+                pc1.emit("datachannel", _FakeChannel("video"))
                 pc2.emit("datachannel", _FakeChannel("video"))
-                self.assertEqual(started_sources, [])
+                # Both viewers MUST share ONE VideoHub instance
+                self.assertEqual(len(created_hubs), 1)
+                self.assertEqual(created_hubs[0].subscriber_count, 2)
+
+                # Closing viewer 1 leaves hub alive for viewer 2
+                await peer1.close()
+                self.assertEqual(created_hubs[0].subscriber_count, 1)
+                self.assertFalse(created_hubs[0].closed)
+
+                # Closing viewer 2 stops the shared hub
                 await peer2.close()
+                self.assertEqual(created_hubs[0].subscriber_count, 0)
+                self.assertTrue(created_hubs[0].closed)
+                self.assertEqual(closed_peers, ["viewer-1", "viewer-2"])
+
+            # mode="none" must not create a video hub at all
+            created_hubs.clear()
+            pc3 = _FakePC()
+            with mock.patch.object(teleop_video, "VideoHub", _StubHub):
+                peer3 = teleop_webrtc.WebRTCTeleopPeer(
+                    pc3, "viewer-none", _forward, _on_close,
+                    video_source=teleop_video.VideoSourceSpec(mode="none"),
+                    video_hubs=registry,
+                    handshake_timeout_s=0,
+                )
+                pc3.emit("datachannel", _FakeChannel("video"))
+                self.assertEqual(created_hubs, [])
+                await peer3.close()
 
         asyncio.run(_run())
 

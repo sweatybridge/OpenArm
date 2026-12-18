@@ -86,10 +86,11 @@
         <option value="b601">b601</option>
       </select>
     </label>
+    <button id="watchBtn">Watch Video</button>
     <button id="connectBtn" class="primary">Connect Leader</button>
-    <button id="clutchBtn" hidden title="Hold Spacebar or click to engage clutch">Clutch: off</button>
+    <button id="clutchBtn" hidden title="Hold Spacebar or press-and-hold this button to engage clutch">Hold Clutch</button>
     <button id="videoBtn" class="on" title="Stream H.264 Annex-B over WebRTC DataChannel into WebCodecs canvas">Video: ON</button>
-    <button id="estopBtn" class="danger" title="Stop teleop immediately (Esc)">E-Stop</button>
+    <button id="estopBtn" class="danger" title="Immediate emergency stop (Esc)">E-Stop</button>
     <div class="spacer"></div>
     <label class="inline" id="tokenWrap" hidden>Token
       <input id="tokenInput" type="password" placeholder="REBOT_TOKEN" size="16" autocomplete="off">
@@ -100,9 +101,9 @@
   <main>
     <canvas id="videoCanvas" hidden></canvas>
     <div id="placeholder">
-      <div style="font-size:16px;color:var(--text)">Direct Web Serial + WebRTC Teleoperation</div>
-      <div>Plug in an SO-101 leader over USB, pick a follower arm, and click <b>Connect Leader</b>.</div>
-      <div>Hold <b>Space</b> (or click <b>Clutch</b>) to move &middot; Press <b>Esc</b> for E-Stop.</div>
+      <div style="font-size:16px;color:var(--text)">Shared Camera + Exclusive SO-101 Teleoperation</div>
+      <div>Click <b>Watch Video</b> to view the live camera, or plug in an SO-101 leader and click <b>Connect Leader</b> to take control.</div>
+      <div>Hold <b>Space</b> (or press-and-hold <b>Hold Clutch</b>) to move &middot; Press <b>Esc</b> for E-Stop.</div>
     </div>
     <div class="hud">
       <span id="hudState" class="pill mono">state: idle</span>
@@ -123,6 +124,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const armSelect = $("armSelect");
+  const watchBtn = $("watchBtn");
   const connectBtn = $("connectBtn");
   const clutchBtn = $("clutchBtn");
   const videoBtn = $("videoBtn");
@@ -146,13 +148,18 @@
     try { sessionStorage.setItem(TOKEN_KEY, tokenInput.value); } catch {}
   });
 
-  let activeSession = null;
-  let connecting = false;
+  let activePeer = null;
+  let activeControl = null;
+  let peerConnecting = false;
+  let controlConnecting = false;
   let clutchEngaged = false;
-  let sessionGen = 0;
+  let controlGen = 0;
+  let peerGen = 0;
+  let remoteActiveArm = null;
+  let remoteOwnerPeerId = null;
+  let autoWatchAttempted = false;
   const webCodecsSupported = Boolean(window.RebotWebCodecsPlayer && window.RebotWebCodecsPlayer.isSupported());
   let useVideo = webCodecsSupported;
-  let videoFrames = 0;
   let fpsFrames = 0;
   let fpsLastT = performance.now();
   let lastDims = "";
@@ -162,19 +169,39 @@
     statusBanner.className = "pill" + (cls ? " " + cls : "");
   }
 
+  function isHeldByOther() {
+    if (!remoteActiveArm) return false;
+    if (activeControl) return false;
+    if (activePeer && remoteOwnerPeerId && remoteOwnerPeerId === activePeer.peerId) return false;
+    return true;
+  }
+
   function renderControls() {
-    const busy = connecting || Boolean(activeSession);
-    armSelect.disabled = busy;
-    connectBtn.disabled = connecting;
-    connectBtn.classList.toggle("on", Boolean(activeSession));
-    connectBtn.textContent = connecting
-      ? "Connecting..."
-      : (activeSession ? `Disconnect (${activeSession.arm})` : "Connect Leader");
-    clutchBtn.hidden = !activeSession;
+    const heldByOther = isHeldByOther();
+    armSelect.disabled = controlConnecting || Boolean(activeControl);
+    watchBtn.disabled = peerConnecting || Boolean(activeControl);
+    watchBtn.classList.toggle("on", Boolean(activePeer));
+    watchBtn.textContent = peerConnecting
+      ? "Connecting video..."
+      : (activePeer ? "Disconnect Video" : "Watch Video");
+
+    connectBtn.disabled = controlConnecting || peerConnecting || heldByOther;
+    connectBtn.classList.toggle("on", Boolean(activeControl));
+    if (controlConnecting) {
+      connectBtn.textContent = "Connecting leader...";
+    } else if (activeControl) {
+      connectBtn.textContent = `Disconnect Leader (${activeControl.arm})`;
+    } else if (heldByOther) {
+      connectBtn.textContent = `In use (${remoteActiveArm})`;
+    } else {
+      connectBtn.textContent = "Connect Leader";
+    }
+
+    clutchBtn.hidden = !activeControl;
     clutchBtn.classList.toggle("on", clutchEngaged);
     clutchBtn.textContent = clutchEngaged ? "Clutch: ON" : "Hold Clutch";
     videoBtn.hidden = !webCodecsSupported;
-    videoBtn.disabled = busy;
+    videoBtn.disabled = peerConnecting || Boolean(activePeer);
     videoBtn.classList.toggle("on", useVideo);
     videoBtn.textContent = useVideo ? "Video: ON" : "Video: off";
   }
@@ -188,92 +215,71 @@
   function resetVideoUI() {
     videoCanvas.hidden = true;
     placeholder.hidden = false;
-    videoFrames = 0;
     fpsFrames = 0;
     lastDims = "";
     hudVideo.textContent = useVideo ? "video: idle" : "video: off";
   }
 
-  function sendHttpStop(sessionId = "") {
+  function sendHttpStop({ sessionId = "", peerId = "", emergency = false } = {}) {
     const headers = { "Content-Type": "application/json" };
     if (tokenInput.value.trim()) headers["X-Rebot-Token"] = tokenInput.value.trim();
-    const payload = sessionId ? JSON.stringify({ session_id: sessionId }) : "{}";
-    return fetch("/teleop/stop", { method: "POST", headers, body: payload, keepalive: true }).catch(() => {});
+    const payload = emergency
+      ? { emergency: true }
+      : { ...(peerId ? { peer_id: peerId } : {}), ...(sessionId ? { session_id: sessionId } : {}) };
+    return fetch("/teleop/stop", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+      keepalive: true,
+    }).catch(() => {});
   }
 
-  async function stopSession() {
-    sessionGen += 1;
-    clutchEngaged = false;
-    const s = activeSession;
-    activeSession = null;
-    resetVideoUI();
-    hudState.textContent = "state: idle";
-    setStatus("stopped");
-    renderControls();
-    // Always issue a reliable HTTP /teleop/stop in parallel with UDP DataChannel close
-    // so a dropped unordered UDP stop packet can never delay stopping the follower arm.
-    const httpStop = sendHttpStop(s ? s.sessionId : "");
-    if (s) {
-      await s.stop();
+  function handleControlStatus(msg) {
+    remoteActiveArm = msg.active ? (msg.arm || "arm") : null;
+    remoteOwnerPeerId = msg.active ? (msg.owner_peer_id || null) : null;
+    if (!msg.active && activeControl) {
+      // Control was ended remotely (e.g. another viewer hit E-Stop or edge faulted).
+      const c = activeControl;
+      activeControl = null;
+      clutchEngaged = false;
+      c.stop({ notifyServer: false });
+      hudState.textContent = "state: idle";
+      hudState.className = "pill mono";
+      if (msg.reason === "emergency_stop") {
+        setStatus("E-Stop triggered", "bad");
+      } else if (msg.reason === "fault") {
+        setStatus("arm fault — control released", "bad");
+      } else {
+        setStatus(activePeer ? "watching video" : "idle");
+      }
+    } else if (isHeldByOther() && !activeControl) {
+      setStatus(`watching · controlled (${remoteActiveArm})`, "warn");
+    } else if (!msg.active && activePeer && !activeControl) {
+      setStatus("watching video", "ok");
     }
-    await httpStop;
+    renderControls();
   }
 
-  if (!window.RebotTeleop || !window.RebotTeleop.WebSerialFeetechBus.isSupported()) {
-    connectBtn.title = "Web Serial requires Chrome or Edge over HTTPS or localhost";
-    setStatus("Web Serial unsupported in this browser", "warn");
-  }
-
-  videoBtn.addEventListener("click", () => {
-    if (connecting || activeSession) return;
-    useVideo = !useVideo;
-    resetVideoUI();
-    renderControls();
-  });
-
-  // Strict press-and-hold deadman clutch (never latches ON hands-free).
-  clutchBtn.addEventListener("pointerdown", (ev) => {
-    if (!activeSession) return;
-    ev.preventDefault();
-    try { clutchBtn.setPointerCapture(ev.pointerId); } catch {}
-    clutchEngaged = true;
-    renderControls();
-  });
-  clutchBtn.addEventListener("pointerup", releaseClutch);
-  clutchBtn.addEventListener("pointercancel", releaseClutch);
-  clutchBtn.addEventListener("lostpointercapture", releaseClutch);
-
-  estopBtn.addEventListener("click", () => {
-    stopSession();
-  });
-
-  connectBtn.addEventListener("click", async () => {
-    if (connecting) return;
-    if (activeSession) {
-      await stopSession();
-      return;
-    }
-    const myGen = ++sessionGen;
-    connecting = true;
-    videoFrames = 0;
+  async function ensurePeer() {
+    if (activePeer && activePeer.isOpen()) return activePeer;
+    if (peerConnecting) throw new Error("video connection already in progress");
+    const myPeerGen = ++peerGen;
+    peerConnecting = true;
     fpsFrames = 0;
     fpsLastT = performance.now();
-    setStatus("connecting...", "warn");
+    setStatus("connecting video...", "warn");
     renderControls();
     try {
-      const sess = await window.RebotTeleop.startWebSerialTeleop({
-        arm: armSelect.value,
-        hz: 50,
+      const peer = await window.RebotTeleop.connectWebRTCTeleop({
         token: tokenInput.value.trim(),
         videoCanvas: useVideo ? videoCanvas : null,
         videoSource: useVideo ? "" : "none",
         onVideoFrame: (w, h) => {
-          if (myGen !== sessionGen || (!activeSession && !connecting)) return;
+          if (myPeerGen !== peerGen || (!activePeer && !peerConnecting)) return;
           if (videoCanvas.hidden) {
             videoCanvas.hidden = false;
             placeholder.hidden = true;
           }
-          videoFrames += 1;
           fpsFrames += 1;
           lastDims = `${w}x${h}`;
           const now = performance.now();
@@ -284,46 +290,192 @@
             fpsLastT = now;
           }
         },
-        getClutch: () => clutchEngaged,
+        onControlStatus: handleControlStatus,
         onTelemetry: (t) => {
-          if (!activeSession || myGen !== sessionGen) return;
-          const st = t.state || (t.ok ? "ok" : (t.error || "err"));
-          hudState.textContent = `state: ${st}`;
-          hudState.className = "pill mono " + (st === "tracking" ? "ok" : (t.ok ? "warn" : "bad"));
+          if (!activeControl || myPeerGen !== peerGen) return;
+          if (t.fault || t.edge_ok === false) {
+            const msg = t.fault || t.edge_error || t.error || "edge error";
+            hudState.textContent = `fault: ${msg}`;
+            hudState.className = "pill mono bad";
+            setStatus(`fault: ${msg}`, "bad");
+            return;
+          }
+          if (t.watchdog_tripped) {
+            hudState.textContent = "state: watchdog_hold";
+            hudState.className = "pill mono warn";
+          } else {
+            const st = t.state || (t.ok ? "ok" : (t.error || "err"));
+            hudState.textContent = `state: ${st}`;
+            hudState.className = "pill mono " + (st === "tracking" ? "ok" : (t.ok ? "warn" : "bad"));
+          }
           if (typeof t.seq === "number") hudSeq.textContent = `seq: ${t.seq}`;
           if (Array.isArray(t.q_cmd)) {
             footerJoints.textContent = "q_cmd: [" + t.q_cmd.map((v) => Number(v).toFixed(3)).join(", ") + "]";
           }
         },
-        onError: (err) => {
-          console.warn("leader serial error:", err);
-        },
-        onStop: () => {
-          if (myGen !== sessionGen) return;
-          sessionGen += 1;
-          activeSession = null;
-          clutchEngaged = false;
+        onClose: () => {
+          if (myPeerGen !== peerGen) return;
+          peerGen += 1;
+          activePeer = null;
+          if (activeControl) {
+            const c = activeControl;
+            activeControl = null;
+            clutchEngaged = false;
+            c.stop({ notifyServer: false });
+          }
           resetVideoUI();
           hudState.textContent = "state: idle";
+          hudState.className = "pill mono";
           setStatus("disconnected");
           renderControls();
         },
       });
-      // If E-Stop was pressed while connecting, abort the newly created session immediately.
-      if (myGen !== sessionGen) {
-        sendHttpStop(sess.sessionId);
-        await sess.stop();
+      if (myPeerGen !== peerGen) {
+        peer.stop();
+        throw new Error("connection canceled");
+      }
+      activePeer = peer;
+      remoteActiveArm = peer.active ? peer.activeArm : null;
+      remoteOwnerPeerId = peer.active ? peer.ownerPeerId : null;
+      if (!activeControl) {
+        setStatus(
+          isHeldByOther() ? `watching · controlled (${remoteActiveArm})` : "watching video",
+          isHeldByOther() ? "warn" : "ok"
+        );
+      }
+      return peer;
+    } finally {
+      peerConnecting = false;
+      renderControls();
+    }
+  }
+
+  async function releaseLeaderControl({ emergency = false } = {}) {
+    controlGen += 1;
+    clutchEngaged = false;
+    const c = activeControl;
+    activeControl = null;
+    hudState.textContent = "state: idle";
+    hudState.className = "pill mono";
+    if (emergency) {
+      setStatus("E-Stop sent", "bad");
+    } else {
+      setStatus(activePeer ? "watching video" : "idle", activePeer ? "ok" : "");
+    }
+    renderControls();
+    if (c) {
+      await c.stop({ emergency, notifyServer: true });
+    } else if (emergency) {
+      await sendHttpStop({ emergency: true });
+    }
+  }
+
+  async function disconnectPeer() {
+    await releaseLeaderControl({ emergency: false });
+    peerGen += 1;
+    const p = activePeer;
+    activePeer = null;
+    if (p) p.stop();
+    resetVideoUI();
+    setStatus("idle");
+    renderControls();
+  }
+
+  if (!window.RebotTeleop || !window.RebotTeleop.WebSerialFeetechBus.isSupported()) {
+    connectBtn.title = "Web Serial requires Chrome or Edge over HTTPS or localhost";
+    setStatus("Web Serial unsupported (video viewer only)", "warn");
+  }
+
+  videoBtn.addEventListener("click", () => {
+    if (peerConnecting || activePeer) return;
+    useVideo = !useVideo;
+    resetVideoUI();
+    renderControls();
+  });
+
+  watchBtn.addEventListener("click", async () => {
+    watchBtn.blur();
+    if (peerConnecting) return;
+    if (activePeer) {
+      await disconnectPeer();
+      return;
+    }
+    try {
+      await ensurePeer();
+    } catch (err) {
+      setStatus("video error: " + (err && err.message ? err.message : err), "bad");
+    }
+  });
+
+  // Strict press-and-hold deadman clutch (never latches ON hands-free).
+  clutchBtn.addEventListener("pointerdown", (ev) => {
+    if (!activeControl) return;
+    ev.preventDefault();
+    try { clutchBtn.setPointerCapture(ev.pointerId); } catch {}
+    clutchEngaged = true;
+    renderControls();
+  });
+  clutchBtn.addEventListener("pointerup", releaseClutch);
+  clutchBtn.addEventListener("pointercancel", releaseClutch);
+  clutchBtn.addEventListener("lostpointercapture", releaseClutch);
+
+  estopBtn.addEventListener("click", () => {
+    estopBtn.blur();
+    releaseLeaderControl({ emergency: true });
+  });
+
+  connectBtn.addEventListener("click", async () => {
+    connectBtn.blur();
+    if (controlConnecting || peerConnecting) return;
+    if (activeControl) {
+      await releaseLeaderControl({ emergency: false });
+      return;
+    }
+    const myCtrlGen = ++controlGen;
+    controlConnecting = true;
+    setStatus("connecting leader...", "warn");
+    renderControls();
+    try {
+      const peer = await ensurePeer();
+      if (myCtrlGen !== controlGen) return;
+      const ctrl = await window.RebotTeleop.startLeaderControl({
+        peer,
+        arm: armSelect.value,
+        hz: 50,
+        getClutch: () => clutchEngaged,
+        onError: (err) => {
+          const msg = err && err.message ? err.message : String(err);
+          console.warn("leader serial error:", err);
+          setStatus("leader error: " + msg, "bad");
+        },
+        onStop: () => {
+          if (myCtrlGen !== controlGen) return;
+          controlGen += 1;
+          activeControl = null;
+          clutchEngaged = false;
+          hudState.textContent = "state: idle";
+          hudState.className = "pill mono";
+          if (!statusBanner.classList.contains("bad")) {
+            setStatus(activePeer ? "watching video" : "idle", activePeer ? "ok" : "");
+          }
+          renderControls();
+        },
+      });
+      // If E-Stop was pressed while connecting, abort the newly created control lease immediately.
+      if (myCtrlGen !== controlGen) {
+        await ctrl.stop({ emergency: true, notifyServer: true });
         return;
       }
-      activeSession = sess;
-      setStatus(`connected (${activeSession.arm} · ${activeSession.mode})`, "ok");
+      activeControl = ctrl;
+      remoteActiveArm = ctrl.arm;
+      remoteOwnerPeerId = peer.peerId;
+      setStatus(`controlling (${activeControl.arm} · ${activeControl.mode})`, "ok");
     } catch (err) {
-      sessionGen += 1;
-      activeSession = null;
-      resetVideoUI();
+      controlGen += 1;
+      activeControl = null;
       setStatus("error: " + (err && err.message ? err.message : err), "bad");
     } finally {
-      connecting = false;
+      controlConnecting = false;
       renderControls();
     }
   });
@@ -333,22 +485,36 @@
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
     if (ev.code === "Escape") {
       ev.preventDefault();
-      stopSession();
-    } else if (ev.code === "Space" && activeSession && !ev.repeat) {
+      releaseLeaderControl({ emergency: true });
+    } else if (ev.code === "Space" && activeControl) {
+      // Prevent default on ALL Space keydown events (including repeats) so focused
+      // header buttons can never be activated when releasing Space.
       ev.preventDefault();
-      clutchEngaged = true;
-      renderControls();
+      if (!ev.repeat) {
+        clutchEngaged = true;
+        renderControls();
+      }
     }
   });
   window.addEventListener("keyup", (ev) => {
-    if (ev.code === "Space") releaseClutch();
+    if (ev.code === "Space") {
+      if (activeControl) ev.preventDefault();
+      releaseClutch();
+    }
   });
   window.addEventListener("blur", releaseClutch);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") releaseClutch();
   });
   window.addEventListener("pagehide", () => {
-    if (activeSession || connecting) stopSession();
+    if (activeControl || controlConnecting) {
+      sendHttpStop({
+        peerId: activePeer ? activePeer.peerId : "",
+        sessionId: activeControl ? activeControl.sessionId : "",
+        emergency: false,
+      });
+    }
+    if (activePeer) activePeer.stop();
   });
 
   async function pollHealth() {
@@ -357,7 +523,9 @@
       if (!r.ok) throw new Error("HTTP " + r.status);
       const h = await r.json();
       tokenWrap.hidden = !h.auth_required;
-      if (Array.isArray(h.arms) && h.arms.length > 0 && !activeSession && !connecting) {
+      remoteActiveArm = h.active ? (h.active_arm || "arm") : null;
+      remoteOwnerPeerId = h.active ? (h.owner_peer_id || null) : null;
+      if (Array.isArray(h.arms) && h.arms.length > 0 && !activeControl && !controlConnecting) {
         const cur = armSelect.value;
         armSelect.innerHTML = "";
         for (const a of h.arms) {
@@ -369,10 +537,25 @@
         if (h.arms.some((a) => a.id === cur)) armSelect.value = cur;
       }
       const vidSummary = h.video ? `${h.video.mode}${h.video.detail ? " " + h.video.detail : ""}` : "none";
-      footerServer.textContent = `server: v${h.version || "?"} · execute=${h.execute ? "ON" : "OFF"} · video=${vidSummary}`;
-      if (!h.execute && !activeSession) {
-        setStatus("REBOT_EXECUTE=0 (dry)", "warn");
+      const viewers = typeof h.viewers === "number" ? ` · viewers=${h.viewers}` : "";
+      footerServer.textContent = `server: v${h.version || "?"} · execute=${h.execute ? "ON" : "OFF"} · video=${vidSummary}${viewers}`;
+      if (!h.execute && !activeControl && !activePeer) {
+        setStatus("REBOT_EXECUTE=0 (view-only)", "warn");
       }
+      // Auto-connect shared video stream when no token is required (or token already stored).
+      if (
+        !autoWatchAttempted &&
+        useVideo &&
+        h.video &&
+        h.video.mode !== "none" &&
+        (!h.auth_required || tokenInput.value.trim()) &&
+        !activePeer &&
+        !peerConnecting
+      ) {
+        autoWatchAttempted = true;
+        ensurePeer().catch(() => {});
+      }
+      renderControls();
     } catch (err) {
       footerServer.textContent = "server: unreachable";
     }

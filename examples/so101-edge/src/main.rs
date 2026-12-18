@@ -500,6 +500,7 @@ const SO101_TELEOP_LIMITS: [(f64, f64); 6] = [
 #[derive(Debug, Clone)]
 struct TeleopSlot {
     active: bool,
+    stop_requested: bool,
     hz: u64,
     watchdog_ms: u64,
     max_step_rad: f64,
@@ -516,6 +517,7 @@ impl Default for TeleopSlot {
     fn default() -> Self {
         Self {
             active: false,
+            stop_requested: false,
             hz: DEFAULT_TELEOP_HZ,
             watchdog_ms: DEFAULT_TELEOP_WATCHDOG_MS,
             max_step_rad: DEFAULT_TELEOP_MAX_STEP_RAD,
@@ -545,7 +547,7 @@ fn teleop_loop_on_servos<B: ServoBus>(
     hw: &HardwareArgs,
     slot: &Arc<Mutex<TeleopSlot>>,
     stop_flag: &AtomicBool,
-    wake: &Arc<(Mutex<bool>, Condvar)>,
+    wake: &Arc<Condvar>,
     ready_tx: Option<mpsc::SyncSender<Result<[f64; 6], String>>>,
 ) -> anyhow::Result<()> {
     if let Err(err) = servos.preflight().context("SO-101 teleop preflight failed") {
@@ -582,6 +584,16 @@ fn teleop_loop_on_servos<B: ServoBus>(
     }
     let (hz, watchdog_ms, max_step_rad) = {
         let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if s.stop_requested || stop_flag.load(Ordering::SeqCst) {
+            drop(s);
+            if !hw.stay_enabled {
+                let _ = servos.release();
+            }
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(Err("SO-101 teleop aborted during startup".into()));
+            }
+            return Ok(());
+        }
         s.q_cmd = q_seed;
         s.q_target = q_seed;
         s.q_meas = q_seed;
@@ -605,7 +617,7 @@ fn teleop_loop_on_servos<B: ServoBus>(
         let tick_start = Instant::now();
         let (q_next, raw_grip) = {
             let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if !s.active {
+            if !s.active || s.stop_requested {
                 break;
             }
             let elapsed = s.last_rx.elapsed();
@@ -674,10 +686,9 @@ fn teleop_loop_on_servos<B: ServoBus>(
         }
 
         if let Some(rem) = period.checked_sub(tick_start.elapsed()) {
-            let (lock, cvar) = &**wake;
-            let stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !*stopped && !stop_flag.load(Ordering::SeqCst) {
-                let _ = cvar.wait_timeout(stopped, rem);
+            let s = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if s.active && !s.stop_requested && !stop_flag.load(Ordering::SeqCst) {
+                let _ = wake.wait_timeout(s, rem);
             }
         }
     }
@@ -701,7 +712,7 @@ struct ServerState {
     playing: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     teleop: Arc<Mutex<TeleopSlot>>,
-    teleop_wake: Arc<(Mutex<bool>, Condvar)>,
+    teleop_wake: Arc<Condvar>,
     teleop_thread: Mutex<Option<thread::JoinHandle<()>>>,
     backend: Backend,
 }
@@ -723,7 +734,7 @@ impl ServerState {
             playing: Arc::new(AtomicBool::new(false)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             teleop: Arc::new(Mutex::new(TeleopSlot::default())),
-            teleop_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            teleop_wake: Arc::new(Condvar::new()),
             teleop_thread: Mutex::new(None),
             backend,
         })
@@ -956,13 +967,10 @@ fn handle_stop(state: &ServerState) -> (u16, serde_json::Value) {
     {
         let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
         s.active = false;
+        s.stop_requested = true;
+        state.teleop_wake.notify_all();
     }
     state.stop_flag.store(true, Ordering::SeqCst);
-    {
-        let mut stopped = state.teleop_wake.0.lock().unwrap_or_else(|e| e.into_inner());
-        *stopped = true;
-        state.teleop_wake.1.notify_all();
-    }
     let joined_teleop = {
         let handle = state
             .teleop_thread
@@ -1048,13 +1056,10 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
     }
     state.stop_flag.store(false, Ordering::SeqCst);
     {
-        let mut stopped = state.teleop_wake.0.lock().unwrap_or_else(|e| e.into_inner());
-        *stopped = false;
-    }
-    {
         let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
         *s = TeleopSlot {
             active: false,
+            stop_requested: false,
             hz,
             watchdog_ms,
             max_step_rad,
@@ -1134,12 +1139,13 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
             )
         }
         Err(_) => {
-            state.stop_flag.store(true, Ordering::SeqCst);
             {
-                let mut stopped = state.teleop_wake.0.lock().unwrap_or_else(|e| e.into_inner());
-                *stopped = true;
-                state.teleop_wake.1.notify_all();
+                let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
+                s.active = false;
+                s.stop_requested = true;
+                state.teleop_wake.notify_all();
             }
+            state.stop_flag.store(true, Ordering::SeqCst);
             *state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
             (
                 503,
