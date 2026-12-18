@@ -21,6 +21,7 @@ import hmac
 import json
 import logging
 import os
+import secrets
 import ssl
 import sys
 from pathlib import Path
@@ -56,6 +57,7 @@ APP_ARMS_FN = web.AppKey("get_arms", object)
 APP_DEFAULT_ARM = web.AppKey("default_arm", str)
 APP_MANAGER = web.AppKey("teleop_manager", teleop.TeleopManager)
 APP_PEERS = web.AppKey("teleop_peers", dict)
+APP_VIDEO_HUBS = web.AppKey("video_hubs", teleop_video.VideoHubRegistry)
 APP_ICE_SERVERS = web.AppKey("ice_servers", str)
 APP_DEFAULT_VIDEO = web.AppKey("default_video_source", teleop_video.VideoSourceSpec)
 
@@ -84,6 +86,25 @@ def _check_auth(request: web.Request) -> web.Response | None:
     return None
 
 
+def _broadcast_control_status(app: web.Application, *, reason: str = "") -> None:
+    manager: teleop.TeleopManager = app[APP_MANAGER]
+    peers: dict[str, teleop_webrtc.WebRTCTeleopPeer] = app[APP_PEERS]
+    st = manager.status()
+    sess = st.get("session") if st.get("active") else None
+    event: dict[str, Any] = {
+        "type": "control_status",
+        "active": bool(st.get("active")),
+        "arm": sess.get("arm") if sess else None,
+        "mode": sess.get("mode") if sess else None,
+        "owner_peer_id": sess.get("owner_peer_id") if sess else None,
+        "viewers": len(peers),
+    }
+    if reason:
+        event["reason"] = reason
+    for peer in list(peers.values()):
+        peer.send_event(event)
+
+
 def _build_asset_handler(filename: str, content_type: str):
     async def _serve(_request: web.Request) -> web.Response:
         path = WEB_DIR / filename
@@ -102,6 +123,7 @@ def _build_asset_handler(filename: str, content_type: str):
 async def handle_health(request: web.Request) -> web.Response:
     arms: dict[str, multi_arm.ArmSpec] = request.app[APP_ARMS_FN]()
     manager: teleop.TeleopManager = request.app[APP_MANAGER]
+    peers: dict[str, teleop_webrtc.WebRTCTeleopPeer] = request.app[APP_PEERS]
     default_vid: teleop_video.VideoSourceSpec = request.app[APP_DEFAULT_VIDEO]
     return web.json_response({
         "ok": True,
@@ -116,6 +138,8 @@ async def handle_health(request: web.Request) -> web.Response:
         "video": default_vid.public_summary(),
         "active": manager.active_arm_id() is not None,
         "active_arm": manager.active_arm_id(),
+        "owner_peer_id": manager.owner_peer_id(),
+        "viewers": len(peers),
     })
 
 
@@ -142,33 +166,96 @@ async def handle_teleop_status(request: web.Request) -> web.Response:
     return web.json_response(out)
 
 
-async def handle_teleop_stop(request: web.Request) -> web.Response:
+async def handle_teleop_start(request: web.Request) -> web.Response:
+    """Claim the exclusive robot control lease for a connected WebRTC peer (or direct API caller)."""
     denied = _check_auth(request)
     if denied is not None:
         return denied
     body: dict[str, Any] = {}
     if request.can_read_body:
         try:
-            parsed = await request.json()
-            if isinstance(parsed, dict):
+            raw = await request.read()
+            if len(raw) > OFFER_MAX_BYTES:
+                return web.json_response({"ok": False, "error": "request payload too large"}, status=413)
+            if raw:
+                parsed = json.loads(raw.decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    return web.json_response({"ok": False, "error": "JSON object required"}, status=400)
                 body = parsed
+        except Exception:  # noqa: BLE001
+            return web.json_response({"ok": False, "error": "invalid JSON body"}, status=400)
+
+    peer_id = str(body.get("peer_id") or "").strip() or None
+    peers: dict[str, teleop_webrtc.WebRTCTeleopPeer] = request.app[APP_PEERS]
+    if peer_id is not None and peer_id not in peers:
+        return web.json_response({"ok": False, "error": "unknown or disconnected peer_id"}, status=404)
+
+    start_body: dict[str, Any] = {
+        "arm": body.get("arm") or request.app[APP_DEFAULT_ARM],
+        "relative_clutch": bool(body.get("relative_clutch", False)),
+    }
+    for key in ("hz", "watchdog_ms", "pos_scale"):
+        if body.get(key) is not None:
+            start_body[key] = body[key]
+
+    manager: teleop.TeleopManager = request.app[APP_MANAGER]
+    try:
+        started = await asyncio.to_thread(manager.start, start_body, owner_peer_id=peer_id)
+    except PermissionError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=403)
+    except KeyError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=404)
+    except ValueError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    except RuntimeError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=409)
+    except ConnectionError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=502)
+
+    _broadcast_control_status(request.app, reason="started")
+    return web.json_response(started)
+
+
+async def handle_teleop_stop(request: web.Request) -> web.Response:
+    """Release exclusive robot control (or trigger global emergency stop) without disconnecting viewers."""
+    denied = _check_auth(request)
+    if denied is not None:
+        return denied
+    body: dict[str, Any] = {}
+    if request.can_read_body:
+        try:
+            raw = await request.read()
+            if raw:
+                parsed = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    body = parsed
         except Exception:  # noqa: BLE001
             body = {}
     session_id = str(body.get("session_id") or "").strip() or None
-    peers: dict[str, teleop_webrtc.WebRTCTeleopPeer] = request.app[APP_PEERS]
-    to_close = (
-        [peers.pop(session_id)] if (session_id and session_id in peers) else list(peers.values())
-    )
-    if session_id is None:
-        peers.clear()
-    for peer in to_close:
-        await peer.close()
+    owner_peer_id = str(body.get("peer_id") or "").strip() or None
+    emergency = bool(body.get("emergency", False))
+
     manager: teleop.TeleopManager = request.app[APP_MANAGER]
-    result = await asyncio.to_thread(manager.stop, session_id)
+    try:
+        result = await asyncio.to_thread(
+            manager.stop,
+            session_id,
+            owner_peer_id=None if emergency else owner_peer_id,
+            emergency=emergency,
+        )
+    except PermissionError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=403)
+
+    if result.get("stopped"):
+        _broadcast_control_status(
+            request.app,
+            reason="emergency_stop" if emergency else "stopped",
+        )
     return web.json_response(result)
 
 
 async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
+    """Connect a WebRTC Peer for shared live video viewing + optional later control claim."""
     denied = _check_auth(request)
     if denied is not None:
         return denied
@@ -193,47 +280,22 @@ async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
     except ValueError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
+    peer_id = secrets.token_hex(8)
     manager: teleop.TeleopManager = request.app[APP_MANAGER]
-    start_body: dict[str, Any] = {
-        "arm": body.get("arm") or request.app[APP_DEFAULT_ARM],
-        "mode": body.get("mode") or "",
-        "relative_clutch": bool(body.get("relative_clutch", False)),
-    }
-    for key in ("hz", "watchdog_ms", "pos_scale"):
-        if body.get(key) is not None:
-            start_body[key] = body[key]
-    try:
-        started = await asyncio.to_thread(manager.start, start_body)
-    except PermissionError as exc:
-        return web.json_response({"ok": False, "error": str(exc)}, status=403)
-    except KeyError as exc:
-        return web.json_response({"ok": False, "error": str(exc)}, status=404)
-    except ValueError as exc:
-        return web.json_response({"ok": False, "error": str(exc)}, status=400)
-    except RuntimeError as exc:
-        return web.json_response({"ok": False, "error": str(exc)}, status=409)
-    except ConnectionError as exc:
-        return web.json_response({"ok": False, "error": str(exc)}, status=502)
-
-    session_id = str(started["session_id"])
     peers: dict[str, teleop_webrtc.WebRTCTeleopPeer] = request.app[APP_PEERS]
-
-    def _schedule_peer_close() -> None:
-        active_peer = peers.get(session_id)
-        if active_peer is not None:
-            asyncio.create_task(active_peer.close())
+    video_hubs: teleop_video.VideoHubRegistry = request.app[APP_VIDEO_HUBS]
 
     async def _forward_frame(frame_payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         try:
-            reply = await asyncio.to_thread(manager.frame, frame_payload)
+            reply = await asyncio.to_thread(manager.frame, frame_payload, peer_id=peer_id)
             if reply.get("fault") or reply.get("edge_ok") is False:
-                _schedule_peer_close()
+                # Edge fault/abort released control; notify viewers while keeping video alive.
+                if manager.active_arm_id() is None:
+                    _broadcast_control_status(request.app, reason="fault")
             return 200, reply
         except RuntimeError as exc:
-            _schedule_peer_close()
             return 409, {"ok": False, "error": str(exc)}
         except PermissionError as exc:
-            _schedule_peer_close()
             return 403, {"ok": False, "error": str(exc)}
         except KeyError as exc:
             return 404, {"ok": False, "error": str(exc)}
@@ -242,45 +304,69 @@ async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
         except ConnectionError as exc:
             return 502, {"ok": False, "error": str(exc)}
 
-    async def _on_peer_close(sid: str) -> None:
-        peers.pop(sid, None)
-        await asyncio.to_thread(manager.stop, sid)
+    async def _on_stop_control(pid: str, emergency: bool) -> None:
+        res = await asyncio.to_thread(
+            manager.stop,
+            owner_peer_id=None if emergency else pid,
+            emergency=emergency,
+        )
+        if res.get("stopped"):
+            _broadcast_control_status(
+                request.app,
+                reason="emergency_stop" if emergency else "stopped",
+            )
+
+    async def _on_peer_close(pid: str) -> None:
+        peers.pop(pid, None)
+        res = await asyncio.to_thread(manager.stop, owner_peer_id=pid)
+        if res.get("stopped"):
+            _broadcast_control_status(request.app, reason="controller_disconnected")
 
     try:
         peer, answer = await teleop_webrtc.accept_webrtc_offer(
             offer_sdp=offer_sdp,
             offer_type=offer_type,
-            session_id=session_id,
+            peer_id=peer_id,
             forward_fn=_forward_frame,
             on_close=_on_peer_close,
+            on_stop_control=_on_stop_control,
             ice_servers_raw=request.app[APP_ICE_SERVERS],
             video_source=video_spec,
+            video_hubs=video_hubs,
         )
     except ImportError:
-        await asyncio.to_thread(manager.stop, session_id)
         return web.json_response(
             {"ok": False, "error": "aiortc is not installed on the teleop server"},
             status=503,
         )
     except Exception as exc:  # noqa: BLE001
-        await asyncio.to_thread(manager.stop, session_id)
         logging.exception("WebRTC offer failed")
         return web.json_response({"ok": False, "error": f"webrtc offer failed: {exc}"}, status=500)
 
-    peers[session_id] = peer
+    if peer._closed:
+        return web.json_response({"ok": False, "error": "WebRTC peer closed during handshake"}, status=503)
+
+    peers[peer_id] = peer
+    st = manager.status()
+    sess = st.get("session") if st.get("active") else None
     return web.json_response({
         "ok": True,
         "sdp": answer["sdp"],
         "type": answer["type"],
-        "session_id": session_id,
-        "arm": started["arm"],
-        "arm_kind": started["arm_kind"],
-        "mode": started["mode"],
+        "peer_id": peer_id,
         "video": video_spec.public_summary(),
+        "active": bool(st.get("active")),
+        "active_arm": sess.get("arm") if sess else None,
+        "owner_peer_id": sess.get("owner_peer_id") if sess else None,
     })
 
 
 async def _on_shutdown(app: web.Application) -> None:
+    manager: teleop.TeleopManager = app[APP_MANAGER]
+    try:
+        await asyncio.to_thread(manager.stop)
+    except Exception:  # noqa: BLE001
+        pass
     peers: dict[str, teleop_webrtc.WebRTCTeleopPeer] = app[APP_PEERS]
     for peer in list(peers.values()):
         try:
@@ -288,6 +374,8 @@ async def _on_shutdown(app: web.Application) -> None:
         except Exception:  # noqa: BLE001
             pass
     peers.clear()
+    video_hubs: teleop_video.VideoHubRegistry = app[APP_VIDEO_HUBS]
+    await video_hubs.close_all()
 
 
 def create_app(
@@ -312,6 +400,7 @@ def create_app(
         is_execute_enabled=app[APP_EXECUTE_FN],
     )
     app[APP_PEERS] = {}
+    app[APP_VIDEO_HUBS] = teleop_video.VideoHubRegistry()
     app[APP_ICE_SERVERS] = os.environ.get("REBOT_ICE_SERVERS", "") if ice_servers is None else ice_servers
     app[APP_DEFAULT_VIDEO] = default_video_source or teleop_video.default_video_source()
 
@@ -320,6 +409,7 @@ def create_app(
     app.router.add_get("/health", handle_health)
     app.router.add_get("/teleop/ice", handle_teleop_ice)
     app.router.add_get("/teleop/status", handle_teleop_status)
+    app.router.add_post("/teleop/start", handle_teleop_start)
     app.router.add_post("/teleop/stop", handle_teleop_stop)
     app.router.add_post("/teleop/webrtc/offer", handle_teleop_webrtc_offer)
     app.on_shutdown.append(_on_shutdown)
@@ -340,7 +430,7 @@ def _build_ssl_context(cert_path: str, key_path: str) -> ssl.SSLContext | None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Standalone low-latency SO-101 teleoperation server")
     p.add_argument("--host", default=os.environ.get("REBOT_TELEOP_HOST", "0.0.0.0"))
-    p.add_argument("--port", type=int, default=int(os.environ.get("REBOT_TELEOP_PORT", "8444")))
+    p.add_argument("--port", type=int, default=int(os.environ.get("REBOT_TELEOP_PORT") or "8444"))
     p.add_argument("--cert", default=os.environ.get("REBOT_CERT", ""))
     p.add_argument("--key", default=os.environ.get("REBOT_KEY", ""))
     p.add_argument("--log-level", default=os.environ.get("REBOT_LOG_LEVEL", "INFO"))
@@ -354,6 +444,11 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)-7s %(message)s",
     )
     app = create_app()
+    if app[APP_EXECUTE_FN]() and not app[APP_TOKEN] and args.host not in ("127.0.0.1", "localhost", "::1"):
+        logging.warning(
+            "REBOT_EXECUTE=1 on non-loopback %s without REBOT_TOKEN — set REBOT_TOKEN to protect arm control on LAN/WAN",
+            args.host,
+        )
     ssl_ctx = _build_ssl_context(args.cert, args.key)
     scheme = "https" if ssl_ctx else "http"
     vid = app[APP_DEFAULT_VIDEO].public_summary()

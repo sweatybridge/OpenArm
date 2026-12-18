@@ -19,6 +19,8 @@ from typing import Any, Awaitable, Callable
 
 
 DEFAULT_STUN_URL = "stun:stun.l.google.com:19302"
+MAX_CONTROL_MSG_BYTES = 4096
+DEFAULT_HANDSHAKE_TIMEOUT_S = 15.0
 
 
 def parse_ice_servers(raw: str | None = None) -> list[dict[str, Any]]:
@@ -91,11 +93,11 @@ class LatestWinsForwarder:
 
     def __init__(
         self,
-        session_id: str,
+        peer_id: str,
         forward_fn: Callable[[dict[str, Any]], Awaitable[tuple[int, dict[str, Any]]]],
         reply_fn: Callable[[dict[str, Any]], None],
     ) -> None:
-        self.session_id = session_id
+        self.peer_id = peer_id
         self._forward_fn = forward_fn
         self._reply_fn = reply_fn
         self._pending: dict[str, Any] | None = None
@@ -116,20 +118,34 @@ class LatestWinsForwarder:
             self.coalesced_drops += 1
             cur_seq = self._pending.get("seq")
             new_seq = frame.get("seq")
-            if isinstance(cur_seq, int) and isinstance(new_seq, int) and new_seq <= cur_seq:
+            if (
+                isinstance(cur_seq, int)
+                and not isinstance(cur_seq, bool)
+                and isinstance(new_seq, int)
+                and not isinstance(new_seq, bool)
+                and new_seq <= cur_seq
+            ):
                 return
         self._pending = frame
         self._event.set()
 
     async def close(self) -> None:
         self._closed = True
+        self._pending = None
         self._event.set()
         if self._task is not None:
+            task = self._task
+            self._task = None
             try:
-                await self._task
+                await asyncio.wait_for(task, timeout=0.5)
+            except asyncio.TimeoutError:
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
             except asyncio.CancelledError:
                 pass
-            self._task = None
 
     async def _run(self) -> None:
         while not self._closed:
@@ -139,7 +155,7 @@ class LatestWinsForwarder:
                 frame = self._pending
                 self._pending = None
                 payload = dict(frame)
-                payload["session_id"] = self.session_id
+                payload.setdefault("peer_id", self.peer_id)
                 try:
                     status, reply = await self._forward_fn(payload)
                     self.forwarded += 1
@@ -147,52 +163,84 @@ class LatestWinsForwarder:
                         self._reply_fn({"ok": False, "status": status, **reply})
                     else:
                         self._reply_fn(reply)
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     logging.warning("teleop WebRTC forward failed: %s", exc)
                     self._reply_fn({"ok": False, "error": str(exc)})
 
 
 class WebRTCTeleopPeer:
-    """Host-side WebRTC peer managing unordered control + optional video DataChannels."""
+    """Host-side WebRTC peer managing unordered control + shared multi-viewer video DataChannels."""
 
     def __init__(
         self,
         pc,
-        session_id: str,
+        peer_id: str,
         forward_fn: Callable[[dict[str, Any]], Awaitable[tuple[int, dict[str, Any]]]],
         on_close: Callable[[str], Awaitable[None]],
+        *,
+        on_stop_control: Callable[[str, bool], Awaitable[None]] | None = None,
         video_source=None,
+        video_hubs=None,
+        handshake_timeout_s: float = DEFAULT_HANDSHAKE_TIMEOUT_S,
     ) -> None:
         self.pc = pc
-        self.session_id = session_id
+        self.peer_id = peer_id
         self._forward_fn = forward_fn
         self._on_close = on_close
+        self._on_stop_control = on_stop_control
         self._channel = None
         self._forwarder: LatestWinsForwarder | None = None
-        self._video_feeder = None
         self._video_source = video_source
+        self._video_hubs = video_hubs
+        self._owns_video_hubs = False
+        self._video_subscribed_source = None
         self._closed = False
         self._bg_tasks: set[asyncio.Task] = set()
+        self._handshake_timer: asyncio.TimerHandle | None = None
 
         def _spawn(coro) -> None:
             task = asyncio.create_task(coro)
             self._bg_tasks.add(task)
             task.add_done_callback(self._bg_tasks.discard)
 
+        def _cancel_handshake_timer() -> None:
+            if self._handshake_timer is not None:
+                self._handshake_timer.cancel()
+                self._handshake_timer = None
+
+        if handshake_timeout_s > 0:
+            try:
+                loop = asyncio.get_running_loop()
+                self._handshake_timer = loop.call_later(
+                    handshake_timeout_s,
+                    lambda: _spawn(self.close()) if not self._closed else None,
+                )
+            except RuntimeError:
+                pass
+
         @pc.on("datachannel")
         def _on_datachannel(channel):
             if self._closed:
                 return
-            if getattr(channel, "label", "") == "video":
+            label = getattr(channel, "label", "")
+            if label == "video":
+                _cancel_handshake_timer()
                 import teleop_video
-
-                prev_vid = self._video_feeder
-                if prev_vid is not None:
-                    _spawn(prev_vid.close())
 
                 src = self._video_source if self._video_source is not None else teleop_video.default_video_source()
                 if getattr(src, "mode", None) == "none":
                     return
+
+                if self._video_hubs is None:
+                    self._video_hubs = teleop_video.VideoHubRegistry()
+                    self._owns_video_hubs = True
+
+                prev_src = self._video_subscribed_source
+                if prev_src is not None:
+                    _spawn(self._video_hubs.unsubscribe(prev_src, self.peer_id))
+                    self._video_subscribed_source = None
 
                 def _send_video(buf: bytes) -> None:
                     if getattr(channel, "readyState", "") != "open":
@@ -203,34 +251,40 @@ class WebRTCTeleopPeer:
                         pass
 
                 try:
-                    feeder = teleop_video.VideoStreamFeeder(
-                        source=src,
-                        send_bytes=_send_video,
-                        get_buffered_amount=lambda: int(getattr(channel, "bufferedAmount", 0)),
+                    hub = self._video_hubs.subscribe(
+                        src,
+                        self.peer_id,
+                        _send_video,
+                        lambda: int(getattr(channel, "bufferedAmount", 0)),
                     )
                 except ValueError as exc:
                     logging.warning("rejected invalid teleop video source: %s", exc)
                     return
 
-                self._video_feeder = feeder
-                feeder.start()
+                if hub is not None:
+                    self._video_subscribed_source = src
 
                 @channel.on("close")
                 def _on_vid_close():
-                    if self._video_feeder is feeder:
-                        self._video_feeder = None
-                    _spawn(feeder.close())
+                    if self._video_subscribed_source == src and self._video_hubs is not None:
+                        self._video_subscribed_source = None
+                        _spawn(self._video_hubs.unsubscribe(src, self.peer_id))
 
                 return
 
+            if label != "teleop":
+                logging.debug("ignoring unexpected WebRTC DataChannel label %r", label)
+                return
+
+            _cancel_handshake_timer()
             prev_fwd = self._forwarder
             if prev_fwd is not None:
                 _spawn(prev_fwd.close())
             self._channel = channel
             forwarder = LatestWinsForwarder(
-                session_id=session_id,
+                peer_id=peer_id,
                 forward_fn=self._forward_fn,
-                reply_fn=self._send_reply,
+                reply_fn=self.send_event,
             )
             self._forwarder = forwarder
             forwarder.start()
@@ -238,16 +292,25 @@ class WebRTCTeleopPeer:
             @channel.on("message")
             def _on_message(message):
                 if isinstance(message, bytes):
+                    if len(message) > MAX_CONTROL_MSG_BYTES:
+                        self.send_event({"ok": False, "error": "control message too large"})
+                        return
                     message = message.decode("utf-8", errors="replace")
+                elif isinstance(message, str) and len(message) > MAX_CONTROL_MSG_BYTES:
+                    self.send_event({"ok": False, "error": "control message too large"})
+                    return
                 try:
                     frame = json.loads(message)
                 except json.JSONDecodeError:
-                    self._send_reply({"ok": False, "error": "invalid JSON frame"})
+                    self.send_event({"ok": False, "error": "invalid JSON frame"})
                     return
                 if not isinstance(frame, dict):
                     return
                 if frame.get("type") == "stop":
-                    _spawn(self.close())
+                    if self._on_stop_control is not None:
+                        _spawn(self._on_stop_control(self.peer_id, bool(frame.get("emergency", False))))
+                    else:
+                        _spawn(self.close())
                     return
                 forwarder.submit(frame)
 
@@ -260,7 +323,7 @@ class WebRTCTeleopPeer:
             if pc.connectionState in ("failed", "closed", "disconnected"):
                 _spawn(self.close())
 
-    def _send_reply(self, payload: dict[str, Any]) -> None:
+    def send_event(self, payload: dict[str, Any]) -> None:
         ch = self._channel
         if ch is not None and getattr(ch, "readyState", "") == "open":
             try:
@@ -272,36 +335,66 @@ class WebRTCTeleopPeer:
         if self._closed:
             return
         self._closed = True
-        if self._video_feeder is not None:
-            feeder = self._video_feeder
-            self._video_feeder = None
-            await feeder.close()
+        if self._handshake_timer is not None:
+            self._handshake_timer.cancel()
+            self._handshake_timer = None
         if self._forwarder is not None:
-            await self._forwarder.close()
+            self._forwarder._closed = True
+            self._forwarder._pending = None
+        # Release any robot control lease FIRST so teardown is never delayed by FFmpeg or HTTP.
+        try:
+            await self._on_close(self.peer_id)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("teleop WebRTC on_close failed: %s", exc)
+        if self._video_subscribed_source is not None and self._video_hubs is not None:
+            src = self._video_subscribed_source
+            self._video_subscribed_source = None
+            try:
+                await self._video_hubs.unsubscribe(src, self.peer_id)
+            except Exception:  # noqa: BLE001
+                pass
+        if self._owns_video_hubs and self._video_hubs is not None:
+            try:
+                await self._video_hubs.close_all()
+            except Exception:  # noqa: BLE001
+                pass
+        if self._forwarder is not None:
+            fwd = self._forwarder
+            self._forwarder = None
+            await fwd.close()
         try:
             await self.pc.close()
         except Exception:  # noqa: BLE001
             pass
-        try:
-            await self._on_close(self.session_id)
-        except Exception as exc:  # noqa: BLE001
-            logging.warning("teleop WebRTC on_close failed: %s", exc)
 
 
 async def accept_webrtc_offer(
     offer_sdp: str,
     offer_type: str,
-    session_id: str,
+    peer_id: str,
     forward_fn: Callable[[dict[str, Any]], Awaitable[tuple[int, dict[str, Any]]]],
     on_close: Callable[[str], Awaitable[None]],
+    *,
+    on_stop_control: Callable[[str, bool], Awaitable[None]] | None = None,
     ice_servers_raw: str | None = None,
     video_source=None,
+    video_hubs=None,
+    handshake_timeout_s: float = DEFAULT_HANDSHAKE_TIMEOUT_S,
 ) -> tuple[WebRTCTeleopPeer, dict[str, str]]:
     """Create host `RTCPeerConnection`, accept offer, gather ICE, and return `(peer, answer)`."""
     from aiortc import RTCPeerConnection, RTCSessionDescription
 
     pc = RTCPeerConnection(configuration=build_rtc_configuration(ice_servers_raw))
-    peer = WebRTCTeleopPeer(pc, session_id, forward_fn, on_close, video_source=video_source)
+    peer = WebRTCTeleopPeer(
+        pc,
+        peer_id,
+        forward_fn,
+        on_close,
+        on_stop_control=on_stop_control,
+        video_source=video_source,
+        video_hubs=video_hubs,
+        handshake_timeout_s=handshake_timeout_s,
+    )
     try:
         await pc.setRemoteDescription(RTCSessionDescription(sdp=offer_sdp, type=offer_type))
         answer = await pc.createAnswer()
@@ -309,9 +402,13 @@ async def accept_webrtc_offer(
         await wait_for_ice_gathering(pc)
     except Exception:
         peer._closed = True
-        if peer._video_feeder is not None:
-            await peer._video_feeder.close()
-            peer._video_feeder = None
+        if peer._handshake_timer is not None:
+            peer._handshake_timer.cancel()
+            peer._handshake_timer = None
+        if peer._video_subscribed_source is not None and peer._video_hubs is not None:
+            src = peer._video_subscribed_source
+            peer._video_subscribed_source = None
+            await peer._video_hubs.unsubscribe(src, peer.peer_id)
         try:
             await pc.close()
         except Exception:  # noqa: BLE001

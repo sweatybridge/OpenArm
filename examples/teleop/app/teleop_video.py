@@ -154,6 +154,11 @@ def validate_video_source_url(raw: str | None) -> str | None:
     return text
 
 
+def _env_int(name: str, default: int, minimum: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    return max(minimum, int(raw) if raw else default)
+
+
 def _usb_spec_from_env() -> VideoSourceSpec:
     backend = resolve_capture_backend(os.environ.get("REBOT_USB_BACKEND", "auto"))
     device = os.environ.get("REBOT_USB_DEVICE", "").strip() or default_capture_device(backend)
@@ -161,10 +166,10 @@ def _usb_spec_from_env() -> VideoSourceSpec:
         mode="usb",
         backend=backend,
         usb_device=device,
-        width=max(160, int(os.environ.get("REBOT_USB_WIDTH", "1280"))),
-        height=max(120, int(os.environ.get("REBOT_USB_HEIGHT", "720"))),
-        fps=max(5, int(os.environ.get("REBOT_USB_FPS", "60"))),
-        bitrate_kbps=max(100, int(os.environ.get("REBOT_USB_BITRATE_KBPS", "2500"))),
+        width=_env_int("REBOT_USB_WIDTH", 1280, 160),
+        height=_env_int("REBOT_USB_HEIGHT", 720, 120),
+        fps=_env_int("REBOT_USB_FPS", 60, 5),
+        bitrate_kbps=_env_int("REBOT_USB_BITRATE_KBPS", 2500, 100),
         input_format=os.environ.get("REBOT_USB_FORMAT", "mjpeg").strip() or "mjpeg",
         encoder=os.environ.get("REBOT_USB_ENCODER", "libx264").strip() or "libx264",
     )
@@ -251,10 +256,11 @@ def _is_first_slice_of_picture(nal_bytes: bytes, sc_len: int) -> bool:
 class AnnexBSplitter:
     """Incrementally splits an H.264 Annex-B byte stream into complete Access Units.
 
-    Caches the latest SPS and PPS NALUs and prepends them to keyframes (and to the
-    first emitted frame after reset) so a late-joining browser WebCodecs VideoDecoder
-    can configure and decode immediately. Properly groups multi-slice frames emitted
-    by `x264 --sliced-threads` and keeps leading SEI NALUs attached to their picture.
+    Caches the latest SPS and PPS NALUs and prepends them whenever the encoder emits
+    config headers (e.g. `x264 repeat-headers=1` intra-refresh cycles) or keyframes,
+    so late-joining or recovering WebCodecs decoders can configure immediately.
+    Properly groups multi-slice frames emitted by `x264 --sliced-threads` and keeps
+    leading SEI NALUs attached to their picture.
     """
 
     def __init__(self) -> None:
@@ -264,6 +270,14 @@ class AnnexBSplitter:
         self._pending_nals: list[tuple[int, bytes]] = []
         self._has_vcl = False
         self._need_config = True
+
+    @property
+    def sps(self) -> bytes | None:
+        return self._sps
+
+    @property
+    def pps(self) -> bytes | None:
+        return self._pps
 
     def feed(self, data: bytes) -> list[AccessUnit]:
         if data:
@@ -311,8 +325,10 @@ class AnnexBSplitter:
                 self._emit_pending(out)
             if nal_type == NAL_SPS:
                 self._sps = nal_bytes
+                self._need_config = True
             elif nal_type == NAL_PPS:
                 self._pps = nal_bytes
+                self._need_config = True
             return
         if nal_type == NAL_SEI:
             if self._has_vcl:
@@ -498,47 +514,141 @@ def build_annexb_cmd(source: VideoSourceSpec) -> list[str]:
     raise ValueError(f"cannot build ffmpeg command for video mode {source.mode!r}")
 
 
-class VideoStreamFeeder:
-    """Reads Annex-B H.264 frames from FFmpeg (direct USB or RTSP) and sends chunks onto a WebRTC DataChannel."""
+@dataclass
+class _VideoSubscriber:
+    sub_id: str
+    send_bytes: Callable[[bytes], None]
+    get_buffered_amount: Callable[[], int]
+    needs_config: bool = True
 
-    def __init__(
-        self,
-        source: VideoSourceSpec | str,
-        send_bytes: Callable[[bytes], None],
-        get_buffered_amount: Callable[[], int],
-    ) -> None:
+
+class VideoHub:
+    """Single-capture, multi-viewer H.264 Annex-B broadcaster for WebRTC DataChannels.
+
+    Starts ONE FFmpeg process (direct USB camera or RTSP pull) when the first viewer
+    subscribes, fans out already-encoded chunks to every connected viewer with per-viewer
+    backpressure dropping and cached SPS/PPS priming for late joiners, and shuts FFmpeg
+    down automatically when the last viewer unsubscribes.
+    """
+
+    def __init__(self, source: VideoSourceSpec | str) -> None:
         spec = source if isinstance(source, VideoSourceSpec) else resolve_video_source(source)
         if spec.mode == "rtsp":
             validate_video_source_url(spec.rtsp_url)
         self.source = spec
-        self._send_bytes = send_bytes
-        self._get_buffered_amount = get_buffered_amount
+        self._subscribers: dict[str, _VideoSubscriber] = {}
         self._proc: asyncio.subprocess.Process | None = None
         self._task: asyncio.Task | None = None
-        self._closed = False
+        self._stderr_task: asyncio.Task | None = None
+        self._stderr_tail = bytearray()
+        self._stopping = False
         self.frames_sent = 0
         self.frames_dropped_backpressure = 0
 
-    def start(self) -> None:
+    @property
+    def subscriber_count(self) -> int:
+        return len(self._subscribers)
+
+    def subscribe(
+        self,
+        sub_id: str,
+        send_bytes: Callable[[bytes], None],
+        get_buffered_amount: Callable[[], int],
+    ) -> None:
         if self.source.mode == "none":
             return
-        if self._task is None:
+        self._subscribers[sub_id] = _VideoSubscriber(
+            sub_id=sub_id,
+            send_bytes=send_bytes,
+            get_buffered_amount=get_buffered_amount,
+            needs_config=True,
+        )
+        if self._task is None or self._task.done():
+            self._stopping = False
             self._task = asyncio.create_task(self._run())
 
+    async def unsubscribe(self, sub_id: str) -> None:
+        self._subscribers.pop(sub_id, None)
+        if not self._subscribers:
+            await self._stop_process()
+
     async def close(self) -> None:
-        self._closed = True
+        self._subscribers.clear()
+        await self._stop_process()
+
+    async def _stop_process(self) -> None:
+        self._stopping = True
         if self._proc is not None and self._proc.returncode is None:
             try:
                 self._proc.terminate()
             except ProcessLookupError:
                 pass
         if self._task is not None:
-            self._task.cancel()
+            task = self._task
+            self._task = None
+            task.cancel()
             try:
-                await self._task
+                await task
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
-            self._task = None
+
+    def _broadcast_au(
+        self,
+        frame_id: int,
+        au: AccessUnit,
+        ts_us: int,
+        sps: bytes | None,
+        pps: bytes | None,
+    ) -> None:
+        subs = list(self._subscribers.values())
+        if not subs:
+            return
+        normal_pkts: list[bytes] | None = None
+        primed_pkts: list[bytes] | None = None
+        sent_any = False
+        for sub in subs:
+            is_config_frame = au.is_key or au.has_config
+            if sub.get_buffered_amount() > MAX_BUFFERED_AMOUNT and not is_config_frame:
+                self.frames_dropped_backpressure += 1
+                sub.needs_config = True
+                continue
+            if sub.needs_config:
+                if au.has_config:
+                    if normal_pkts is None:
+                        normal_pkts = chunk_access_unit(frame_id, au, ts_us)
+                    pkts = normal_pkts
+                    sub.needs_config = False
+                elif sps and pps:
+                    if primed_pkts is None:
+                        primed_au = AccessUnit(data=sps + pps + au.data, is_key=au.is_key, has_config=True)
+                        primed_pkts = chunk_access_unit(frame_id, primed_au, ts_us)
+                    pkts = primed_pkts
+                    sub.needs_config = False
+                else:
+                    continue
+            else:
+                if normal_pkts is None:
+                    normal_pkts = chunk_access_unit(frame_id, au, ts_us)
+                pkts = normal_pkts
+            for pkt in pkts:
+                sub.send_bytes(pkt)
+            sent_any = True
+        if sent_any:
+            self.frames_sent += 1
+
+    async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
+        try:
+            while True:
+                chunk = await stream.read(2048)
+                if not chunk:
+                    break
+                self._stderr_tail.extend(chunk)
+                if len(self._stderr_tail) > 4096:
+                    del self._stderr_tail[:-4096]
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
 
     async def _run(self) -> None:
         if self.source.mode == "usb" and self.source.resolved_backend() == "v4l2":
@@ -551,48 +661,105 @@ class VideoStreamFeeder:
                 return
 
         cmd = build_annexb_cmd(self.source)
+        self._stderr_tail.clear()
         try:
             self._proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
             )
         except FileNotFoundError:
             logging.warning("ffmpeg not installed; WebCodecs DataChannel video stream disabled")
             return
 
+        assert self._proc.stdout is not None
+        if self._proc.stderr is not None:
+            self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc.stderr))
+
         splitter = AnnexBSplitter()
         frame_id = 0
         t0 = time.monotonic()
-        assert self._proc.stdout is not None
         try:
-            while not self._closed:
+            while not self._stopping and self._subscribers:
                 raw = await self._proc.stdout.read(8192)
                 if not raw:
                     break
                 for au in splitter.feed(raw):
                     frame_id += 1
-                    if self._get_buffered_amount() > MAX_BUFFERED_AMOUNT and not (au.is_key or au.has_config):
-                        self.frames_dropped_backpressure += 1
-                        continue
                     ts_us = int((time.monotonic() - t0) * 1_000_000)
-                    for pkt in chunk_access_unit(frame_id, au, ts_us):
-                        self._send_bytes(pkt)
-                    self.frames_sent += 1
+                    self._broadcast_au(frame_id, au, ts_us, splitter.sps, splitter.pps)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
-            logging.warning("WebCodecs video feeder stopped: %s", exc)
+            logging.warning("WebCodecs video hub stopped: %s", exc)
         finally:
-            if self._proc is not None and self._proc.returncode is None:
-                try:
-                    self._proc.terminate()
-                except ProcessLookupError:
-                    pass
-                try:
-                    await asyncio.wait_for(self._proc.wait(), timeout=2.0)
-                except asyncio.TimeoutError:
+            rc: int | None = None
+            if self._proc is not None:
+                if self._proc.returncode is None:
                     try:
-                        self._proc.kill()
+                        self._proc.terminate()
                     except ProcessLookupError:
                         pass
+                    try:
+                        rc = await asyncio.wait_for(self._proc.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        try:
+                            self._proc.kill()
+                            rc = await asyncio.wait_for(self._proc.wait(), timeout=1.0)
+                        except (ProcessLookupError, asyncio.TimeoutError):
+                            pass
+                else:
+                    rc = self._proc.returncode
+                self._proc = None
+            if self._stderr_task is not None:
+                st = self._stderr_task
+                self._stderr_task = None
+                try:
+                    await asyncio.wait_for(st, timeout=0.5)
+                except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
+                    st.cancel()
+            if not self._stopping and rc not in (None, 0):
+                detail = self._stderr_tail.decode("utf-8", errors="replace").strip()
+                logging.warning(
+                    "ffmpeg (%s) exited with code %s%s",
+                    self.source.public_summary()["detail"] or self.source.mode,
+                    rc,
+                    f": {detail[-400:]}" if detail else "",
+                )
+
+
+class VideoHubRegistry:
+    """Shares one `VideoHub` per unique `VideoSourceSpec` across all connected peers."""
+
+    def __init__(self) -> None:
+        self._hubs: dict[VideoSourceSpec, VideoHub] = {}
+
+    def subscribe(
+        self,
+        source: VideoSourceSpec,
+        sub_id: str,
+        send_bytes: Callable[[bytes], None],
+        get_buffered_amount: Callable[[], int],
+    ) -> VideoHub | None:
+        if source.mode == "none":
+            return None
+        hub = self._hubs.get(source)
+        if hub is None:
+            hub = VideoHub(source)
+            self._hubs[source] = hub
+        hub.subscribe(sub_id, send_bytes, get_buffered_amount)
+        return hub
+
+    async def unsubscribe(self, source: VideoSourceSpec, sub_id: str) -> None:
+        hub = self._hubs.get(source)
+        if hub is None:
+            return
+        await hub.unsubscribe(sub_id)
+        if hub.subscriber_count == 0 and self._hubs.get(source) is hub:
+            self._hubs.pop(source, None)
+
+    async def close_all(self) -> None:
+        hubs = list(self._hubs.values())
+        self._hubs.clear()
+        for hub in hubs:
+            await hub.close()

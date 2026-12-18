@@ -4472,6 +4472,8 @@ const TELEOP_GLITCH_RAD: f64 = 0.25;
 #[derive(Debug, Clone)]
 struct TeleopSlot {
     active: bool,
+    stop_requested: bool,
+    emergency_stop: bool,
     ids: Vec<u8>,
     hz: u64,
     watchdog_ms: u64,
@@ -4490,6 +4492,8 @@ impl Default for TeleopSlot {
     fn default() -> Self {
         Self {
             active: false,
+            stop_requested: false,
+            emergency_stop: false,
             ids: Vec::new(),
             hz: DEFAULT_TELEOP_HZ,
             watchdog_ms: DEFAULT_TELEOP_WATCHDOG_MS,
@@ -4534,8 +4538,6 @@ fn resolve_teleop_gains(
     args: &ServeArgs,
     ids: &[u8],
     models: &[Model],
-    kp_override: Option<f64>,
-    kd_override: Option<f64>,
 ) -> Result<(Vec<f64>, Vec<f64>)> {
     let (kp_base, kp_overrides) = parse_gain_spec(&args.kp_spec, 50.0, MAX_KP, "kp")?;
     let (kd_base, kd_overrides) = parse_gain_spec(&args.kd_spec, 3.0, MAX_KD, "kd")?;
@@ -4543,10 +4545,8 @@ fn resolve_teleop_gains(
     let mut kd = Vec::with_capacity(ids.len());
     for (idx, &id) in ids.iter().enumerate() {
         let model = models[idx];
-        let raw_kp = kp_override
-            .unwrap_or_else(|| *kp_overrides.get(&id).unwrap_or(&kp_base));
-        let raw_kd = kd_override
-            .unwrap_or_else(|| *kd_overrides.get(&id).unwrap_or(&kd_base));
+        let raw_kp = *kp_overrides.get(&id).unwrap_or(&kp_base);
+        let raw_kd = *kd_overrides.get(&id).unwrap_or(&kd_base);
         kp.push(raw_kp.clamp(0.0, model.kp));
         kd.push(raw_kd.clamp(0.0, model.kd));
     }
@@ -4563,8 +4563,7 @@ fn run_teleop_loop<T: Transport>(
     can_watchdog_ms: u32,
     tx_pace_us: u64,
     slot: &Arc<Mutex<TeleopSlot>>,
-    stop_flag: &AtomicBool,
-    wake: &Arc<(Mutex<bool>, Condvar)>,
+    wake: &Arc<Condvar>,
     ready_tx: Option<mpsc::SyncSender<Result<Vec<f64>>>>,
 ) -> Result<()> {
     let (hz, watchdog_ms, max_step_rad) = {
@@ -4591,6 +4590,15 @@ fn run_teleop_loop<T: Transport>(
     let q_seed = arm.start.clone();
     {
         let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if s.stop_requested {
+            drop(s);
+            arm.stop_telemetry();
+            let _ = arm.disable_owned();
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(Err(Error::new("teleop aborted during startup")));
+            }
+            return Ok(());
+        }
         s.ids = ids.clone();
         s.q_cmd = q_seed.clone();
         s.q_target = q_seed.clone();
@@ -4609,13 +4617,14 @@ fn run_teleop_loop<T: Transport>(
     let period = Duration::from_secs_f64(1.0 / hz as f64);
     let idle_abort = Duration::from_millis(watchdog_ms) + Duration::from_secs(TELEOP_IDLE_ABORT_S);
     let mut prev_meas = q_seed;
+    let mut pending_jump: Vec<Option<f64>> = vec![None; ids.len()];
     let mut had_fault = false;
 
-    while !stop_flag.load(Ordering::SeqCst) {
+    loop {
         let tick_start = Instant::now();
         let (q_next, tau_ff) = {
             let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if !s.active {
+            if !s.active || s.stop_requested {
                 break;
             }
             let elapsed = s.last_rx.elapsed();
@@ -4656,9 +4665,20 @@ fn run_teleop_loop<T: Transport>(
                 let mut q_meas = prev_meas.clone();
                 for (idx, st) in states.iter().enumerate() {
                     if let Some(st) = st {
-                        // Single-tick encoder glitch rejection (|dq| > 0.25 rad)
+                        // Two-sample glitch filter: ignore isolated 1-tick spikes > 0.25 rad
+                        // without permanently latching stale feedback if real motion exceeded 0.25 rad.
                         if (st.position - prev_meas[idx]).abs() <= TELEOP_GLITCH_RAD {
                             q_meas[idx] = st.position;
+                            pending_jump[idx] = None;
+                        } else if let Some(prev_jump) = pending_jump[idx] {
+                            if (st.position - prev_jump).abs() <= TELEOP_GLITCH_RAD {
+                                q_meas[idx] = st.position;
+                                pending_jump[idx] = None;
+                            } else {
+                                pending_jump[idx] = Some(st.position);
+                            }
+                        } else {
+                            pending_jump[idx] = Some(st.position);
                         }
                     }
                 }
@@ -4676,20 +4696,23 @@ fn run_teleop_loop<T: Transport>(
         }
 
         if let Some(rem) = period.checked_sub(tick_start.elapsed()) {
-            let (lock, cvar) = &**wake;
-            let stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !*stopped && !stop_flag.load(Ordering::SeqCst) {
-                let _ = cvar.wait_timeout(stopped, rem);
+            let s = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if s.active && !s.stop_requested {
+                let _ = wake.wait_timeout(s, rem);
             }
         }
     }
 
-    if had_fault {
-        // Immediate torque cut on motor fault so a faulting actuator is never ramped.
+    let emergency = slot.lock().unwrap_or_else(|e| e.into_inner()).emergency_stop;
+    if had_fault || emergency {
+        // Immediate torque cut on motor fault or explicit E-Stop.
         arm.stop_telemetry();
         let _ = arm.disable_owned();
     } else {
-        // Gentle return home (braking velocity, tapering tau_ff -> 0, holding gripper) before disable.
+        // Gentle return home holding the current gripper jaw angle (so grasped objects aren't dropped).
+        if let Some(g) = arm.ids.iter().position(|id| *id == GRIPPER_ID) {
+            arm.start[g] = arm.last[g];
+        }
         arm.hold_gripper_on_shutdown = true;
         let _ = arm.shut_down(false, false);
         arm.stop_telemetry();
@@ -4712,8 +4735,7 @@ struct ServerState {
     child_pidfd: AtomicI32,
     pidfd_lock: Mutex<()>,
     teleop: Arc<Mutex<TeleopSlot>>,
-    teleop_stop: Arc<AtomicBool>,
-    teleop_wake: Arc<(Mutex<bool>, Condvar)>,
+    teleop_wake: Arc<Condvar>,
     teleop_thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
@@ -4776,8 +4798,7 @@ fn serve(mut args: ServeArgs) -> Result<i32> {
         child_pidfd: AtomicI32::new(-1),
         pidfd_lock: Mutex::new(()),
         teleop: Arc::new(Mutex::new(TeleopSlot::default())),
-        teleop_stop: Arc::new(AtomicBool::new(false)),
-        teleop_wake: Arc::new((Mutex::new(false), Condvar::new())),
+        teleop_wake: Arc::new(Condvar::new()),
         teleop_thread: Mutex::new(None),
     });
 
@@ -5042,10 +5063,10 @@ fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
             }
         }
         ("POST", "/play") => handle_play(state, request),
-        ("POST", "/stop") => stop(state),
+        ("POST", "/stop") => stop_with_mode(state, true),
         ("POST", "/teleop/start") => handle_teleop_start(state, request),
         ("POST", "/teleop/setpoint") => handle_teleop_setpoint(state, request),
-        ("POST", "/teleop/stop") => handle_teleop_stop(state),
+        ("POST", "/teleop/stop") => handle_teleop_stop(state, request),
         ("GET", "/play")
         | ("POST", "/pose")
         | ("GET", "/stop")
@@ -5106,9 +5127,7 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
         .filter(|v| v.is_finite())
         .unwrap_or(DEFAULT_TELEOP_MAX_STEP_RAD)
         .clamp(0.005, 0.25);
-    let kp_override = parsed.get("kp").and_then(|v| v.as_f64()).filter(|v| v.is_finite());
-    let kd_override = parsed.get("kd").and_then(|v| v.as_f64()).filter(|v| v.is_finite());
-    let (kp, kd) = match resolve_teleop_gains(&state.args, &ids, &models, kp_override, kd_override) {
+    let (kp, kd) = match resolve_teleop_gains(&state.args, &ids, &models) {
         Ok(gains) => gains,
         Err(err) => return (500, serde_json::json!({ "ok": false, "error": err.0 })),
     };
@@ -5128,15 +5147,12 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
     if let Some(prev) = state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = prev.join();
     }
-    state.teleop_stop.store(false, Ordering::SeqCst);
-    {
-        let mut stopped = state.teleop_wake.0.lock().unwrap_or_else(|e| e.into_inner());
-        *stopped = false;
-    }
     {
         let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
         *s = TeleopSlot {
             active: false,
+            stop_requested: false,
+            emergency_stop: false,
             ids: ids.clone(),
             hz,
             watchdog_ms,
@@ -5154,7 +5170,6 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
     let can_watchdog_ms = state.args.can_watchdog_ms;
     let tx_pace_us = state.args.tx_pace_us;
     let playing = Arc::clone(&state.playing);
-    let stop_flag = Arc::clone(&state.teleop_stop);
     let wake = Arc::clone(&state.teleop_wake);
     let slot = Arc::clone(&state.teleop);
     let handle = thread::spawn(move || {
@@ -5168,7 +5183,6 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
                 can_watchdog_ms,
                 tx_pace_us,
                 &slot,
-                &stop_flag,
                 &wake,
                 Some(ready_tx.clone()),
             )
@@ -5202,11 +5216,12 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
             }))
         }
         Err(_) => {
-            state.teleop_stop.store(true, Ordering::SeqCst);
             {
-                let mut stopped = state.teleop_wake.0.lock().unwrap_or_else(|e| e.into_inner());
-                *stopped = true;
-                state.teleop_wake.1.notify_all();
+                let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
+                s.active = false;
+                s.stop_requested = true;
+                s.emergency_stop = true;
+                state.teleop_wake.notify_all();
             }
             *state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
             (503, serde_json::json!({
@@ -5330,8 +5345,12 @@ fn handle_teleop_setpoint(state: &ServerState, request: &Request) -> (u16, serde
     }))
 }
 
-fn handle_teleop_stop(state: &ServerState) -> (u16, serde_json::Value) {
-    stop(state)
+fn handle_teleop_stop(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
+    let emergency = serde_json::from_slice::<serde_json::Value>(&request.body)
+        .ok()
+        .and_then(|v| v.get("emergency").and_then(|e| e.as_bool()))
+        .unwrap_or(false);
+    stop_with_mode(state, emergency)
 }
 
 fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
@@ -5678,7 +5697,7 @@ fn same_arm_cmd(a: Option<&serde_json::Value>, b: Option<&serde_json::Value>) ->
     a.iter().zip(b.iter()).take(6).all(|(x, y)| x == y)
 }
 
-fn stop(state: &ServerState) -> (u16, serde_json::Value) {
+fn stop_with_mode(state: &ServerState, emergency: bool) -> (u16, serde_json::Value) {
     if !state.args.allow_execute {
         return (403, serde_json::json!({
             "ok": false,
@@ -5691,14 +5710,11 @@ fn stop(state: &ServerState) -> (u16, serde_json::Value) {
         let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
         let active = s.active;
         s.active = false;
+        s.stop_requested = true;
+        s.emergency_stop |= emergency;
+        state.teleop_wake.notify_all();
         active
     };
-    state.teleop_stop.store(true, Ordering::SeqCst);
-    {
-        let mut stopped = state.teleop_wake.0.lock().unwrap_or_else(|e| e.into_inner());
-        *stopped = true;
-        state.teleop_wake.1.notify_all();
-    }
     let joined_teleop = {
         let handle = state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(h) = handle {
@@ -7484,8 +7500,7 @@ mod tests {
             child_pidfd: AtomicI32::new(-1),
             pidfd_lock: Mutex::new(()),
             teleop: Arc::new(Mutex::new(TeleopSlot::default())),
-            teleop_stop: Arc::new(AtomicBool::new(false)),
-            teleop_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            teleop_wake: Arc::new(Condvar::new()),
             teleop_thread: Mutex::new(None),
         }
     }
@@ -8597,12 +8612,10 @@ mod tests {
             max_step_rad: 0.05,
             ..TeleopSlot::default()
         }));
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let wake = Arc::new(Condvar::new());
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
 
         let slot_t = Arc::clone(&slot);
-        let stop_t = Arc::clone(&stop_flag);
         let wake_t = Arc::clone(&wake);
         let handle = thread::spawn(move || {
             let mock = MockBus::new(&[(1, 0.25), (2, 1.0)]);
@@ -8615,7 +8628,6 @@ mod tests {
                 0,
                 0,
                 &slot_t,
-                &stop_t,
                 &wake_t,
                 Some(ready_tx),
             )
@@ -8644,12 +8656,12 @@ mod tests {
             assert!(s.q_cmd[0] < 1.0, "slew clamp must prevent instant jump");
         }
 
-        // Stop cleanly via stop_flag + condvar
-        stop_flag.store(true, Ordering::SeqCst);
+        // Stop cleanly via TeleopSlot + condvar (gentle return home)
         {
-            let mut stopped = wake.0.lock().unwrap();
-            *stopped = true;
-            wake.1.notify_all();
+            let mut s = slot.lock().unwrap();
+            s.active = false;
+            s.stop_requested = true;
+            wake.notify_all();
         }
         handle.join().unwrap();
         let s = slot.lock().unwrap();
@@ -8665,12 +8677,10 @@ mod tests {
             max_step_rad: 0.05,
             ..TeleopSlot::default()
         }));
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let wake = Arc::new(Condvar::new());
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
 
         let slot_t = Arc::clone(&slot);
-        let stop_t = Arc::clone(&stop_flag);
         let wake_t = Arc::clone(&wake);
         let handle = thread::spawn(move || {
             let mock = MockBus::new(&[(1, 0.0)]).faults_after(1, 2);
@@ -8683,7 +8693,6 @@ mod tests {
                 0,
                 0,
                 &slot_t,
-                &stop_t,
                 &wake_t,
                 Some(ready_tx),
             );

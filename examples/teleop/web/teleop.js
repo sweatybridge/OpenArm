@@ -149,17 +149,21 @@
     return q;
   }
 
+  const MAX_CONSECUTIVE_READ_ERRORS = 10;
+
   class WebSerialFeetechBus {
-    constructor(port, { baudRate = 1000000, ids = DEFAULT_IDS, calibration = null } = {}) {
+    constructor(port, { baudRate = 1000000, ids = DEFAULT_IDS } = {}) {
       this.port = port;
       this.baudRate = baudRate;
       this.ids = ids.slice();
-      this.calibration = calibration;
+      this.calibration = null;
       this._writer = null;
       this._reader = null;
       this._pendingRead = null;
       this._rxBuf = new Uint8Array(0);
       this._closed = false;
+      this._onDisconnect = null;
+      this._disconnectHandler = null;
     }
 
     static isSupported() {
@@ -184,16 +188,25 @@
       return bus;
     }
 
+    setDisconnectListener(fn) {
+      this._onDisconnect = typeof fn === "function" ? fn : null;
+    }
+
     async open() {
       await this.port.open({ baudRate: this.baudRate });
       this._writer = this.port.writable.getWriter();
       this._reader = this.port.readable.getReader();
       this._pendingRead = null;
+      if (typeof this.port.addEventListener === "function") {
+        this._disconnectHandler = () => {
+          this._closed = true;
+          if (this._onDisconnect) this._onDisconnect();
+        };
+        this.port.addEventListener("disconnect", this._disconnectHandler);
+      }
       try {
         await this.disableTorque();
-        if (!this.calibration) {
-          this.calibration = await this.readCalibrationFromEeprom();
-        }
+        this.calibration = await this.readCalibrationFromEeprom();
       } catch (err) {
         await this.close();
         throw err;
@@ -202,6 +215,14 @@
 
     async close() {
       this._closed = true;
+      if (this._disconnectHandler && typeof this.port.removeEventListener === "function") {
+        try {
+          this.port.removeEventListener("disconnect", this._disconnectHandler);
+        } catch {
+          // ignore
+        }
+      }
+      this._disconnectHandler = null;
       try {
         if (this._reader) {
           await this._reader.cancel();
@@ -228,7 +249,7 @@
     }
 
     async _write(bytes) {
-      if (!this._writer) throw new Error("serial port is not open");
+      if (!this._writer || this._closed) throw new Error("serial port is not open");
       await this._writer.write(bytes);
     }
 
@@ -281,6 +302,26 @@
       return collected;
     }
 
+    async _syncReadWithFallback(addr, count, syncTimeoutMs, singleTimeoutMs) {
+      const byId = {};
+      const validIds = new Set(this.ids);
+      const ingest = (packets) => {
+        for (const pkt of packets) {
+          if (validIds.has(pkt.id) && pkt.error === 0 && pkt.params.length >= count) {
+            byId[pkt.id] = pkt.params;
+          }
+        }
+      };
+      await this._write(buildSyncReadPacket(addr, count, this.ids));
+      ingest(await this._readPackets(this.ids.length, syncTimeoutMs));
+      for (const id of this.ids) {
+        if (byId[id] !== undefined) continue;
+        await this._write(buildReadPacket(id, addr, count));
+        ingest(await this._readPackets(1, singleTimeoutMs));
+      }
+      return byId;
+    }
+
     async disableTorque() {
       for (const id of this.ids) {
         await this._write(buildWritePacket(id, ADDR_TORQUE_ENABLE, [0]));
@@ -293,38 +334,12 @@
     /**
      * Read and verify calibrated `[min_position_limit, max_position_limit]` from
      * every leader servo's STS3215 EEPROM (addrs 9..12). Rejects uncalibrated arms
-     * (missing reply, factory-default `0..4095`, invalid bounds, or span < 100 ticks)
-     * so warped leader kinematics can never drive a follower arm.
+     * (missing reply, hardware error flag, factory-default `0..4095`, invalid bounds,
+     * or span < 100 ticks) so warped leader kinematics can never drive a follower arm.
      */
     async readCalibrationFromEeprom() {
-      const limitsById = {};
-      const validIds = new Set(this.ids);
-      await this._write(buildSyncReadPacket(ADDR_MIN_POSITION_LIMIT, 4, this.ids));
-      const replies = await this._readPackets(this.ids.length, 30);
-      for (const pkt of replies) {
-        if (validIds.has(pkt.id) && pkt.params.length >= 4) {
-          limitsById[pkt.id] = {
-            range_min: pkt.params[0] | (pkt.params[1] << 8),
-            range_max: pkt.params[2] | (pkt.params[3] << 8),
-          };
-        }
-      }
-      // Fallback per-servo read for any ID missed in the sync burst.
-      for (const id of this.ids) {
-        if (limitsById[id] !== undefined) continue;
-        await this._write(buildReadPacket(id, ADDR_MIN_POSITION_LIMIT, 4));
-        const single = await this._readPackets(1, 20);
-        for (const pkt of single) {
-          if (validIds.has(pkt.id) && pkt.params.length >= 4) {
-            limitsById[pkt.id] = {
-              range_min: pkt.params[0] | (pkt.params[1] << 8),
-              range_max: pkt.params[2] | (pkt.params[3] << 8),
-            };
-          }
-        }
-      }
-
-      const missing = this.ids.filter((id) => limitsById[id] === undefined);
+      const paramsById = await this._syncReadWithFallback(ADDR_MIN_POSITION_LIMIT, 4, 30, 20);
+      const missing = this.ids.filter((id) => paramsById[id] === undefined);
       if (missing.length > 0) {
         throw new Error(`missing EEPROM calibration reply from leader servo ID(s): ${missing.join(", ")}`);
       }
@@ -333,7 +348,9 @@
       const cal = {};
       for (let i = 0; i < this.ids.length; i += 1) {
         const id = this.ids[i];
-        const { range_min: rMin, range_max: rMax } = limitsById[id];
+        const p = paramsById[id];
+        const rMin = p[0] | (p[1] << 8);
+        const rMax = p[2] | (p[3] << 8);
         const ok =
           rMin >= 0 &&
           rMax < STS_RESOLUTION &&
@@ -357,24 +374,14 @@
     }
 
     async readTicks() {
+      const paramsById = await this._syncReadWithFallback(ADDR_PRESENT_POSITION, 2, 16, 10);
       const ticks = {};
-      const validIds = new Set(this.ids);
-      await this._write(buildSyncReadPacket(ADDR_PRESENT_POSITION, 2, this.ids));
-      const replies = await this._readPackets(this.ids.length, 16);
-      for (const pkt of replies) {
-        if (validIds.has(pkt.id) && pkt.params.length >= 2) {
-          ticks[pkt.id] = pkt.params[0] | (pkt.params[1] << 8);
-        }
-      }
-      // Fallback per-servo read for any ID missed in the sync burst.
       for (const id of this.ids) {
-        if (ticks[id] !== undefined) continue;
-        await this._write(buildReadPacket(id, ADDR_PRESENT_POSITION, 2));
-        const single = await this._readPackets(1, 10);
-        for (const pkt of single) {
-          if (validIds.has(pkt.id) && pkt.params.length >= 2) {
-            ticks[pkt.id] = pkt.params[0] | (pkt.params[1] << 8);
-          }
+        const p = paramsById[id];
+        if (!p) continue;
+        const raw = p[0] | (p[1] << 8);
+        if (raw >= 0 && raw < STS_RESOLUTION) {
+          ticks[id] = raw;
         }
       }
       return ticks;
@@ -408,19 +415,19 @@
     return fallback;
   }
 
+  /**
+   * Connect a browser WebRTC Peer to the standalone teleop server.
+   * Multiple clients can connect simultaneously to watch the shared live camera
+   * stream, then claim exclusive robot control via `peer.claimControl({ arm })`.
+   */
   async function connectWebRTCTeleop({
-    arm = "b601",
-    mode = "",
-    hz = 50,
-    watchdogMs = 250,
-    posScale = 1.2,
-    relativeClutch = false,
     token = "",
     iceServers = null,
     videoCanvas = null,
     videoSource = "",
     onVideoFrame = null,
     onTelemetry = () => {},
+    onControlStatus = () => {},
     onClose = () => {},
   } = {}) {
     const resolvedIce = Array.isArray(iceServers) && iceServers.length > 0
@@ -474,7 +481,12 @@
 
     channel.onmessage = (ev) => {
       try {
-        onTelemetry(JSON.parse(ev.data));
+        const msg = JSON.parse(ev.data);
+        if (msg && msg.type === "control_status") {
+          onControlStatus(msg);
+        } else {
+          onTelemetry(msg);
+        }
       } catch {
         // ignore malformed telemetry
       }
@@ -510,12 +522,6 @@
         body: JSON.stringify({
           sdp: pc.localDescription.sdp,
           type: pc.localDescription.type,
-          arm,
-          mode,
-          hz,
-          watchdog_ms: watchdogMs,
-          pos_scale: posScale,
-          relative_clutch: relativeClutch,
           video_source: videoSource,
         }),
       });
@@ -551,23 +557,82 @@
         }
       };
 
+      const peerId = answer.peer_id || "";
       let seq = 0;
+
+      const authHeaders = () => {
+        const h = { "Content-Type": "application/json" };
+        if (token) h["X-Rebot-Token"] = token;
+        return h;
+      };
+
       return {
         transport: "webrtc",
-        sessionId: answer.session_id,
-        arm: answer.arm,
-        mode: answer.mode,
-        sendPose(q, clutch = true) {
+        peerId,
+        video: answer.video || null,
+        active: Boolean(answer.active),
+        activeArm: answer.active_arm || null,
+        ownerPeerId: answer.owner_peer_id || null,
+        isOpen() {
+          return !closed && channel.readyState === "open";
+        },
+        async claimControl({ arm = "b601", hz = 50, watchdogMs = 250, posScale = 1.2, relativeClutch = false } = {}) {
+          const r = await fetch("/teleop/start", {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify({
+              peer_id: peerId,
+              arm,
+              hz,
+              watchdog_ms: watchdogMs,
+              pos_scale: posScale,
+              relative_clutch: relativeClutch,
+            }),
+          });
+          const doc = await r.json().catch(() => ({}));
+          if (!r.ok || !doc.ok) {
+            throw new Error(doc.error || `failed to claim control (${r.status})`);
+          }
+          return {
+            sessionId: doc.session_id,
+            arm: doc.arm,
+            armKind: doc.arm_kind,
+            mode: doc.mode,
+            initialQ: doc.initial_q,
+          };
+        },
+        async releaseControl({ sessionId = "", emergency = false } = {}) {
+          if (channel.readyState === "open") {
+            try {
+              channel.send(JSON.stringify({ type: "stop", emergency: Boolean(emergency) }));
+            } catch {
+              // ignore UDP send failure; HTTP stop below is reliable
+            }
+          }
+          const payload = emergency
+            ? { emergency: true }
+            : { peer_id: peerId, ...(sessionId ? { session_id: sessionId } : {}) };
+          try {
+            await fetch("/teleop/stop", {
+              method: "POST",
+              headers: authHeaders(),
+              body: JSON.stringify(payload),
+              keepalive: true,
+            });
+          } catch {
+            // ignore network error during teardown
+          }
+        },
+        sendPose(q, clutch = true, sessionId = "") {
           if (channel.readyState !== "open") return false;
           seq += 1;
-          channel.send(JSON.stringify({ seq, t_ms: Date.now(), q, clutch }));
+          const msg = { seq, t_ms: Date.now(), q, clutch };
+          if (sessionId) msg.session_id = sessionId;
+          channel.send(JSON.stringify(msg));
           return true;
         },
         stop() {
           closed = true;
-          if (channel.readyState === "open") {
-            channel.send(JSON.stringify({ type: "stop" }));
-          }
           closeVideo();
           pc.close();
         },
@@ -585,57 +650,53 @@
   }
 
   /**
-   * High-level browser teleop loop:
-   * 1. Opens the USB-connected SO-101 leader via Web Serial (disabling torque and
-   *    auto-reading motor 6's calibrated gripper limits from STS3215 EEPROM)
-   * 2. Connects an unordered WebRTC DataChannel
-   * 3. Streams 50 Hz joint radians while `getClutch()` returns true
+   * Claim exclusive robot control on an existing WebRTC Peer using a local
+   * USB-connected SO-101 leader arm (disabling torque and verifying 6-servo
+   * EEPROM calibration on connect). Releasing control keeps the peer's live
+   * video stream running so any viewer can take over next.
    */
-  async function startWebSerialTeleop({
+  async function startLeaderControl({
+    peer,
     arm = "b601",
-    mode = "",
     hz = 50,
     baudRate = 1000000,
-    calibration = null,
-    token = "",
-    videoCanvas = null,
-    videoSource = "",
-    onVideoFrame = null,
     getClutch = () => true,
-    onTelemetry = () => {},
     onError = () => {},
     onStop = () => {},
   } = {}) {
-    const bus = await WebSerialFeetechBus.requestAndOpen({ baudRate, calibration });
+    if (!peer || !peer.isOpen()) {
+      throw new Error("WebRTC peer is not connected");
+    }
+    const bus = await WebSerialFeetechBus.requestAndOpen({ baudRate });
     let running = true;
-    let link = null;
+    let sessionId = "";
+    let claimed = null;
 
-    async function stop() {
+    async function stop({ emergency = false, notifyServer = true } = {}) {
       if (!running) return;
       running = false;
-      try {
-        if (link) link.stop();
-      } catch {
-        // ignore
-      }
+      bus.setDisconnectListener(null);
+      const releasePromise = notifyServer
+        ? peer.releaseControl({ sessionId, emergency })
+        : Promise.resolve();
       await bus.close();
+      await releasePromise;
       onStop();
     }
 
+    bus.setDisconnectListener(() => {
+      if (running) {
+        onError(new Error("SO-101 leader USB cable disconnected"));
+        stop({ emergency: false, notifyServer: true });
+      }
+    });
+
     try {
-      link = await connectWebRTCTeleop({
-        arm,
-        mode,
-        hz,
-        token,
-        videoCanvas,
-        videoSource,
-        onVideoFrame,
-        onTelemetry,
-        onClose: () => stop(),
-      });
+      claimed = await peer.claimControl({ arm, hz });
+      sessionId = claimed.sessionId;
     } catch (err) {
       running = false;
+      bus.setDisconnectListener(null);
       await bus.close();
       throw err;
     }
@@ -643,31 +704,101 @@
     const periodMs = Math.max(10, Math.round(1000 / Math.max(10, Math.min(100, hz))));
 
     (async () => {
+      let consecutiveErrors = 0;
       while (running) {
         const t0 = performance.now();
         try {
           const q = await bus.readRadians();
-          if (!running || !link.sendPose(q, Boolean(getClutch()))) {
+          consecutiveErrors = 0;
+          if (!running || !peer.sendPose(q, Boolean(getClutch()), sessionId)) {
             break;
           }
         } catch (err) {
-          if (running) onError(err);
+          if (!running) break;
+          consecutiveErrors += 1;
+          const fatal =
+            bus._closed ||
+            (err && (err.name === "NetworkError" || err.name === "InvalidStateError"));
+          if (fatal || consecutiveErrors >= MAX_CONSECUTIVE_READ_ERRORS) {
+            onError(err);
+            break;
+          }
         }
         const rem = periodMs - (performance.now() - t0);
         if (rem > 1 && running) {
           await new Promise((r) => setTimeout(r, rem));
         }
       }
-      await stop();
+      await stop({ emergency: false, notifyServer: true });
     })();
 
     return {
-      transport: link.transport,
-      sessionId: link.sessionId,
-      arm: link.arm,
-      mode: link.mode,
+      sessionId: claimed.sessionId,
+      arm: claimed.arm,
+      mode: claimed.mode,
       calibration: bus.calibration,
       stop,
+    };
+  }
+
+  /**
+   * Convenience one-shot helper: connects a WebRTC peer and immediately claims
+   * leader control (closing the peer when control stops).
+   */
+  async function startWebSerialTeleop({
+    arm = "b601",
+    hz = 50,
+    baudRate = 1000000,
+    token = "",
+    videoCanvas = null,
+    videoSource = "",
+    onVideoFrame = null,
+    getClutch = () => true,
+    onTelemetry = () => {},
+    onControlStatus = () => {},
+    onError = () => {},
+    onStop = () => {},
+  } = {}) {
+    let control = null;
+    const peer = await connectWebRTCTeleop({
+      token,
+      videoCanvas,
+      videoSource,
+      onVideoFrame,
+      onTelemetry,
+      onControlStatus,
+      onClose: () => {
+        if (control) control.stop({ notifyServer: false });
+      },
+    });
+    try {
+      control = await startLeaderControl({
+        peer,
+        arm,
+        hz,
+        baudRate,
+        getClutch,
+        onError,
+        onStop: () => {
+          peer.stop();
+          onStop();
+        },
+      });
+    } catch (err) {
+      peer.stop();
+      throw err;
+    }
+    return {
+      transport: peer.transport,
+      peerId: peer.peerId,
+      sessionId: control.sessionId,
+      arm: control.arm,
+      mode: control.mode,
+      calibration: control.calibration,
+      async stop(opts) {
+        await control.stop(opts);
+        peer.stop();
+      },
     };
   }
 
@@ -685,6 +816,7 @@
     ticksToRadians,
     WebSerialFeetechBus,
     connectWebRTCTeleop,
+    startLeaderControl,
     startWebSerialTeleop,
   };
 });
