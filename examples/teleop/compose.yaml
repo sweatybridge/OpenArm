@@ -1,0 +1,63 @@
+# Standalone low-latency teleoperation stack (Web Serial + WebRTC DataChannel + WebCodecs).
+# Zero Postgres, zero MediaMTX, zero OpenCV, zero Pinocchio.
+#
+# Quickstart:
+#   cp .env.example .env
+#   docker compose up -d --build
+#
+# With a Linux host USB UVC camera passed directly to FFmpeg (lowest latency):
+#   docker compose -f compose.yaml -f compose.usb.yaml up -d --build
+name: rebot-teleop
+
+services:
+  teleop:
+    build:
+      context: ../..
+      dockerfile: examples/teleop/Dockerfile
+    image: rebot-teleop:local
+    restart: unless-stopped
+    # On Linux, uncomment `network_mode: host` if you want direct LAN UDP ICE
+    # without configuring a TURN server or port forwarding.
+    ports:
+      - "${REBOT_TELEOP_PORT:-8444}:8444"
+    environment:
+      REBOT_TELEOP_HOST: "0.0.0.0"
+      REBOT_TELEOP_PORT: "8444"
+      REBOT_CERT: ${REBOT_CERT:-}
+      REBOT_KEY: ${REBOT_KEY:-}
+      REBOT_TOKEN: ${REBOT_TOKEN:-}
+      REBOT_EXECUTE: ${REBOT_EXECUTE:-0}
+      # Follower edge daemons (`examples/edge-rust` and `examples/so101-edge`).
+      REBOT_EDGE_URL: ${REBOT_EDGE_URL:-http://raspberrypi:8081}
+      REBOT_EDGE_TOKEN: ${REBOT_EDGE_TOKEN:-}
+      SO101_EDGE_URL: ${SO101_EDGE_URL:-}
+      SO101_EDGE_TOKEN: ${SO101_EDGE_TOKEN:-}
+      SO101_BASE_POSE: ${SO101_BASE_POSE:-}
+      REBOT_ARMS_JSON: ${REBOT_ARMS_JSON:-}
+      # WebRTC ICE servers (STUN/TURN JSON or comma-separated URLs).
+      REBOT_ICE_SERVERS: ${REBOT_ICE_SERVERS:-}
+      # Video ingest: `usb` (default, direct V4L2 -> Annex-B stdout -> WebRTC DC),
+      # `rtsp` (uses REBOT_TELEOP_VIDEO_URL), or `none`.
+      REBOT_VIDEO_MODE: ${REBOT_VIDEO_MODE:-usb}
+      REBOT_TELEOP_VIDEO_URL: ${REBOT_TELEOP_VIDEO_URL:-}
+      REBOT_USB_DEVICE: ${REBOT_USB_DEVICE:-/dev/video0}
+      REBOT_USB_WIDTH: ${REBOT_USB_WIDTH:-1280}
+      REBOT_USB_HEIGHT: ${REBOT_USB_HEIGHT:-720}
+      REBOT_USB_FPS: ${REBOT_USB_FPS:-60}
+      REBOT_USB_BITRATE_KBPS: ${REBOT_USB_BITRATE_KBPS:-2500}
+      REBOT_USB_FORMAT: ${REBOT_USB_FORMAT:-mjpeg}
+      REBOT_USB_ENCODER: ${REBOT_USB_ENCODER:-libx264}
+    volumes:
+      # Mount app/web for instant edits without rebuild; optional TLS certs in config/tls/.
+      - ./app:/app/app:ro
+      - ./web:/app/web:ro
+      - ../host/app/rebot_ik.py:/app/app/rebot_ik.py:ro
+      - ../host/app/so101_ik.py:/app/app/so101_ik.py:ro
+      - ../host/app/multi_arm.py:/app/app/multi_arm.py:ro
+      - ./config:/app/config:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8444/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s

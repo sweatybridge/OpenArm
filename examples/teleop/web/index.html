@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>reBot Teleop</title>
+<style>
+  :root {
+    --bg: #0c0f14;
+    --panel: #151a22;
+    --border: #263040;
+    --text: #e6edf5;
+    --muted: #8b9bb0;
+    --accent: #38bdf8;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --bad: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 14px/1.4 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  .shell {
+    display: grid; grid-template-rows: auto 1fr auto; height: 100%;
+  }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    padding: 10px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  header h1 {
+    font-size: 15px; font-weight: 600; margin: 0 8px 0 0; letter-spacing: 0.02em;
+  }
+  .spacer { flex: 1; }
+  button, select, input {
+    font: inherit; color: var(--text); background: #1d2430;
+    border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px;
+  }
+  button { cursor: pointer; font-weight: 500; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.primary { background: #0e4a6b; border-color: #1e73a3; }
+  button.on { background: #14532d; border-color: #22c55e; color: #dcfce7; }
+  button.danger { background: #5c1616; border-color: #ef4444; color: #fee2e2; }
+  label.inline { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; }
+  main {
+    position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center;
+    background: #06080c;
+  }
+  #videoCanvas {
+    width: 100%; height: 100%; object-fit: contain; display: block;
+  }
+  #placeholder {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 8px;
+    color: var(--muted); text-align: center; padding: 24px; pointer-events: none;
+  }
+  #placeholder[hidden] { display: none; }
+  .hud {
+    position: absolute; top: 12px; left: 12px; display: flex; flex-wrap: wrap; gap: 8px;
+    pointer-events: none;
+  }
+  .pill {
+    background: rgba(12, 15, 20, 0.78); border: 1px solid var(--border);
+    border-radius: 999px; padding: 4px 10px; font-size: 12px; color: var(--text);
+    backdrop-filter: blur(6px);
+  }
+  .pill.ok { border-color: var(--ok); color: #bbf7d0; }
+  .pill.warn { border-color: var(--warn); color: #fef3c7; }
+  .pill.bad { border-color: var(--bad); color: #fecaca; }
+  footer {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 14px;
+    padding: 8px 14px; background: var(--panel); border-top: 1px solid var(--border);
+    font-size: 12px; color: var(--muted);
+  }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <h1>reBot Teleop</h1>
+    <label class="inline">Arm
+      <select id="armSelect" title="Follower arm target">
+        <option value="so101">so101</option>
+        <option value="b601">b601</option>
+      </select>
+    </label>
+    <button id="connectBtn" class="primary">Connect Leader</button>
+    <button id="clutchBtn" hidden title="Hold Spacebar or click to engage clutch">Clutch: off</button>
+    <button id="videoBtn" class="on" title="Stream H.264 Annex-B over WebRTC DataChannel into WebCodecs canvas">Video: ON</button>
+    <button id="estopBtn" class="danger" title="Stop teleop immediately (Esc)">E-Stop</button>
+    <div class="spacer"></div>
+    <label class="inline" id="tokenWrap" hidden>Token
+      <input id="tokenInput" type="password" placeholder="REBOT_TOKEN" size="16" autocomplete="off">
+    </label>
+    <span id="statusBanner" class="pill">idle</span>
+  </header>
+
+  <main>
+    <canvas id="videoCanvas" hidden></canvas>
+    <div id="placeholder">
+      <div style="font-size:16px;color:var(--text)">Direct Web Serial + WebRTC Teleoperation</div>
+      <div>Plug in an SO-101 leader over USB, pick a follower arm, and click <b>Connect Leader</b>.</div>
+      <div>Hold <b>Space</b> (or click <b>Clutch</b>) to move &middot; Press <b>Esc</b> for E-Stop.</div>
+    </div>
+    <div class="hud">
+      <span id="hudState" class="pill mono">state: idle</span>
+      <span id="hudVideo" class="pill mono">video: waiting</span>
+      <span id="hudSeq" class="pill mono">seq: 0</span>
+    </div>
+  </main>
+
+  <footer>
+    <span id="footerServer" class="mono">server: checking...</span>
+    <span id="footerJoints" class="mono">q_cmd: --</span>
+  </footer>
+</div>
+
+<script src="/webcodecs-player.js"></script>
+<script src="/teleop.js"></script>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const armSelect = $("armSelect");
+  const connectBtn = $("connectBtn");
+  const clutchBtn = $("clutchBtn");
+  const videoBtn = $("videoBtn");
+  const estopBtn = $("estopBtn");
+  const tokenWrap = $("tokenWrap");
+  const tokenInput = $("tokenInput");
+  const statusBanner = $("statusBanner");
+  const videoCanvas = $("videoCanvas");
+  const placeholder = $("placeholder");
+  const hudState = $("hudState");
+  const hudVideo = $("hudVideo");
+  const hudSeq = $("hudSeq");
+  const footerServer = $("footerServer");
+  const footerJoints = $("footerJoints");
+
+  const TOKEN_KEY = "rebot.teleop.token";
+  try {
+    tokenInput.value = sessionStorage.getItem(TOKEN_KEY) || "";
+  } catch {}
+  tokenInput.addEventListener("input", () => {
+    try { sessionStorage.setItem(TOKEN_KEY, tokenInput.value); } catch {}
+  });
+
+  let activeSession = null;
+  let connecting = false;
+  let clutchEngaged = false;
+  let sessionGen = 0;
+  const webCodecsSupported = Boolean(window.RebotWebCodecsPlayer && window.RebotWebCodecsPlayer.isSupported());
+  let useVideo = webCodecsSupported;
+  let videoFrames = 0;
+  let fpsFrames = 0;
+  let fpsLastT = performance.now();
+  let lastDims = "";
+
+  function setStatus(text, cls = "") {
+    statusBanner.textContent = text;
+    statusBanner.className = "pill" + (cls ? " " + cls : "");
+  }
+
+  function renderControls() {
+    const busy = connecting || Boolean(activeSession);
+    armSelect.disabled = busy;
+    connectBtn.disabled = connecting;
+    connectBtn.classList.toggle("on", Boolean(activeSession));
+    connectBtn.textContent = connecting
+      ? "Connecting..."
+      : (activeSession ? `Disconnect (${activeSession.arm})` : "Connect Leader");
+    clutchBtn.hidden = !activeSession;
+    clutchBtn.classList.toggle("on", clutchEngaged);
+    clutchBtn.textContent = clutchEngaged ? "Clutch: ON" : "Clutch: off";
+    videoBtn.hidden = !webCodecsSupported;
+    videoBtn.disabled = busy;
+    videoBtn.classList.toggle("on", useVideo);
+    videoBtn.textContent = useVideo ? "Video: ON" : "Video: off";
+  }
+
+  function releaseClutch() {
+    if (!clutchEngaged) return;
+    clutchEngaged = false;
+    renderControls();
+  }
+
+  function resetVideoUI() {
+    videoCanvas.hidden = true;
+    placeholder.hidden = false;
+    videoFrames = 0;
+    fpsFrames = 0;
+    lastDims = "";
+    hudVideo.textContent = useVideo ? "video: idle" : "video: off";
+  }
+
+  async function stopSession() {
+    sessionGen += 1;
+    clutchEngaged = false;
+    const s = activeSession;
+    activeSession = null;
+    resetVideoUI();
+    hudState.textContent = "state: idle";
+    setStatus("stopped");
+    renderControls();
+    if (s) {
+      await s.stop();
+    } else {
+      // Also hit server E-Stop in case an orphan lease exists.
+      const headers = { "Content-Type": "application/json" };
+      if (tokenInput.value.trim()) headers["X-Rebot-Token"] = tokenInput.value.trim();
+      fetch("/teleop/stop", { method: "POST", headers, body: "{}" }).catch(() => {});
+    }
+  }
+
+  if (!window.RebotTeleop || !window.RebotTeleop.WebSerialFeetechBus.isSupported()) {
+    connectBtn.title = "Web Serial requires Chrome or Edge over HTTPS or localhost";
+    setStatus("Web Serial unsupported in this browser", "warn");
+  }
+
+  videoBtn.addEventListener("click", () => {
+    if (connecting || activeSession) return;
+    useVideo = !useVideo;
+    resetVideoUI();
+    renderControls();
+  });
+
+  clutchBtn.addEventListener("click", () => {
+    if (!activeSession) return;
+    clutchEngaged = !clutchEngaged;
+    renderControls();
+  });
+
+  estopBtn.addEventListener("click", () => {
+    stopSession();
+  });
+
+  connectBtn.addEventListener("click", async () => {
+    if (connecting) return;
+    if (activeSession) {
+      await stopSession();
+      return;
+    }
+    const myGen = ++sessionGen;
+    connecting = true;
+    videoFrames = 0;
+    fpsFrames = 0;
+    fpsLastT = performance.now();
+    setStatus("connecting...", "warn");
+    renderControls();
+    try {
+      activeSession = await window.RebotTeleop.startWebSerialTeleop({
+        arm: armSelect.value,
+        hz: 50,
+        token: tokenInput.value.trim(),
+        videoCanvas: useVideo ? videoCanvas : null,
+        videoSource: useVideo ? "" : "none",
+        onVideoFrame: (w, h) => {
+          if (myGen !== sessionGen || (!activeSession && !connecting)) return;
+          if (videoCanvas.hidden) {
+            videoCanvas.hidden = false;
+            placeholder.hidden = true;
+          }
+          videoFrames += 1;
+          fpsFrames += 1;
+          lastDims = `${w}x${h}`;
+          const now = performance.now();
+          if (now - fpsLastT >= 500) {
+            const fps = (fpsFrames * 1000) / (now - fpsLastT);
+            hudVideo.textContent = `video: ${lastDims} @ ${fps.toFixed(1)} fps`;
+            fpsFrames = 0;
+            fpsLastT = now;
+          }
+        },
+        getClutch: () => clutchEngaged,
+        onTelemetry: (t) => {
+          if (!activeSession || myGen !== sessionGen) return;
+          const st = t.state || (t.ok ? "ok" : (t.error || "err"));
+          hudState.textContent = `state: ${st}`;
+          hudState.className = "pill mono " + (st === "tracking" ? "ok" : (t.ok ? "warn" : "bad"));
+          if (typeof t.seq === "number") hudSeq.textContent = `seq: ${t.seq}`;
+          if (Array.isArray(t.q_cmd)) {
+            footerJoints.textContent = "q_cmd: [" + t.q_cmd.map((v) => Number(v).toFixed(3)).join(", ") + "]";
+          }
+        },
+        onError: (err) => {
+          console.warn("leader serial error:", err);
+        },
+        onStop: () => {
+          if (myGen !== sessionGen) return;
+          sessionGen += 1;
+          activeSession = null;
+          clutchEngaged = false;
+          resetVideoUI();
+          hudState.textContent = "state: idle";
+          setStatus("disconnected");
+          renderControls();
+        },
+      });
+      setStatus(`connected (${activeSession.arm} · ${activeSession.mode})`, "ok");
+    } catch (err) {
+      sessionGen += 1;
+      activeSession = null;
+      resetVideoUI();
+      setStatus("error: " + (err && err.message ? err.message : err), "bad");
+    } finally {
+      connecting = false;
+      renderControls();
+    }
+  });
+
+  window.addEventListener("keydown", (ev) => {
+    const tag = (ev.target && ev.target.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (ev.code === "Escape") {
+      ev.preventDefault();
+      stopSession();
+    } else if (ev.code === "Space" && activeSession && !ev.repeat) {
+      ev.preventDefault();
+      clutchEngaged = true;
+      renderControls();
+    }
+  });
+  window.addEventListener("keyup", (ev) => {
+    if (ev.code === "Space") releaseClutch();
+  });
+  window.addEventListener("blur", releaseClutch);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") releaseClutch();
+  });
+  window.addEventListener("pagehide", () => {
+    if (activeSession) stopSession();
+  });
+
+  async function pollHealth() {
+    try {
+      const r = await fetch("/health", { cache: "no-store" });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const h = await r.json();
+      tokenWrap.hidden = !h.auth_required;
+      if (Array.isArray(h.arms) && h.arms.length > 0 && !activeSession && !connecting) {
+        const cur = armSelect.value;
+        armSelect.innerHTML = "";
+        for (const a of h.arms) {
+          const opt = document.createElement("option");
+          opt.value = a.id;
+          opt.textContent = `${a.id} (${a.kind})`;
+          armSelect.appendChild(opt);
+        }
+        if (h.arms.some((a) => a.id === cur)) armSelect.value = cur;
+      }
+      const vidSummary = h.video ? `${h.video.mode}${h.video.detail ? " " + h.video.detail : ""}` : "none";
+      footerServer.textContent = `server: v${h.version || "?"} · execute=${h.execute ? "ON" : "OFF"} · video=${vidSummary}`;
+      if (!h.execute && !activeSession) {
+        setStatus("REBOT_EXECUTE=0 (dry)", "warn");
+      }
+    } catch (err) {
+      footerServer.textContent = "server: unreachable";
+    }
+  }
+
+  renderControls();
+  resetVideoUI();
+  pollHealth();
+  setInterval(pollHealth, 5000);
+})();
+</script>
+</body>
+</html>

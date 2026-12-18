@@ -333,6 +333,9 @@
     relativeClutch = false,
     token = "",
     iceServers = null,
+    videoCanvas = null,
+    videoSource = "",
+    onVideoFrame = null,
     onTelemetry = () => {},
     onClose = () => {},
   } = {}) {
@@ -345,10 +348,43 @@
       maxRetransmits: 0,
     });
 
+    const wcApi = typeof globalThis !== "undefined"
+      ? globalThis.RebotWebCodecsPlayer
+      : (typeof window !== "undefined" ? window.RebotWebCodecsPlayer : null);
+    let videoPlayer = null;
+    if (videoCanvas && wcApi && wcApi.isSupported()) {
+      videoPlayer = new wcApi.WebCodecsCanvasPlayer(videoCanvas, {
+        onFrame: onVideoFrame,
+      });
+      const videoChannel = pc.createDataChannel("video", {
+        ordered: false,
+        maxRetransmits: 0,
+      });
+      videoChannel.binaryType = "arraybuffer";
+      videoChannel.onmessage = (ev) => {
+        if (videoPlayer && ev.data instanceof ArrayBuffer) {
+          videoPlayer.feedPacket(new Uint8Array(ev.data));
+        }
+      };
+    }
+
+    const closeVideo = () => {
+      if (videoPlayer) {
+        const vp = videoPlayer;
+        videoPlayer = null;
+        try {
+          vp.close();
+        } catch {
+          // ignore close error
+        }
+      }
+    };
+
     let closed = false;
     const fireClose = () => {
       if (closed) return;
       closed = true;
+      closeVideo();
       onClose();
     };
 
@@ -396,6 +432,7 @@
           watchdog_ms: watchdogMs,
           pos_scale: posScale,
           relative_clutch: relativeClutch,
+          video_source: videoSource,
         }),
       });
       const answer = await resp.json().catch(() => ({}));
@@ -447,11 +484,13 @@
           if (channel.readyState === "open") {
             channel.send(JSON.stringify({ type: "stop" }));
           }
+          closeVideo();
           pc.close();
         },
       };
     } catch (err) {
       closed = true;
+      closeVideo();
       try {
         pc.close();
       } catch {
@@ -474,6 +513,9 @@
     baudRate = 1000000,
     calibration = null,
     token = "",
+    videoCanvas = null,
+    videoSource = "",
+    onVideoFrame = null,
     getClutch = () => true,
     onTelemetry = () => {},
     onError = () => {},
@@ -501,6 +543,9 @@
         mode,
         hz,
         token,
+        videoCanvas,
+        videoSource,
+        onVideoFrame,
         onTelemetry,
         onClose: () => stop(),
       });

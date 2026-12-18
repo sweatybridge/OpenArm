@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Raw H.264 Annex-B splitter and MTU-safe binary DataChannel feeder for WebCodecs.
+
+Supports two zero-MediaMTX / low-latency video ingest modes:
+1. Direct host USB UVC camera (`mode="usb"`, default): spawns FFmpeg reading V4L2
+   straight to raw H.264 Annex-B stdout (`intra-refresh=1`, `sliced-threads=1`,
+   single-frame VBV) and pipes Access Units directly into the WebRTC DataChannel.
+2. Optional RTSP fallback (`mode="rtsp"`): pulls an existing `rtsp://` or `rtsps://`
+   stream into Annex-B stdout with `-fflags +nobuffer+discardcorrupt -flags low_delay`.
+
+Binary packet layout (13-byte big-endian header + payload):
+  byte  0     : flags (bit 0 = keyframe/IDR, bit 1 = contains SPS/PPS)
+  bytes 1..5  : u32 frame_id (monotonic)
+  bytes 5..7  : u16 chunk_idx (0 .. chunk_count - 1)
+  bytes 7..9  : u16 chunk_count
+  bytes 9..13 : u32 ts_us (relative timestamp in microseconds, wraps at 2^32)
+  bytes 13..  : Annex-B slice bytes (<= 15360 bytes per SCTP message)
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import struct
+import time
+import urllib.parse
+from dataclasses import dataclass
+from typing import Callable
+
+import usb_camera_stream
+
+HEADER_STRUCT = struct.Struct(">BIHHI")
+HEADER_BYTES = HEADER_STRUCT.size  # 13 bytes
+DEFAULT_MAX_CHUNK_BYTES = 15360  # safe under 16 KiB cross-browser WebRTC DataChannel limit
+MAX_BUFFERED_AMOUNT = 65536  # drop frames if SCTP send buffer exceeds 64 KiB
+MAX_SPLITTER_BUFFER_BYTES = 4 * 1024 * 1024  # cap buffered Annex-B bytes on corrupt input
+
+FLAG_KEYFRAME = 1 << 0
+FLAG_HAS_CONFIG = 1 << 1
+
+NAL_SLICE = 1
+NAL_IDR = 5
+NAL_SEI = 6
+NAL_SPS = 7
+NAL_PPS = 8
+NAL_AUD = 9
+
+
+@dataclass(frozen=True)
+class AccessUnit:
+    data: bytes
+    is_key: bool
+    has_config: bool
+
+
+@dataclass(frozen=True)
+class VideoSourceSpec:
+    """Resolved video ingest configuration for a teleop session."""
+
+    mode: str = "usb"  # "usb" | "rtsp" | "none"
+    rtsp_url: str = ""
+    usb_device: str = "/dev/video0"
+    width: int = 1280
+    height: int = 720
+    fps: int = 60
+    bitrate_kbps: int = 2500
+    input_format: str = "mjpeg"
+    encoder: str = "libx264"
+
+    def public_summary(self) -> dict[str, str]:
+        if self.mode == "none":
+            return {"mode": "none", "detail": ""}
+        if self.mode == "rtsp":
+            parsed = urllib.parse.urlsplit(self.rtsp_url)
+            host = parsed.hostname or ""
+            path = parsed.path or ""
+            return {"mode": "rtsp", "detail": f"{host}{path}"}
+        return {
+            "mode": "usb",
+            "detail": f"{self.usb_device} {self.width}x{self.height}@{self.fps}",
+        }
+
+
+def validate_video_source_url(raw: str | None) -> str | None:
+    """Validate an optional RTSP/RTSPS video source URL before passing it to FFmpeg.
+
+    Rejects non-RTSP schemes (file://, http://, local paths), whitespace/control
+    characters, and leading hyphens so untrusted request bodies cannot trigger
+    arbitrary file reads, SSRF, or FFmpeg argument injection.
+    """
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.startswith("-") or any(c.isspace() or ord(c) < 0x20 for c in text):
+        raise ValueError("video_source must be a valid rtsp:// or rtsps:// URL without whitespace")
+    parsed = urllib.parse.urlsplit(text)
+    if parsed.scheme.lower() not in ("rtsp", "rtsps") or not parsed.netloc:
+        raise ValueError("video_source must use the rtsp:// or rtsps:// scheme with a host")
+    return text
+
+
+def _usb_spec_from_env() -> VideoSourceSpec:
+    return VideoSourceSpec(
+        mode="usb",
+        usb_device=os.environ.get("REBOT_USB_DEVICE", "/dev/video0").strip() or "/dev/video0",
+        width=max(160, int(os.environ.get("REBOT_USB_WIDTH", "1280"))),
+        height=max(120, int(os.environ.get("REBOT_USB_HEIGHT", "720"))),
+        fps=max(5, int(os.environ.get("REBOT_USB_FPS", "60"))),
+        bitrate_kbps=max(100, int(os.environ.get("REBOT_USB_BITRATE_KBPS", "2500"))),
+        input_format=os.environ.get("REBOT_USB_FORMAT", "mjpeg").strip() or "mjpeg",
+        encoder=os.environ.get("REBOT_USB_ENCODER", "libx264").strip() or "libx264",
+    )
+
+
+def default_video_source() -> VideoSourceSpec:
+    """Resolve the server's default video ingest mode from environment variables."""
+    env_url = os.environ.get("REBOT_TELEOP_VIDEO_URL", "").strip()
+    mode = os.environ.get("REBOT_VIDEO_MODE", "").strip().lower()
+    if not mode:
+        mode = "rtsp" if env_url else "usb"
+    if mode in ("none", "off", "disabled"):
+        return VideoSourceSpec(mode="none")
+    if mode == "rtsp":
+        validated = validate_video_source_url(env_url)
+        if not validated:
+            raise ValueError("REBOT_VIDEO_MODE=rtsp requires a valid rtsp:// REBOT_TELEOP_VIDEO_URL")
+        return VideoSourceSpec(mode="rtsp", rtsp_url=validated)
+    if mode == "usb":
+        return _usb_spec_from_env()
+    raise ValueError(f"unsupported REBOT_VIDEO_MODE={mode!r} (expected usb, rtsp, or none)")
+
+
+def resolve_video_source(
+    raw: str | None,
+    *,
+    default: VideoSourceSpec | None = None,
+) -> VideoSourceSpec:
+    """Resolve a client-supplied `video_source` field safely against server policy.
+
+    Clients may request:
+    - empty / omitted -> server default
+    - `"none"` / `"off"` -> disable video for this session
+    - `"usb"` -> server-configured USB camera (never an arbitrary client path)
+    - `"rtsp://..."` / `"rtsps://..."` -> validated RTSP URL
+    """
+    base = default if default is not None else default_video_source()
+    if raw is None:
+        return base
+    text = str(raw).strip()
+    if not text:
+        return base
+    low = text.lower()
+    if low in ("none", "off"):
+        return VideoSourceSpec(mode="none")
+    if low == "usb":
+        return _usb_spec_from_env() if base.mode != "usb" else base
+    validated = validate_video_source_url(text)
+    assert validated is not None
+    return VideoSourceSpec(mode="rtsp", rtsp_url=validated)
+
+
+def _find_start_codes(buf: bytes | bytearray) -> list[tuple[int, int]]:
+    """Return list of `(start_index, code_len)` for `00 00 01` and `00 00 00 01`."""
+    out: list[tuple[int, int]] = []
+    n = len(buf)
+    i = 0
+    while i < n - 2:
+        pos = buf.find(b"\x00\x00\x01", i)
+        if pos < 0:
+            break
+        if pos > 0 and buf[pos - 1] == 0:
+            out.append((pos - 1, 4))
+            i = pos + 3
+        else:
+            out.append((pos, 3))
+            i = pos + 3
+    return out
+
+
+def _is_first_slice_of_picture(nal_bytes: bytes, sc_len: int) -> bool:
+    """Return True when an H.264 VCL slice header starts with `first_mb_in_slice == 0`.
+
+    In H.264 Exp-Golomb `ue(v)`, value 0 is encoded as a single `1` bit, so the
+    MSB (`0x80`) of the first byte after the 1-byte NAL header is set iff this
+    slice begins a new picture (grouping multi-slice `sliced-threads` frames).
+    """
+    hdr_idx = sc_len + 1
+    if hdr_idx >= len(nal_bytes):
+        return True
+    return (nal_bytes[hdr_idx] & 0x80) != 0
+
+
+class AnnexBSplitter:
+    """Incrementally splits an H.264 Annex-B byte stream into complete Access Units.
+
+    Caches the latest SPS and PPS NALUs and prepends them to keyframes (and to the
+    first emitted frame after reset) so a late-joining browser WebCodecs VideoDecoder
+    can configure and decode immediately. Properly groups multi-slice frames emitted
+    by `x264 --sliced-threads` and keeps leading SEI NALUs attached to their picture.
+    """
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self._sps: bytes | None = None
+        self._pps: bytes | None = None
+        self._pending_nals: list[tuple[int, bytes]] = []
+        self._has_vcl = False
+        self._need_config = True
+
+    def feed(self, data: bytes) -> list[AccessUnit]:
+        if data:
+            self._buf.extend(data)
+        codes = _find_start_codes(self._buf)
+        if len(codes) < 2:
+            if len(self._buf) > MAX_SPLITTER_BUFFER_BYTES:
+                self._buf.clear()
+                self._pending_nals.clear()
+                self._has_vcl = False
+                self._need_config = True
+            return []
+
+        units: list[AccessUnit] = []
+        for idx in range(len(codes) - 1):
+            nal_start, sc_len = codes[idx]
+            nal_end = codes[idx + 1][0]
+            nal_bytes = bytes(self._buf[nal_start:nal_end])
+            if len(nal_bytes) <= sc_len:
+                continue
+            nal_type = nal_bytes[sc_len] & 0x1F
+            self._ingest_nal(nal_type, nal_bytes, sc_len, units)
+
+        last_start = codes[-1][0]
+        del self._buf[:last_start]
+        return units
+
+    def flush(self) -> list[AccessUnit]:
+        codes = _find_start_codes(self._buf)
+        units: list[AccessUnit] = []
+        for idx, (nal_start, sc_len) in enumerate(codes):
+            nal_end = codes[idx + 1][0] if idx + 1 < len(codes) else len(self._buf)
+            nal_bytes = bytes(self._buf[nal_start:nal_end])
+            if len(nal_bytes) <= sc_len:
+                continue
+            nal_type = nal_bytes[sc_len] & 0x1F
+            self._ingest_nal(nal_type, nal_bytes, sc_len, units)
+        self._buf.clear()
+        self._emit_pending(units)
+        return units
+
+    def _ingest_nal(self, nal_type: int, nal_bytes: bytes, sc_len: int, out: list[AccessUnit]) -> None:
+        if nal_type in (NAL_AUD, NAL_SPS, NAL_PPS):
+            if self._has_vcl:
+                self._emit_pending(out)
+            if nal_type == NAL_SPS:
+                self._sps = nal_bytes
+            elif nal_type == NAL_PPS:
+                self._pps = nal_bytes
+            return
+        if nal_type == NAL_SEI:
+            if self._has_vcl:
+                self._emit_pending(out)
+            self._pending_nals.append((nal_type, nal_bytes))
+            return
+        if nal_type in (NAL_SLICE, NAL_IDR):
+            if self._has_vcl and _is_first_slice_of_picture(nal_bytes, sc_len):
+                self._emit_pending(out)
+            self._pending_nals.append((nal_type, nal_bytes))
+            self._has_vcl = True
+
+    def _emit_pending(self, out: list[AccessUnit]) -> None:
+        if not self._has_vcl:
+            self._pending_nals.clear()
+            return
+        is_key = any(t == NAL_IDR for t, _ in self._pending_nals)
+        parts: list[bytes] = []
+        has_config = False
+        if (is_key or self._need_config) and self._sps and self._pps:
+            parts.append(self._sps)
+            parts.append(self._pps)
+            has_config = True
+            self._need_config = False
+        for _t, b in self._pending_nals:
+            parts.append(b)
+        self._pending_nals.clear()
+        self._has_vcl = False
+        out.append(AccessUnit(data=b"".join(parts), is_key=is_key, has_config=has_config))
+
+
+def chunk_access_unit(
+    frame_id: int,
+    au: AccessUnit,
+    ts_us: int,
+    max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
+) -> list[bytes]:
+    """Split an AccessUnit into MTU-safe binary DataChannel frames."""
+    if max_chunk_bytes <= 0:
+        raise ValueError("max_chunk_bytes must be positive")
+    payload = au.data
+    if not payload:
+        return []
+    flags = (FLAG_KEYFRAME if au.is_key else 0) | (FLAG_HAS_CONFIG if au.has_config else 0)
+    total = (len(payload) + max_chunk_bytes - 1) // max_chunk_bytes
+    if total > 0xFFFF:
+        raise ValueError(f"access unit requires {total} chunks (exceeds u16 max 65535)")
+    ts32 = int(ts_us) & 0xFFFFFFFF
+    fid32 = int(frame_id) & 0xFFFFFFFF
+    packets: list[bytes] = []
+    for idx in range(total):
+        start = idx * max_chunk_bytes
+        end = start + max_chunk_bytes
+        hdr = HEADER_STRUCT.pack(flags, fid32, idx, total, ts32)
+        packets.append(hdr + payload[start:end])
+    return packets
+
+
+def build_rtsp_annexb_cmd(
+    source_url: str,
+    *,
+    copy_codec: bool = True,
+    fps: int = 60,
+    bitrate_kbps: int = 2500,
+) -> list[str]:
+    """Build FFmpeg command pulling RTSP into raw H.264 Annex-B stdout with zero buffering."""
+    validated = validate_video_source_url(source_url)
+    if not validated:
+        raise ValueError("source_url is required")
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel", "warning",
+        "-fflags", "+nobuffer+discardcorrupt",
+        "-flags", "low_delay",
+        "-rtsp_transport", "tcp",
+        "-i", validated,
+        "-an",
+    ]
+    if copy_codec:
+        cmd.extend(["-c:v", "copy", "-bsf:v", "h264_mp4toannexb"])
+    else:
+        vbv = usb_camera_stream.single_frame_vbv_kbps(bitrate_kbps, fps)
+        cmd.extend([
+            "-c:v", "libx264",
+            "-profile:v", "constrained_baseline",
+            "-preset", "ultrafast",
+            "-tune", "zerolatency",
+            "-bf", "0",
+            "-b:v", f"{bitrate_kbps}k",
+            "-maxrate", f"{bitrate_kbps}k",
+            "-bufsize", f"{vbv}k",
+            "-x264-params", f"intra-refresh=1:sliced-threads=1:sync-lookahead=0:rc-lookahead=0:bframes=0:repeat-headers=1:vbv-maxrate={bitrate_kbps}:vbv-bufsize={vbv}",
+        ])
+    cmd.extend(["-f", "h264", "pipe:1"])
+    return cmd
+
+
+def build_annexb_cmd(source: VideoSourceSpec, *, copy_codec: bool = True) -> list[str]:
+    """Build the FFmpeg Annex-B stdout command for either direct USB or RTSP ingest."""
+    if source.mode == "usb":
+        return usb_camera_stream.build_ffmpeg_cmd(
+            device=source.usb_device,
+            width=source.width,
+            height=source.height,
+            fps=source.fps,
+            bitrate_kbps=source.bitrate_kbps,
+            input_format=source.input_format,
+            encoder=source.encoder,
+            stdout_annexb=True,
+        )
+    if source.mode == "rtsp":
+        return build_rtsp_annexb_cmd(source.rtsp_url, copy_codec=copy_codec)
+    raise ValueError(f"cannot build ffmpeg command for video mode {source.mode!r}")
+
+
+class VideoStreamFeeder:
+    """Reads Annex-B H.264 frames from FFmpeg (direct USB or RTSP) and sends chunks onto a WebRTC DataChannel."""
+
+    def __init__(
+        self,
+        source: VideoSourceSpec | str,
+        send_bytes: Callable[[bytes], None],
+        get_buffered_amount: Callable[[], int],
+        *,
+        copy_codec: bool = True,
+    ) -> None:
+        if isinstance(source, VideoSourceSpec):
+            spec = source
+        else:
+            spec = resolve_video_source(source)
+        if spec.mode == "rtsp":
+            validate_video_source_url(spec.rtsp_url)
+        self.source = spec
+        self._send_bytes = send_bytes
+        self._get_buffered_amount = get_buffered_amount
+        self._copy_codec = copy_codec
+        self._proc: asyncio.subprocess.Process | None = None
+        self._task: asyncio.Task | None = None
+        self._closed = False
+        self.frames_sent = 0
+        self.frames_dropped_backpressure = 0
+
+    def start(self) -> None:
+        if self.source.mode == "none":
+            return
+        if self._task is None:
+            self._task = asyncio.create_task(self._run())
+
+    async def close(self) -> None:
+        self._closed = True
+        if self._proc is not None and self._proc.returncode is None:
+            try:
+                self._proc.terminate()
+            except ProcessLookupError:
+                pass
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+            self._task = None
+
+    async def _run(self) -> None:
+        if self.source.mode == "usb" and not os.path.exists(self.source.usb_device):
+            logging.warning(
+                "USB camera %s not found; teleop control active without video stream",
+                self.source.usb_device,
+            )
+            return
+
+        cmd = build_annexb_cmd(self.source, copy_codec=self._copy_codec)
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except FileNotFoundError:
+            logging.warning("ffmpeg not installed; WebCodecs DataChannel video stream disabled")
+            return
+
+        splitter = AnnexBSplitter()
+        frame_id = 0
+        t0 = time.monotonic()
+        assert self._proc.stdout is not None
+        try:
+            while not self._closed:
+                raw = await self._proc.stdout.read(8192)
+                if not raw:
+                    break
+                for au in splitter.feed(raw):
+                    frame_id += 1
+                    if self._get_buffered_amount() > MAX_BUFFERED_AMOUNT and not (au.is_key or au.has_config):
+                        self.frames_dropped_backpressure += 1
+                        continue
+                    ts_us = int((time.monotonic() - t0) * 1_000_000)
+                    for pkt in chunk_access_unit(frame_id, au, ts_us):
+                        self._send_bytes(pkt)
+                    self.frames_sent += 1
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("WebCodecs video feeder stopped: %s", exc)
+        finally:
+            if self._proc is not None and self._proc.returncode is None:
+                try:
+                    self._proc.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(self._proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    try:
+                        self._proc.kill()
+                    except ProcessLookupError:
+                        pass
