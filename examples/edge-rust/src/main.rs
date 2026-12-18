@@ -4506,6 +4506,21 @@ impl Default for TeleopSlot {
     }
 }
 
+const TELEOP_IDLE_ABORT_S: u64 = 10;
+
+fn b601_joint_limits(motor_id: u8) -> (f64, f64) {
+    match motor_id {
+        1 => (-2.80, 2.80),
+        2 => (0.00, 3.14),
+        3 => (0.00, 3.14),
+        4 => (-1.57, 1.57),
+        5 => (-1.57, 1.57),
+        6 => (-3.14, 3.14),
+        7 => (0.00, 4.90),
+        _ => (-MIT_POSITION_LIMIT, MIT_POSITION_LIMIT),
+    }
+}
+
 fn clamp_teleop_vec(q_prev: &[f64], q_target: &[f64], max_step: f64) -> Vec<f64> {
     let limit = max_step.abs().clamp(0.005, 0.25);
     q_prev
@@ -4592,7 +4607,9 @@ fn run_teleop_loop<T: Transport>(
     }
 
     let period = Duration::from_secs_f64(1.0 / hz as f64);
+    let idle_abort = Duration::from_millis(watchdog_ms) + Duration::from_secs(TELEOP_IDLE_ABORT_S);
     let mut prev_meas = q_seed;
+    let mut had_fault = false;
 
     while !stop_flag.load(Ordering::SeqCst) {
         let tick_start = Instant::now();
@@ -4601,7 +4618,13 @@ fn run_teleop_loop<T: Transport>(
             if !s.active {
                 break;
             }
-            let expired = s.last_rx.elapsed() >= Duration::from_millis(watchdog_ms);
+            let elapsed = s.last_rx.elapsed();
+            if elapsed >= idle_abort {
+                s.watchdog_tripped = true;
+                s.active = false;
+                break;
+            }
+            let expired = elapsed >= Duration::from_millis(watchdog_ms);
             s.watchdog_tripped = expired;
             let desired = if expired { s.q_cmd.clone() } else { s.q_target.clone() };
             let next = clamp_teleop_vec(&s.q_cmd, &desired, max_step_rad);
@@ -4613,6 +4636,7 @@ fn run_teleop_loop<T: Transport>(
             let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
             s.fault = Some(err.0);
             s.active = false;
+            had_fault = true;
             break;
         }
 
@@ -4646,6 +4670,7 @@ fn run_teleop_loop<T: Transport>(
                 let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
                 s.fault = Some(err.0);
                 s.active = false;
+                had_fault = true;
                 break;
             }
         }
@@ -4659,8 +4684,16 @@ fn run_teleop_loop<T: Transport>(
         }
     }
 
-    arm.stop_telemetry();
-    let _ = arm.disable_owned();
+    if had_fault {
+        // Immediate torque cut on motor fault so a faulting actuator is never ramped.
+        arm.stop_telemetry();
+        let _ = arm.disable_owned();
+    } else {
+        // Gentle return home (braking velocity, tapering tau_ff -> 0, holding gripper) before disable.
+        arm.hold_gripper_on_shutdown = true;
+        let _ = arm.shut_down(false, false);
+        arm.stop_telemetry();
+    }
     let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
     s.active = false;
     Ok(())
@@ -5248,12 +5281,32 @@ fn handle_teleop_setpoint(state: &ServerState, request: &Request) -> (u16, serde
             "error": format!("expected {} joint angles, got {}", s.q_cmd.len(), q.len()),
         }));
     }
+    for (i, &val) in q.iter().enumerate() {
+        let id = s.ids.get(i).copied().unwrap_or((i + 1) as u8);
+        let (lo, hi) = b601_joint_limits(id);
+        if val < lo - LIMIT_TOL || val > hi + LIMIT_TOL {
+            return (400, serde_json::json!({
+                "ok": false,
+                "error": format!("joint {id} angle {val:.3} rad outside [{lo:.2}, {hi:.2}]"),
+            }));
+        }
+    }
     if let Some(ref tau) = tau_ff {
         if tau.len() != s.q_cmd.len() {
             return (400, serde_json::json!({
                 "ok": false,
                 "error": format!("expected {} tau_ff entries, got {}", s.q_cmd.len(), tau.len()),
             }));
+        }
+        for (i, &val) in tau.iter().enumerate() {
+            let id = s.ids.get(i).copied().unwrap_or((i + 1) as u8);
+            let lim = urdf_effort_limit(id);
+            if val.abs() > lim + 1e-6 {
+                return (400, serde_json::json!({
+                    "ok": false,
+                    "error": format!("joint {id} tau_ff {val:+.3} Nm exceeds ±{lim:.1} Nm limit"),
+                }));
+            }
         }
     }
     let dropped = seq <= s.last_seq;
@@ -8689,6 +8742,18 @@ mod tests {
             &http_request("POST", "/teleop/setpoint", Some("sec"), r#"{"seq":1,"q":[0.1,0.2],"tau_ff":[0.5]}"#),
         );
         assert_eq!(st_bad_tau, 400);
+
+        // Out-of-range joint angle (joint 2 limit is [0.0, 3.14]) and excessive tau_ff (> 36 Nm) must be 400
+        let (st_bad_q, _) = route(
+            &state,
+            &http_request("POST", "/teleop/setpoint", Some("sec"), r#"{"seq":2,"q":[0.1,-1.0]}"#),
+        );
+        assert_eq!(st_bad_q, 400);
+        let (st_high_tau, _) = route(
+            &state,
+            &http_request("POST", "/teleop/setpoint", Some("sec"), r#"{"seq":3,"q":[0.1,0.2],"tau_ff":[99.0,0.0]}"#),
+        );
+        assert_eq!(st_high_tau, 400);
 
         // Valid setpoint + stale drop
         let (st_ok, body_ok) = route(

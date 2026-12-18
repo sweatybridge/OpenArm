@@ -217,10 +217,23 @@ async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
     session_id = str(started["session_id"])
     peers: dict[str, teleop_webrtc.WebRTCTeleopPeer] = request.app[APP_PEERS]
 
+    def _schedule_peer_close() -> None:
+        active_peer = peers.get(session_id)
+        if active_peer is not None:
+            asyncio.create_task(active_peer.close())
+
     async def _forward_frame(frame_payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         try:
             reply = await asyncio.to_thread(manager.frame, frame_payload)
+            if reply.get("fault") or reply.get("edge_ok") is False:
+                _schedule_peer_close()
             return 200, reply
+        except RuntimeError as exc:
+            _schedule_peer_close()
+            return 409, {"ok": False, "error": str(exc)}
+        except PermissionError as exc:
+            _schedule_peer_close()
+            return 403, {"ok": False, "error": str(exc)}
         except KeyError as exc:
             return 404, {"ok": False, "error": str(exc)}
         except ValueError as exc:

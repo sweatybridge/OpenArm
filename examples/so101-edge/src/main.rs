@@ -487,6 +487,15 @@ fn play_trajectory_on_servos<B: ServoBus>(
 const DEFAULT_TELEOP_HZ: u64 = 50;
 const DEFAULT_TELEOP_WATCHDOG_MS: u64 = 250;
 const DEFAULT_TELEOP_MAX_STEP_RAD: f64 = 0.08;
+const TELEOP_IDLE_ABORT_S: u64 = 10;
+const SO101_TELEOP_LIMITS: [(f64, f64); 6] = [
+    (-1.93, 1.93),
+    (-1.76, 1.76),
+    (-1.70, 1.70),
+    (-1.67, 1.67),
+    (-2.76, 2.86),
+    (-0.19, 1.76),
+];
 
 #[derive(Debug, Clone)]
 struct TeleopSlot {
@@ -588,6 +597,7 @@ fn teleop_loop_on_servos<B: ServoBus>(
     }
 
     let period = Duration::from_secs_f64(1.0 / hz as f64);
+    let idle_abort = Duration::from_millis(watchdog_ms) + Duration::from_secs(TELEOP_IDLE_ABORT_S);
     let mut gripper_stall_since: Option<Instant> = None;
     let mut gripper_latched_angle: Option<f64> = None;
 
@@ -598,7 +608,13 @@ fn teleop_loop_on_servos<B: ServoBus>(
             if !s.active {
                 break;
             }
-            let expired = s.last_rx.elapsed() >= Duration::from_millis(watchdog_ms);
+            let elapsed = s.last_rx.elapsed();
+            if elapsed >= idle_abort {
+                s.watchdog_tripped = true;
+                s.active = false;
+                break;
+            }
+            let expired = elapsed >= Duration::from_millis(watchdog_ms);
             s.watchdog_tripped = expired;
             let desired = if expired { s.q_cmd } else { s.q_target };
             let next = clamp_teleop_step(&s.q_cmd, &desired, max_step_rad);
@@ -1168,7 +1184,19 @@ fn handle_teleop_setpoint(state: &ServerState, request: &Request) -> (u16, serde
     let mut q = [0.0; 6];
     for (i, v) in q_arr.iter().enumerate() {
         match v.as_f64() {
-            Some(f) if f.is_finite() => q[i] = f,
+            Some(f) if f.is_finite() => {
+                let (lo, hi) = SO101_TELEOP_LIMITS[i];
+                if f < lo || f > hi {
+                    return (
+                        400,
+                        serde_json::json!({
+                            "ok": false,
+                            "error": format!("joint {} angle {f:.3} rad outside [{lo:.2}, {hi:.2}]", i + 1),
+                        }),
+                    );
+                }
+                q[i] = f;
+            }
             _ => {
                 return (
                     400,
@@ -1841,6 +1869,13 @@ mod tests {
         );
         assert_eq!(st2, 200);
         assert_eq!(body2["dropped"], false);
+
+        // Out-of-range joint angle must be rejected with 400
+        let (st_oob, _) = route(
+            &state,
+            &req("POST", "/teleop/setpoint", Some("secret"), r#"{"seq":2,"q":[9.9,0.0,0.0,0.0,0.0,0.6]}"#),
+        );
+        assert_eq!(st_oob, 400);
 
         // Stale seq must be dropped cleanly
         let (st3, body3) = route(

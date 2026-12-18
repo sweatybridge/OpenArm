@@ -79,6 +79,13 @@ class TestSo101ToSo101Teleop(unittest.TestCase):
         self.assertTrue(r_stale["dropped"])
         self.assertFalse(r_stale["send_to_edge"])
 
+        # Releasing clutch and moving leader far away must re-engage the pose-match gate (no sudden snap)
+        r_rel = sess.process_frame({"seq": 20, "q": [0.9, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": False}, now_s=1.42)
+        self.assertEqual(r_rel["state"], "disengaged")
+        r_re = sess.process_frame({"seq": 21, "q": [0.9, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": True}, now_s=1.44)
+        self.assertEqual(r_re["state"], "waiting_match")
+        self.assertFalse(r_re["send_to_edge"])
+
     def test_slew_limit_and_joint_limits_enforced(self):
         cfg = teleop.TeleopConfig(
             arm_id="so101",
