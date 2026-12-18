@@ -19,6 +19,7 @@ import math
 import secrets
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -43,18 +44,23 @@ DEFAULT_WATCHDOG_MS = 250
 MAX_WATCHDOG_MS = 500
 DEFAULT_MAX_STEP_RAD = 0.08  # 4.0 rad/s at 50 Hz
 MAX_STEP_RAD = 0.12
+MAX_VEL_RAD_S = 6.0  # angular velocity ceiling independent of hz
 DEFAULT_POSE_MATCH_TOL_RAD = 0.15
+DEFAULT_SO101_GRIP_MATCH_TOL_RAD = 0.20
+DEFAULT_B601_GRIP_MATCH_TOL_RAD = 0.50
 DEFAULT_POS_SCALE = 1.2  # B601 reach (~600 mm) / SO-101 reach (~500 mm)
 MAX_POS_SCALE = 1.5
 DEFAULT_ROT_WEIGHT = 0.25  # soft orientation weight for 5-DOF leader -> 6-DOF follower
 DEFAULT_MIN_Z_M = 0.015
 MIN_Z_FLOOR_M = 0.015
 DEFAULT_INTER_ARM_CLEARANCE_M = 0.02
+DEFAULT_SELF_CLEARANCE_M = 0.0
 MAX_IK_POS_ERR_M = 0.05  # hold instead of chasing unreachable targets > 5 cm away
 MAX_IK_JUMP_RAD = 0.60  # hold instead of executing sudden elbow-flip IK jumps
-KEEPALIVE_INTERVAL_S = 1.0  # refresh edge watchdog while operator is live with clutch released
+KEEPALIVE_INTERVAL_S = 0.2  # upper bound; actual keepalive is min(this, 0.4 * watchdog_s)
 IDLE_REAP_GRACE_S = 11.0  # slightly longer than edge TELEOP_IDLE_ABORT_S (10s)
 MAX_CONSECUTIVE_EDGE_ERRORS = 5
+MAX_TELEOP_SEQ = (1 << 63) - 1
 
 
 class OneEuroFilter:
@@ -166,7 +172,8 @@ class TeleopConfig:
                 raise ValueError(f"{name} must be finite")
         self.hz = max(10, min(100, int(self.hz)))
         self.watchdog_ms = max(100, min(MAX_WATCHDOG_MS, int(self.watchdog_ms)))
-        self.max_step_rad = max(0.005, min(MAX_STEP_RAD, float(self.max_step_rad)))
+        vel_step = MAX_VEL_RAD_S / float(self.hz)
+        self.max_step_rad = min(max(0.005, min(MAX_STEP_RAD, float(self.max_step_rad))), vel_step)
         self.pos_scale = max(0.1, min(MAX_POS_SCALE, float(self.pos_scale)))
         self.rot_weight = max(0.0, min(1.0, float(self.rot_weight)))
         self.min_z = max(MIN_Z_FLOOR_M, float(self.min_z))
@@ -182,6 +189,7 @@ class TeleopSession:
     owner_peer_id: str | None = None
     b601_base_pose: tuple[float, ...] = tuple(multi_arm.DEFAULT_B601_BASE_POSE)
     so101_base_pose: tuple[float, ...] = tuple(multi_arm.DEFAULT_SO101_BASE_POSE)
+    partner_collision_guard: str = "not_applicable"
     created_at: float = field(default_factory=time.monotonic)
 
     def __post_init__(self) -> None:
@@ -208,6 +216,7 @@ class TeleopSession:
         )
         self.matched: bool = False
         self.clutch_active: bool = False
+        self._gripper_matched: bool = False
         self._leader_ref_q: np.ndarray | None = None
         self._follower_ref_q: np.ndarray | None = None
         self._leader_ref_T: np.ndarray | None = None
@@ -227,14 +236,41 @@ class TeleopSession:
         return out
 
     @staticmethod
-    def _b601_min_link_z(q6: np.ndarray) -> float:
-        _tool, links = rebot_ik.forward(q6[:6], with_links=True)
-        # Check intermediate elbow/wrist links (skip base collars and gripper_end,
-        # which is already guarded at the tip by `min_z`).
-        return min(
+    def _b601_z_margins(q6: np.ndarray) -> tuple[float, float]:
+        tool, links = rebot_ik.forward(q6[:6], with_links=True)
+        tip_z = float(tool[2, 3])
+        # Intermediate elbow/wrist link bottom clearance above table (skip base collars & tip).
+        min_link_z = min(
             float(links[i][2, 3]) - float(rebot_ik.LINK_RADII[i])
             for i in range(2, len(links) - 1)
         )
+        return tip_z, min_link_z
+
+    @staticmethod
+    def _capsule_self_clearance(pts: list[np.ndarray], radii: tuple[float, ...]) -> float:
+        """Minimum capsule clearance between non-adjacent link pairs separated by >= 2 joints."""
+        min_clr = float("inf")
+        n_segs = len(pts) - 1
+        for i in range(n_segs):
+            ri = float(radii[min(i, len(radii) - 1)])
+            # Skip i+1 (shared joint) and i+2 (short shoulder/wrist collars where
+            # adjacent link lengths are smaller than r_i + r_j in normal poses).
+            for j in range(i + 3, n_segs):
+                rj = float(radii[min(j, len(radii) - 1)])
+                dist = so101_ik._seg_seg_dist(pts[i], pts[i + 1], pts[j], pts[j + 1])
+                clr = float(dist) - ri - rj
+                if clr < min_clr:
+                    min_clr = clr
+        return min_clr
+
+    def _self_collision_clearance(self, q: np.ndarray) -> float:
+        if self.config.arm_kind == "b601":
+            _tool, links = rebot_ik.forward(q[:6], with_links=True)
+            pts = [np.zeros(3, dtype=float)] + [np.asarray(m[:3, 3], dtype=float) for m in links]
+            return self._capsule_self_clearance(pts, rebot_ik.LINK_RADII)
+        _tool, links = so101_ik.forward(q[:5], with_links=True)
+        pts = [np.asarray(p, dtype=float) for p in links]
+        return self._capsule_self_clearance(pts, so101_ik.SO101_LINK_RADII)
 
     def _check_inter_arm(self, q_candidate: np.ndarray, partner_q: list[float] | None) -> tuple[bool, float | None]:
         if partner_q is None:
@@ -250,24 +286,36 @@ class TeleopSession:
         clearance = float(res["min_clearance_m"])
         return clearance >= self.config.inter_arm_min_clearance_m, clearance
 
-    def _hold_reply(self, seq: int, t_now: float, **extra: Any) -> dict[str, Any]:
-        """Hold current `q_cmd`, sending a 1 Hz keepalive to edge while frames keep arriving."""
+    def _keepalive_interval_s(self) -> float:
+        return min(KEEPALIVE_INTERVAL_S, max(0.05, (self.config.watchdog_ms / 1000.0) * 0.4))
+
+    def _hold_reply(
+        self,
+        seq: int,
+        t_now: float,
+        *,
+        force_send: bool = False,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """Hold current `q_cmd`, refreshing edge watchdog well inside `watchdog_ms`."""
         if self._last_edge_send_monotonic is None:
             self._last_edge_send_monotonic = t_now
-        send_keepalive = (t_now - self._last_edge_send_monotonic) >= KEEPALIVE_INTERVAL_S
-        if send_keepalive:
+        send_keepalive = (t_now - self._last_edge_send_monotonic) >= self._keepalive_interval_s()
+        send_now = force_send or send_keepalive
+        if send_now:
             self._last_edge_send_monotonic = t_now
         reply: dict[str, Any] = {
             "ok": True,
             "dropped": False,
             "seq": seq,
             "state": self.state,
-            "send_to_edge": send_keepalive,
+            "send_to_edge": send_now,
             "q_cmd": [round(float(v), 5) for v in self.q_cmd],
             **extra,
         }
-        if send_keepalive:
-            reply["keepalive"] = True
+        if send_now:
+            if send_keepalive and not force_send:
+                reply["keepalive"] = True
             if self._last_tau_ff is not None:
                 reply["tau_ff"] = list(self._last_tau_ff)
         return reply
@@ -288,6 +336,8 @@ class TeleopSession:
             seq = int(raw_seq)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"invalid teleop seq {raw_seq!r}") from exc
+        if seq < 0 or seq > MAX_TELEOP_SEQ:
+            raise ValueError(f"teleop seq {seq} out of range [0, {MAX_TELEOP_SEQ}]")
         if seq <= self.last_seq:
             self.frames_dropped += 1
             return {
@@ -309,17 +359,25 @@ class TeleopSession:
         self.frames_ok += 1
 
         if not clutch:
-            # Reset filter, clutch refs, and pose-match gate while disengaged so
-            # repositioning the leader never causes post-engage drift or sudden slew.
+            # Reset filter, clutch refs, and pose-match/gripper-takeover gates while disengaged.
+            # Send an immediate hold setpoint on the clutch True -> False transition so edge
+            # never keeps slewing toward a stale q_target until watchdog_ms expires.
+            was_clutch = self.clutch_active
             self.filter.reset()
             self.clutch_active = False
             self.matched = False
+            self._gripper_matched = False
             self._leader_ref_q = None
             self._follower_ref_q = None
             self._leader_ref_T = None
             self._follower_ref_T = None
             self.state = "disengaged"
-            return self._hold_reply(seq, t_now)
+            return self._hold_reply(
+                seq,
+                t_now,
+                force_send=was_clutch,
+                **({"clutch_release_hold": True} if was_clutch else {}),
+            )
 
         q_filt = self.filter.filter(q_raw, t_now)
 
@@ -334,16 +392,28 @@ class TeleopSession:
         t_now: float,
         partner_q: list[float] | None,
     ) -> dict[str, Any]:
+        gripper_waiting = False
         if self.config.relative_clutch:
             if not self.clutch_active:
                 self.clutch_active = True
                 self._leader_ref_q = q_filt.copy()
                 self._follower_ref_q = self.q_cmd.copy()
+                self._gripper_matched = (
+                    abs(float(q_filt[5]) - float(self.q_cmd[5])) <= DEFAULT_SO101_GRIP_MATCH_TOL_RAD
+                )
             target = self._follower_ref_q + (q_filt - self._leader_ref_q)
-            target[5] = q_filt[5]  # gripper stays absolute
+            if not self._gripper_matched:
+                if abs(float(q_filt[5]) - float(self.q_cmd[5])) <= DEFAULT_SO101_GRIP_MATCH_TOL_RAD:
+                    self._gripper_matched = True
+            if self._gripper_matched:
+                target[5] = q_filt[5]
+            else:
+                target[5] = self.q_cmd[5]
+                gripper_waiting = True
         else:
             if not self.matched:
-                err = float(np.max(np.abs(q_filt[:5] - self.q_cmd[:5])))
+                # Check all 6 joints including gripper so re-engaging clutch never drops/crushes payloads.
+                err = float(np.max(np.abs(q_filt[:6] - self.q_cmd[:6])))
                 if err > self.config.pose_match_tol_rad:
                     self.state = "waiting_match"
                     return self._hold_reply(
@@ -357,6 +427,14 @@ class TeleopSession:
             target = q_filt
 
         candidate = self._clamp_so101(clamp_slew(self.q_cmd, target, self.config.max_step_rad))
+        self_clr = self._self_collision_clearance(candidate)
+        if self_clr < DEFAULT_SELF_CLEARANCE_M and self_clr < self._self_collision_clearance(self.q_cmd) - 1e-6:
+            self.state = "collision_hold"
+            return self._hold_reply(
+                seq,
+                t_now,
+                self_clearance_m=round(self_clr, 4),
+            )
         safe, clearance = self._check_inter_arm(candidate, partner_q)
         if not safe:
             self.state = "collision_hold"
@@ -369,7 +447,7 @@ class TeleopSession:
         self.q_cmd = candidate
         self.state = "tracking"
         self._last_edge_send_monotonic = t_now
-        return {
+        out = {
             "ok": True,
             "dropped": False,
             "seq": seq,
@@ -378,6 +456,9 @@ class TeleopSession:
             "q_cmd": [round(float(v), 5) for v in self.q_cmd],
             "clearance_m": round(clearance, 4) if clearance is not None else None,
         }
+        if gripper_waiting:
+            out["gripper_waiting_match"] = True
+        return out
 
     def _step_b601_cartesian(
         self,
@@ -420,19 +501,39 @@ class TeleopSession:
             self.state = "ik_hold"
             return self._hold_reply(seq, t_now, ik_err_m=round(ik_err_m, 5))
 
-        grip_b601 = map_so101_gripper_to_b601(float(q_filt[5]))
+        mapped_grip = map_so101_gripper_to_b601(float(q_filt[5]))
+        if not self._gripper_matched:
+            if abs(mapped_grip - float(self.q_cmd[6])) <= DEFAULT_B601_GRIP_MATCH_TOL_RAD:
+                self._gripper_matched = True
+        grip_b601 = mapped_grip if self._gripper_matched else float(self.q_cmd[6])
+        gripper_waiting = not self._gripper_matched
         target_q = np.concatenate([q_sol, [grip_b601]])
         candidate = self._clamp_b601(clamp_slew(self.q_cmd, target_q, self.config.max_step_rad))
 
-        # Guard intermediate links against dipping below the worktop (always allow lifting up).
-        cand_min_z = self._b601_min_link_z(candidate[:6])
-        if cand_min_z < 0.0 and cand_min_z < self._b601_min_link_z(self.q_cmd[:6]):
+        # Guard BOTH the actual post-IK/post-slew gripper tip (`min_z`) and intermediate
+        # elbow/wrist links (`>= 0.0`) against dipping below the worktop (always allow lifting up).
+        cand_tip_z, cand_min_z = self._b601_z_margins(candidate[:6])
+        prev_tip_z, prev_min_z = self._b601_z_margins(self.q_cmd[:6])
+        if (cand_tip_z < self.config.min_z and cand_tip_z < prev_tip_z - 1e-6) or (
+            cand_min_z < 0.0 and cand_min_z < prev_min_z - 1e-6
+        ):
             self.state = "collision_hold"
             return self._hold_reply(
                 seq,
                 t_now,
                 ik_err_m=round(ik_err_m, 5),
+                tip_z_m=round(cand_tip_z, 4),
                 clearance_m=round(cand_min_z, 4),
+            )
+
+        self_clr = self._self_collision_clearance(candidate)
+        if self_clr < DEFAULT_SELF_CLEARANCE_M and self_clr < self._self_collision_clearance(self.q_cmd) - 1e-6:
+            self.state = "collision_hold"
+            return self._hold_reply(
+                seq,
+                t_now,
+                ik_err_m=round(ik_err_m, 5),
+                self_clearance_m=round(self_clr, 4),
             )
 
         tau = rebot_ik.motor_gravity_torques(candidate[:6])
@@ -452,7 +553,7 @@ class TeleopSession:
         self._last_tau_ff = tau_ff
         self.state = "tracking"
         self._last_edge_send_monotonic = t_now
-        return {
+        out = {
             "ok": True,
             "dropped": False,
             "seq": seq,
@@ -463,6 +564,9 @@ class TeleopSession:
             "clearance_m": round(clearance, 4) if clearance is not None else None,
             "tau_ff": tau_ff,
         }
+        if gripper_waiting:
+            out["gripper_waiting_match"] = True
+        return out
 
     def status_dict(self) -> dict[str, Any]:
         return {
@@ -479,6 +583,7 @@ class TeleopSession:
             "frames_dropped": self.frames_dropped,
             "age_s": round(time.monotonic() - self.created_at, 2),
             "idle_ms": int((time.monotonic() - self.last_rx_monotonic) * 1000),
+            "partner_collision_guard": self.partner_collision_guard,
             "q_cmd": [round(float(v), 5) for v in self.q_cmd],
         }
 
@@ -578,18 +683,29 @@ class TeleopManager:
         try:
             partner_q: list[float] | None = None
             partner_spec: multi_arm.ArmSpec | None = None
+            partner_guard = "not_applicable"
+            allow_unverified_partner = bool(body.get("allow_unverified_partner", False))
             for other_id, other_spec in arms.items():
                 if other_id != arm_id and other_spec.kind != spec.kind:
                     partner_spec = other_spec
                     try:
-                        # Short timeout when reading optional partner pose directly via edge.
                         if self._dump_pose is multi_arm.dump_arm_pose:
                             partner_pose = multi_arm.dump_arm_pose(other_spec, timeout=2.0)
                         else:
                             partner_pose = self._dump_pose(other_spec)
                         partner_q = [float(v) for v in partner_pose["q"]]
+                        partner_guard = "active"
                     except Exception as exc:  # noqa: BLE001
-                        logging.warning("could not read partner %s pose for teleop clearance: %s", other_id, exc)
+                        if not allow_unverified_partner:
+                            raise ConnectionError(
+                                f"partner arm {other_id} pose unavailable for inter-arm collision guard: {exc}"
+                            ) from exc
+                        partner_guard = "unavailable"
+                        logging.warning(
+                            "partner %s pose unavailable (allow_unverified_partner=True): %s",
+                            other_id,
+                            exc,
+                        )
                     break
 
             start_payload: dict[str, Any] = {
@@ -633,6 +749,7 @@ class TeleopManager:
                 owner_peer_id=owner_peer_id,
                 b601_base_pose=b601_base,
                 so101_base_pose=so101_base,
+                partner_collision_guard=partner_guard,
             )
 
             with self._lock:
@@ -663,6 +780,7 @@ class TeleopManager:
                 "arm_kind": spec.kind,
                 "mode": cfg.mode,
                 "watchdog_ms": cfg.watchdog_ms,
+                "partner_collision_guard": partner_guard,
                 "initial_q": [round(float(v), 5) for v in session.q_cmd],
                 "edge": resp,
             }
@@ -681,11 +799,15 @@ class TeleopManager:
         with self._lock:
             if self._session is None or self._spec is None:
                 raise RuntimeError("no active teleop session; call POST /teleop/start first")
-            if self._session.owner_peer_id is not None and peer_id != self._session.owner_peer_id:
-                raise PermissionError("another operator currently controls the arm")
             req_sid = str(body.get("session_id") or "")
-            if req_sid and req_sid != self._session.session_id:
-                raise PermissionError("wrong teleop session_id")
+            if self._session.owner_peer_id is not None:
+                if peer_id != self._session.owner_peer_id:
+                    raise PermissionError("another operator currently controls the arm")
+                if req_sid and req_sid != self._session.session_id:
+                    raise PermissionError("wrong teleop session_id")
+            else:
+                if req_sid != self._session.session_id:
+                    raise PermissionError("session_id is required when teleop session has no owner_peer_id")
 
             session = self._session
             spec = self._spec
@@ -693,6 +815,9 @@ class TeleopManager:
             prev_q_cmd = session.q_cmd.copy()
             prev_tau_ff = list(session._last_tau_ff) if session._last_tau_ff is not None else None
             prev_edge_send = session._last_edge_send_monotonic
+            prev_clutch_active = session.clutch_active
+            prev_matched = session.matched
+            prev_gripper_matched = session._gripper_matched
             res = session.process_frame(body, partner_q=partner_q)
 
         if res.get("send_to_edge"):
@@ -721,10 +846,13 @@ class TeleopManager:
                     res["fault"] = edge_resp["fault"]
                 with self._lock:
                     if self._session is session:
-                        # Roll back speculative q_cmd so it never diverges from the real arm.
+                        # Roll back speculative q_cmd and latch state so it never diverges from the real arm.
                         session.q_cmd = prev_q_cmd
                         session._last_tau_ff = prev_tau_ff
-                        session._last_edge_send_monotonic = prev_edge_send
+                        session._last_edge_send_monotonic = 0.0 if res.get("clutch_release_hold") else prev_edge_send
+                        session.clutch_active = prev_clutch_active
+                        session.matched = prev_matched
+                        session._gripper_matched = prev_gripper_matched
                         session._consecutive_edge_errors += 1
                         if (
                             st == 409
@@ -769,6 +897,7 @@ class TeleopManager:
         session_id: str | None = None,
         *,
         owner_peer_id: str | None = None,
+        emergency: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             if self._session is None or self._spec is None:
@@ -778,7 +907,46 @@ class TeleopManager:
                 )
                 if can_abort_start:
                     self._start_gen += 1
-                    return {"ok": True, "stopped": True, "aborted_start": True}
+                    if not emergency:
+                        return {"ok": True, "stopped": True, "aborted_start": True}
+                elif not emergency:
+                    return {"ok": True, "stopped": False}
+                fallback_specs = list(self._get_arms().values())
+            else:
+                can_abort_start = False
+                fallback_specs = None
+
+        if fallback_specs is not None:
+            # Emergency stop must always reach edge hardware even if the proxy has no tracked session.
+            # Fan out concurrently so an offline arm never delays E-Stop to a live arm.
+            any_stopped = False
+            errors: dict[str, str] = {}
+
+            def _stop_one(arm_spec: multi_arm.ArmSpec) -> tuple[str, bool, str | None]:
+                try:
+                    st, resp = self._call_edge(arm_spec, "POST", "/teleop/stop", body={}, timeout=15.0)
+                    if st == 200 and resp.get("ok", True):
+                        return arm_spec.arm_id, bool(resp.get("stopping") or resp.get("stopped")), None
+                    return arm_spec.arm_id, False, resp.get("error") or f"edge returned {st}"
+                except Exception as exc:  # noqa: BLE001
+                    return arm_spec.arm_id, False, str(exc)
+
+            if fallback_specs:
+                with ThreadPoolExecutor(max_workers=len(fallback_specs)) as pool:
+                    for arm_id, stopped, err in pool.map(_stop_one, fallback_specs):
+                        if stopped:
+                            any_stopped = True
+                        if err is not None:
+                            errors[arm_id] = err
+            return {
+                "ok": True,
+                "stopped": any_stopped or bool(can_abort_start),
+                "emergency_fanout": True,
+                **({"edge_errors": errors} if errors else {}),
+            }
+
+        with self._lock:
+            if self._session is None or self._spec is None:
                 return {"ok": True, "stopped": False}
             if owner_peer_id is not None and self._session.owner_peer_id != owner_peer_id:
                 return {"ok": True, "stopped": False}

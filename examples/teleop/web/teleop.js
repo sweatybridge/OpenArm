@@ -623,7 +623,7 @@
             // ignore network error during teardown
           }
         },
-        sendPose(q, clutch = true, sessionId = "") {
+        sendPose(q, clutch = false, sessionId = "") {
           if (channel.readyState !== "open") return false;
           seq += 1;
           const msg = { seq, t_ms: Date.now(), q, clutch };

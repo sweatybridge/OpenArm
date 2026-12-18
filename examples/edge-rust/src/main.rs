@@ -4469,7 +4469,21 @@ const DEFAULT_TELEOP_WATCHDOG_MS: u64 = 250;
 const MAX_TELEOP_WATCHDOG_MS: u64 = 500;
 const DEFAULT_TELEOP_MAX_STEP_RAD: f64 = 0.08;
 const MAX_TELEOP_STEP_RAD: f64 = 0.12;
+const MAX_TELEOP_VEL_RAD_S: f64 = 6.0;
 const TELEOP_GLITCH_RAD: f64 = 0.25;
+const TELEOP_TAU_FF_FRACTION: f64 = 0.5;
+const MAX_TELEOP_TAU_STEP_NM: f64 = 2.0;
+const TELEOP_MAX_FOLLOW_ERR_RAD: f64 = 0.35;
+const TELEOP_FOLLOW_ERR_TICKS: u32 = 10;
+
+fn effective_teleop_step(max_step_rad: f64, hz: u64) -> f64 {
+    let hz_clamped = hz.clamp(10, 100) as f64;
+    let vel_step = MAX_TELEOP_VEL_RAD_S / hz_clamped;
+    max_step_rad
+        .abs()
+        .clamp(0.005, MAX_TELEOP_STEP_RAD)
+        .min(vel_step)
+}
 
 #[derive(Debug, Clone)]
 struct TeleopSlot {
@@ -4485,6 +4499,7 @@ struct TeleopSlot {
     q_cmd: Vec<f64>,
     q_meas: Vec<f64>,
     tau_ff: Vec<f64>,
+    tau_ff_target: Vec<f64>,
     watchdog_tripped: bool,
     fault: Option<String>,
 }
@@ -4504,6 +4519,7 @@ impl Default for TeleopSlot {
             q_cmd: Vec::new(),
             q_meas: Vec::new(),
             tau_ff: Vec::new(),
+            tau_ff_target: Vec::new(),
             watchdog_tripped: false,
             fault: None,
         }
@@ -4568,10 +4584,11 @@ fn run_teleop_loop<T: Transport>(
 ) -> Result<()> {
     let (hz, watchdog_ms, max_step_rad) = {
         let s = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let hz = s.hz.clamp(10, 100);
         (
-            s.hz.clamp(10, 100),
+            hz,
             s.watchdog_ms.clamp(100, MAX_TELEOP_WATCHDOG_MS),
-            s.max_step_rad.clamp(0.005, MAX_TELEOP_STEP_RAD),
+            effective_teleop_step(s.max_step_rad, hz),
         )
     };
 
@@ -4608,6 +4625,7 @@ fn run_teleop_loop<T: Transport>(
         s.q_target = q_seed.clone();
         s.q_meas = q_seed.clone();
         s.tau_ff = vec![0.0; ids.len()];
+        s.tau_ff_target = vec![0.0; ids.len()];
         s.last_seq = -1;
         s.last_rx = Instant::now();
         s.watchdog_tripped = false;
@@ -4622,6 +4640,7 @@ fn run_teleop_loop<T: Transport>(
     let idle_abort = Duration::from_millis(watchdog_ms) + Duration::from_secs(TELEOP_IDLE_ABORT_S);
     let mut prev_meas = q_seed;
     let mut pending_jump: Vec<Option<f64>> = vec![None; ids.len()];
+    let mut follow_err_ticks: Vec<u32> = vec![0; ids.len()];
     let mut had_fault = false;
 
     loop {
@@ -4642,6 +4661,13 @@ fn run_teleop_loop<T: Transport>(
             let desired = if expired { s.q_cmd.clone() } else { s.q_target.clone() };
             let next = clamp_teleop_vec(&s.q_cmd, &desired, max_step_rad);
             s.q_cmd = next.clone();
+            if !expired {
+                for i in 0..s.tau_ff.len().min(s.tau_ff_target.len()) {
+                    let delta = (s.tau_ff_target[i] - s.tau_ff[i])
+                        .clamp(-MAX_TELEOP_TAU_STEP_NM, MAX_TELEOP_TAU_STEP_NM);
+                    s.tau_ff[i] += delta;
+                }
+            }
             (next, s.tau_ff.clone())
         };
 
@@ -4687,8 +4713,34 @@ fn run_teleop_loop<T: Transport>(
                     }
                 }
                 prev_meas = q_meas.clone();
+                let mut follow_fault: Option<String> = None;
+                for (idx, (&cmd, &meas)) in q_next.iter().zip(q_meas.iter()).enumerate() {
+                    let id = arm.ids.get(idx).copied().unwrap_or((idx + 1) as u8);
+                    if id == GRIPPER_ID {
+                        continue;
+                    }
+                    let err = (cmd - meas).abs();
+                    if err > TELEOP_MAX_FOLLOW_ERR_RAD {
+                        follow_err_ticks[idx] = follow_err_ticks[idx].saturating_add(1);
+                        if follow_err_ticks[idx] >= TELEOP_FOLLOW_ERR_TICKS {
+                            follow_fault = Some(format!(
+                                "joint {id} following error {err:.3} rad exceeded {TELEOP_MAX_FOLLOW_ERR_RAD:.2} rad for {} ticks",
+                                follow_err_ticks[idx]
+                            ));
+                            break;
+                        }
+                    } else {
+                        follow_err_ticks[idx] = 0;
+                    }
+                }
                 let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
                 s.q_meas = q_meas;
+                if let Some(msg) = follow_fault {
+                    s.fault = Some(msg);
+                    s.active = false;
+                    had_fault = true;
+                    break;
+                }
             }
             Err(err) => {
                 let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -5056,6 +5108,12 @@ fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
                     }));
                 }
             }
+            if state.playing.load(Ordering::SeqCst) {
+                return (409, serde_json::json!({
+                    "ok": false,
+                    "error": "arm bus is busy (playback or teleop transition in progress)",
+                }));
+            }
             let ids = request
                 .query
                 .get("ids")
@@ -5129,12 +5187,12 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
         .and_then(|v| v.as_u64())
         .unwrap_or(DEFAULT_TELEOP_WATCHDOG_MS)
         .clamp(100, MAX_TELEOP_WATCHDOG_MS);
-    let max_step_rad = parsed
+    let raw_max_step = parsed
         .get("max_step_rad")
         .and_then(|v| v.as_f64())
         .filter(|v| v.is_finite())
-        .unwrap_or(DEFAULT_TELEOP_MAX_STEP_RAD)
-        .clamp(0.005, MAX_TELEOP_STEP_RAD);
+        .unwrap_or(DEFAULT_TELEOP_MAX_STEP_RAD);
+    let max_step_rad = effective_teleop_step(raw_max_step, hz);
     let (kp, kd) = match resolve_teleop_gains(&state.args, &ids, &models) {
         Ok(gains) => gains,
         Err(err) => return (500, serde_json::json!({ "ok": false, "error": err.0 })),
@@ -5168,6 +5226,7 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
             q_cmd: vec![0.0; ids.len()],
             q_meas: vec![0.0; ids.len()],
             tau_ff: vec![0.0; ids.len()],
+            tau_ff_target: vec![0.0; ids.len()],
             ..TeleopSlot::default()
         };
     }
@@ -5337,11 +5396,11 @@ fn handle_teleop_setpoint(state: &ServerState, request: &Request) -> (u16, serde
         }
         for (i, &val) in tau.iter().enumerate() {
             let id = s.ids.get(i).copied().unwrap_or((i + 1) as u8);
-            let lim = urdf_effort_limit(id);
+            let lim = urdf_effort_limit(id) * TELEOP_TAU_FF_FRACTION;
             if val.abs() > lim + 1e-6 {
                 return (400, serde_json::json!({
                     "ok": false,
-                    "error": format!("joint {id} tau_ff {val:+.3} Nm exceeds ±{lim:.1} Nm limit"),
+                    "error": format!("joint {id} tau_ff {val:+.3} Nm exceeds ±{lim:.1} Nm gravity-ff limit"),
                 }));
             }
         }
@@ -5351,9 +5410,10 @@ fn handle_teleop_setpoint(state: &ServerState, request: &Request) -> (u16, serde
         s.last_seq = seq;
         s.last_rx = Instant::now();
         s.q_target = q;
-        if let Some(tau) = tau_ff {
-            s.tau_ff = tau;
-        }
+        s.tau_ff_target = match tau_ff {
+            Some(tau) => tau,
+            None => vec![0.0; s.q_cmd.len()],
+        };
         s.watchdog_tripped = false;
     }
     (200, serde_json::json!({
@@ -8759,6 +8819,7 @@ mod tests {
             s.q_target = vec![0.1, 0.2];
             s.q_meas = vec![0.11, 0.22];
             s.tau_ff = vec![0.0, 0.0];
+            s.tau_ff_target = vec![0.0, 0.0];
         }
         let (st_pose, pose) = route(&state, &http_request("GET", "/pose", Some("sec"), ""));
         assert_eq!(st_pose, 200);
@@ -8879,5 +8940,95 @@ mod tests {
             wake.notify_all();
         }
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn teleop_safety_kernel_caps_velocity_across_hz_resets_omitted_tau_and_aborts_on_following_error() {
+        // High hz (100 Hz) must still respect MAX_TELEOP_VEL_RAD_S (6.0 rad/s -> <= 0.06 rad/tick).
+        let step_100 = effective_teleop_step(MAX_TELEOP_STEP_RAD, 100);
+        assert!(
+            step_100 * 100.0 <= MAX_TELEOP_VEL_RAD_S + 1e-9,
+            "100 Hz velocity exceeded ceiling: {}",
+            step_100 * 100.0
+        );
+
+        // tau_ff > 50% URDF effort limit rejected, and omitting tau_ff resets tau_ff_target to 0.
+        let state = serve_state(true, "sec");
+        {
+            let mut s = state.teleop.lock().unwrap();
+            s.active = true;
+            s.ids = vec![1];
+            s.q_cmd = vec![0.0];
+            s.q_target = vec![0.0];
+            s.q_meas = vec![0.0];
+            s.tau_ff = vec![0.0];
+            s.tau_ff_target = vec![0.0];
+        }
+        let over_env = urdf_effort_limit(1) * TELEOP_TAU_FF_FRACTION + 1.0;
+        let (st_over, _) = route(
+            &state,
+            &http_request("POST", "/teleop/setpoint", Some("sec"), &format!(r#"{{"seq":1,"q":[0.0],"tau_ff":[{over_env}]}}"#)),
+        );
+        assert_eq!(st_over, 400);
+        let (st_set, _) = route(
+            &state,
+            &http_request("POST", "/teleop/setpoint", Some("sec"), r#"{"seq":2,"q":[0.0],"tau_ff":[1.5]}"#),
+        );
+        assert_eq!(st_set, 200);
+        assert!((state.teleop.lock().unwrap().tau_ff_target[0] - 1.5).abs() < 1e-9);
+        let (st_omit, _) = route(
+            &state,
+            &http_request("POST", "/teleop/setpoint", Some("sec"), r#"{"seq":3,"q":[0.0]}"#),
+        );
+        assert_eq!(st_omit, 200);
+        assert_eq!(state.teleop.lock().unwrap().tau_ff_target[0], 0.0);
+
+        // Blocked arm joint triggers following-error fault abort.
+        let slot = Arc::new(Mutex::new(TeleopSlot {
+            hz: 100,
+            watchdog_ms: 500,
+            max_step_rad: MAX_TELEOP_STEP_RAD,
+            ..TeleopSlot::default()
+        }));
+        let wake = Arc::new(Condvar::new());
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let slot_t = Arc::clone(&slot);
+        let wake_t = Arc::clone(&wake);
+        let handle = thread::spawn(move || {
+            let mock = MockBus::new(&[(1, 0.0)]).blocked_above(1, 0.05);
+            let _ = run_teleop_loop(
+                mock,
+                vec![1],
+                vec![model("rs-00")],
+                vec![50.0],
+                vec![3.0],
+                0,
+                0,
+                &slot_t,
+                &wake_t,
+                Some(ready_tx),
+            );
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        {
+            let mut s = slot.lock().unwrap();
+            s.last_seq = 1;
+            s.last_rx = Instant::now();
+            s.q_target = vec![1.5];
+        }
+        handle.join().unwrap();
+        let s = slot.lock().unwrap();
+        assert!(!s.active);
+        assert!(
+            s.fault.as_deref().unwrap_or("").contains("following error"),
+            "expected following error fault, got {:?}",
+            s.fault
+        );
+
+        // Single-writer bus safety: GET /pose must return 409 while playing=true and teleop is not active.
+        let busy_state = serve_state(true, "sec");
+        busy_state.playing.store(true, Ordering::SeqCst);
+        let (st_busy_pose, _) = route(&busy_state, &http_request("GET", "/pose", Some("sec"), ""));
+        assert_eq!(st_busy_pose, 409);
     }
 }

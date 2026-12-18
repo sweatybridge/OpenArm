@@ -307,6 +307,8 @@ class WebRTCTeleopPeer:
                 if not isinstance(frame, dict):
                     return
                 if frame.get("type") == "stop":
+                    if self._forwarder is not None:
+                        self._forwarder._pending = None
                     if self._on_stop_control is not None:
                         is_estop = bool(frame.get("emergency", False) or frame.get("force", False))
                         _spawn(self._on_stop_control(self.peer_id, is_estop))

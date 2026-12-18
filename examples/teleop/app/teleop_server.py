@@ -194,15 +194,16 @@ async def handle_teleop_start(request: web.Request) -> web.Response:
     if peer_id is not None and peer_id not in peers:
         return web.json_response({"ok": False, "error": "unknown or disconnected peer_id"}, status=404)
 
-    # Safety-critical motion parameters (watchdog_ms, pos_scale, min_z, relative_clutch)
-    # are owned by server configuration/env, never loosened by untrusted client requests.
+    # Safety-critical motion parameters (hz, watchdog_ms, max_step_rad, pos_scale, min_z,
+    # relative_clutch, allow_unverified_partner) are owned by server configuration/env,
+    # never loosened by untrusted client requests.
     start_body: dict[str, Any] = {
         "arm": body.get("arm") or request.app[APP_DEFAULT_ARM],
         "relative_clutch": _env_truthy("REBOT_TELEOP_RELATIVE_CLUTCH", "0"),
+        "allow_unverified_partner": _env_truthy("REBOT_TELEOP_ALLOW_NO_PARTNER", "0"),
     }
-    if body.get("hz") is not None:
-        start_body["hz"] = body["hz"]
     for env_name, key in (
+        ("REBOT_TELEOP_HZ", "hz"),
         ("REBOT_TELEOP_WATCHDOG_MS", "watchdog_ms"),
         ("REBOT_TELEOP_MAX_STEP_RAD", "max_step_rad"),
         ("REBOT_TELEOP_POS_SCALE", "pos_scale"),
@@ -261,6 +262,7 @@ async def handle_teleop_stop(request: web.Request) -> web.Response:
             manager.stop,
             None if is_estop else session_id,
             owner_peer_id=None if is_estop else owner_peer_id,
+            emergency=is_estop,
         )
     except PermissionError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=403)
@@ -335,6 +337,7 @@ async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
         res = await asyncio.to_thread(
             manager.stop,
             owner_peer_id=None if is_estop else pid,
+            emergency=is_estop,
         )
         if res.get("stopped"):
             _broadcast_control_status(
@@ -451,13 +454,21 @@ def create_app(
     app[APP_TOKEN] = (os.environ.get("REBOT_TOKEN", "") if token is None else token).strip()
     execute_flag = _env_truthy("REBOT_EXECUTE", "0") if execute is None else bool(execute)
     app[APP_EXECUTE_FN] = lambda: execute_flag
-    default_b601_url = os.environ.get("REBOT_EDGE_URL", "http://127.0.0.1:8081").strip()
-    default_b601_token = os.environ.get("REBOT_EDGE_TOKEN", "").strip()
-    resolved_arms = (
-        arms
-        if arms is not None
-        else multi_arm.load_arm_registry(default_b601_url, default_b601_token)
-    )
+    if arms is not None:
+        resolved_arms = arms
+    else:
+        explicit_b601 = os.environ.get("REBOT_EDGE_URL", "").strip()
+        default_b601_url = explicit_b601 or "http://127.0.0.1:8081"
+        default_b601_token = os.environ.get("REBOT_EDGE_TOKEN", "").strip()
+        resolved_arms = multi_arm.load_arm_registry(default_b601_url, default_b601_token)
+        # Avoid registering an unconfigured default b601 when only SO101_EDGE_URL is set,
+        # so single-arm SO-101 setups don't fail closed waiting for a non-existent partner.
+        if (
+            not explicit_b601
+            and "so101" in resolved_arms
+            and not os.environ.get("REBOT_ARMS_JSON", "").strip()
+        ):
+            resolved_arms.pop("b601", None)
     app[APP_ARMS_FN] = lambda: resolved_arms
     app[APP_DEFAULT_ARM] = default_arm or ("so101" if "so101" in resolved_arms else next(iter(resolved_arms), "b601"))
     app[APP_MANAGER] = manager or teleop.TeleopManager(
