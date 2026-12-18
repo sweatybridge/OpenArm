@@ -48,20 +48,6 @@ python examples/teleop/app/teleop_server.py --port 8444
 
 Open `http://localhost:8444` in Chrome or Edge (Web Serial + WebCodecs work over plain HTTP on `localhost`; pass `--cert` and `--key` for HTTPS over LAN/WAN).
 
-## Quickstart (Docker Compose)
-
-```bash
-cd examples/teleop
-cp .env.example .env
-# Edit .env: set REBOT_EXECUTE=1 and your edge URL(s)
-
-# Without USB camera device passthrough (or using RTSP / video=none):
-docker compose up -d --build
-
-# With a Linux host USB camera (/dev/video0):
-docker compose -f compose.yaml -f compose.usb.yaml up -d --build
-```
-
 ## Leader Calibration (Zero-Config via EEPROM)
 
 No calibration JSON files are needed on client or server for any SO-101 leader calibrated with `so101-edge calibrate` or LeRobot:
