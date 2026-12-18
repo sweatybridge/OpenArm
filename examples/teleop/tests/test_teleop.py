@@ -542,68 +542,109 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
             b_srv.shutdown()
             b_srv.server_close()
 
-    def test_server_side_leader_calibration_file_and_ticks_conversion(self):
-        import os
-        import tempfile
+    def test_client_eeprom_auto_calibration_in_node(self):
+        import shutil
+        import subprocess
 
-        cal_doc = {
-            "shoulder_pan": {"id": 1, "drive_mode": 0, "homing_offset": -100, "range_min": 800, "range_max": 3300},
-            "shoulder_lift": {"id": 2, "drive_mode": 1, "homing_offset": 0, "range_min": 900, "range_max": 3200},
-            "elbow_flex": {"id": 3, "drive_mode": 0, "homing_offset": 0, "range_min": 950, "range_max": 3150},
-            "wrist_flex": {"id": 4, "drive_mode": 0, "homing_offset": 0, "range_min": 900, "range_max": 3200},
-            "wrist_roll": {"id": 5, "drive_mode": 0, "homing_offset": 0, "range_min": 500, "range_max": 3600},
-            "gripper": {"id": 6, "drive_mode": 0, "homing_offset": 50, "range_min": 2000, "range_max": 3000},
-        }
-        with tempfile.TemporaryDirectory() as td:
-            cal_path = Path(td) / "leader-calibration.json"
-            cal_path.write_text(json.dumps(cal_doc), encoding="utf-8")
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        js_path = Path(__file__).resolve().parent.parent / "web" / "teleop.js"
+        script = f"""
+        const assert = require('assert');
+        const T = require({json.dumps(str(js_path))});
 
-            # Load via REBOT_LEADER_CALIBRATION env var
-            old_env = os.environ.get("REBOT_LEADER_CALIBRATION")
-            try:
-                os.environ["REBOT_LEADER_CALIBRATION"] = str(cal_path)
-                cal = teleop.load_leader_calibration_from_env()
-            finally:
-                if old_env is None:
-                    os.environ.pop("REBOT_LEADER_CALIBRATION", None)
-                else:
-                    os.environ["REBOT_LEADER_CALIBRATION"] = old_env
+        function makeReply(id, params) {{
+          const body = new Uint8Array(params.length + 6);
+          body[0] = 0xff; body[1] = 0xff; body[2] = id; body[3] = params.length + 2; body[4] = 0;
+          for (let i = 0; i < params.length; i += 1) body[5 + i] = params[i] & 0xff;
+          body[body.length - 1] = T.feetechChecksum(body.subarray(0, body.length - 1));
+          return body;
+        }}
 
-            self.assertIsNotNone(cal)
-            assert cal is not None
-            self.assertEqual(cal.source, "leader-calibration.json")
-            self.assertFalse(cal.apply_homing_offset)
+        function makeFakePort(eepromMin, eepromMax, gripTick) {{
+          const queue = [];
+          let waiter = null;
+          const push = (bytes) => {{
+            if (waiter) {{
+              const w = waiter;
+              waiter = null;
+              w({{ value: bytes, done: false }});
+            }} else {{
+              queue.push(bytes);
+            }}
+          }};
+          return {{
+            async open() {{}},
+            async close() {{}},
+            writable: {{
+              getWriter: () => ({{
+                async write(pkt) {{
+                  const id = pkt[2];
+                  const inst = pkt[4];
+                  if (inst === 0x03) {{
+                    // Torque disable ACK
+                    push(makeReply(id, []));
+                  }} else if (inst === 0x02 && pkt[5] === T.ADDR_MIN_POSITION_LIMIT && pkt[6] === 4) {{
+                    push(makeReply(id, [
+                      eepromMin & 0xff, (eepromMin >> 8) & 0xff,
+                      eepromMax & 0xff, (eepromMax >> 8) & 0xff,
+                    ]));
+                  }} else if (inst === 0x82 && pkt[5] === T.ADDR_PRESENT_POSITION) {{
+                    // Sync read reply for IDs 1..6
+                    const replies = [];
+                    for (let sid = 1; sid <= 6; sid += 1) {{
+                      const pos = sid === 6 ? gripTick : 2047;
+                      replies.push(makeReply(sid, [pos & 0xff, (pos >> 8) & 0xff]));
+                    }}
+                    const total = replies.reduce((n, r) => n + r.length, 0);
+                    const merged = new Uint8Array(total);
+                    let off = 0;
+                    for (const r of replies) {{ merged.set(r, off); off += r.length; }}
+                    push(merged);
+                  }}
+                }},
+                releaseLock() {{}},
+              }}),
+            }},
+            readable: {{
+              getReader: () => ({{
+                read() {{
+                  if (queue.length > 0) return Promise.resolve({{ value: queue.shift(), done: false }});
+                  return new Promise((resolve) => {{ waiter = resolve; }});
+                }},
+                async cancel() {{
+                  if (waiter) {{ const w = waiter; waiter = null; w({{ done: true }}); }}
+                }},
+                releaseLock() {{}},
+              }}),
+            }},
+          }};
+        }}
 
-            # Default mode (EEPROM already homed): motor 1 at 2047 -> 0 rad; motor 2 (drive_mode=1) at +1024 -> -pi/2;
-            # gripper at 3000 -> 1.5 rad, at 2000 -> 0.0 rad.
-            q = teleop.ticks_to_radians([2047, 2047 + 1024, 2047, 2047, 2047, 3000], cal)
-            self.assertAlmostEqual(q[0], 0.0, places=4)
-            self.assertAlmostEqual(q[1], -np.pi / 2.0, places=4)
-            self.assertAlmostEqual(q[5], 1.5, places=4)
+        (async () => {{
+          // 1. Calibrated gripper EEPROM (2000..3000): tick 3000 -> 1.5 rad, tick 2500 -> 0.75 rad
+          const busCal = new T.WebSerialFeetechBus(makeFakePort(2000, 3000, 2500));
+          await busCal.open();
+          assert.deepStrictEqual(busCal.calibration, {{ gripper: {{ id: 6, range_min: 2000, range_max: 3000 }} }});
+          const qCal = await busCal.readRadians();
+          assert.strictEqual(qCal[0], 0);
+          assert.strictEqual(qCal[5], 0.75);
+          await busCal.close();
 
-            q_closed = teleop.ticks_to_radians([2047, 2047, 2047, 2047, 2047, 2000], cal)
-            self.assertAlmostEqual(q_closed[5], 0.0, places=4)
+          // 2. Factory-default uncalibrated EEPROM (0..4095): ignored (calibration=null), falls back to midpoint
+          const busDef = new T.WebSerialFeetechBus(makeFakePort(0, 4095, 2047 + 512));
+          await busDef.open();
+          assert.strictEqual(busDef.calibration, null);
+          const qDef = await busDef.readRadians();
+          assert.ok(Math.abs(qDef[5] - Math.PI / 4) < 1e-4);
+          await busDef.close();
 
-            # Optional software homing_offset mode for un-homed servos
-            cal_sw = teleop.LeaderCalibration.from_file(cal_path, apply_homing_offset=True)
-            # homing_offset=-100 -> raw tick 1947 maps to (1947 - (-100)) = 2047 -> 0.0 rad
-            q_sw = teleop.ticks_to_radians([1947, 2047, 2047, 2047, 2047, 2050], cal_sw)
-            self.assertAlmostEqual(q_sw[0], 0.0, places=4)
-            self.assertAlmostEqual(q_sw[5], 0.0, places=4)
-
-            # Invalid ticks rejected
-            with self.assertRaises(ValueError):
-                teleop.ticks_to_radians([2047, 2047, 2047, 2047, 2047, 4096], cal)
-            with self.assertRaises(ValueError):
-                teleop.ticks_to_radians([2047, 2047], cal)
-
-            # Missing explicit file raises FileNotFoundError instead of silently continuing
-            os.environ["REBOT_LEADER_CALIBRATION"] = str(Path(td) / "does-not-exist.json")
-            try:
-                with self.assertRaises(FileNotFoundError):
-                    teleop.load_leader_calibration_from_env()
-            finally:
-                os.environ.pop("REBOT_LEADER_CALIBRATION", None)
+          console.log('EEPROM_AUTO_CAL_OK');
+        }})().catch((err) => {{ console.error(err); process.exit(1); }});
+        """
+        proc = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True)
+        self.assertIn("EEPROM_AUTO_CAL_OK", proc.stdout)
 
     def test_standalone_teleop_server_routes_auth_and_offer_lifecycle(self):
         import asyncio
@@ -615,10 +656,6 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
 
         s_state = _MockEdgeState("so101", [0.0, 0.0, 0.0, 0.0, 0.0, 0.5])
         s_srv, s_url = _start_mock_edge(s_state)
-        leader_cal = teleop.LeaderCalibration.from_dict(
-            {"gripper": {"id": 6, "range_min": 2000, "range_max": 3000}},
-            source="bench-leader.json",
-        )
 
         async def _run():
             arms = {"so101": multi_arm.ArmSpec("so101", "so101", s_url)}
@@ -627,8 +664,6 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
                 execute=True,
                 arms=arms,
                 default_video_source=teleop_video.VideoSourceSpec(mode="usb", usb_device="/dev/video0"),
-                leader_calibration=leader_cal,
-                load_calibration_from_env=False,
             )
             closed_peers: list[str] = []
 
@@ -642,14 +677,13 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
                     await self._on_close(self.session_id)
 
             async def _fake_accept(offer_sdp, offer_type, session_id, forward_fn, on_close, **kwargs):
-                # Exercise in-process forward_fn with RAW 12-bit ticks converted via server-side calibration
+                # Exercise in-process forward_fn directly (no planner HTTP hop)
                 code, reply = await forward_fn(
-                    {"seq": 1, "ticks": [2047, 2047, 2047, 2047, 2047, 3000], "clutch": True}
+                    {"seq": 1, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 1.5], "clutch": True}
                 )
                 self.assertEqual(code, 200)
                 self.assertTrue(reply["ok"])
                 self.assertEqual(reply["state"], "tracking")
-                # Gripper moved toward 1.5 rad (clamped by max_step_rad=0.08 from initial 0.5 -> 0.58)
                 self.assertGreater(reply["q_cmd"][5], 0.5)
                 return _StubPeer(session_id, on_close), {"sdp": "v=0\r\n", "type": "answer"}
 
@@ -661,8 +695,6 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
                 self.assertTrue(h["ok"])
                 self.assertTrue(h["auth_required"])
                 self.assertEqual(h["video"]["mode"], "usb")
-                self.assertEqual(h["leader_calibration"]["loaded"], True)
-                self.assertEqual(h["leader_calibration"]["source"], "bench-leader.json")
                 self.assertEqual([a["id"] for a in h["arms"]], ["so101"])
 
                 for asset in ("/", "/teleop.js", "/webcodecs-player.js"):
@@ -684,9 +716,7 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
 
                 r_st = await client.get("/teleop/status", headers=headers)
                 self.assertEqual(r_st.status, 200)
-                st_doc = await r_st.json()
-                self.assertFalse(st_doc["active"])
-                self.assertEqual(st_doc["leader_calibration"]["source"], "bench-leader.json")
+                self.assertFalse((await r_st.json())["active"])
 
                 # 3. Invalid video_source rejected with 400 BEFORE acquiring edge lease
                 r_bad_vid = await client.post(
@@ -697,7 +727,7 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
                 self.assertEqual(r_bad_vid.status, 400)
                 self.assertFalse(s_state.active)
 
-                # 4. Valid offer acquires lease, runs in-process forward_fn with raw ticks, and /teleop/stop releases cleanly
+                # 4. Valid offer acquires lease, runs in-process forward_fn, and /teleop/stop releases cleanly
                 with mock.patch.object(teleop_webrtc, "accept_webrtc_offer", side_effect=_fake_accept):
                     r_ok = await client.post(
                         "/teleop/webrtc/offer",

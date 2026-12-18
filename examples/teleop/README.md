@@ -43,12 +43,12 @@ docker compose up -d --build
 docker compose -f compose.yaml -f compose.usb.yaml up -d --build
 ```
 
-## Server-Side Leader Calibration
+## Leader Calibration (Zero-Config via EEPROM)
 
-The browser streams raw 12-bit STS3215 encoder ticks (`[t1..t6]`) over WebRTC and the server converts them to joint radians using a server-side calibration JSON (exact same LeRobot / `so101-edge calibrate` format):
+No calibration JSON files are needed on client or server for any SO-101 leader calibrated with `so101-edge calibrate` or LeRobot:
 
-1. Place your leader arm's calibration file at `examples/teleop/config/leader-calibration.json` (auto-loaded if present), **or** set `REBOT_LEADER_CALIBRATION=/path/to/leader-calibration.json`.
-2. Because `so101-edge calibrate` / LeRobot writes `homing_offset` into servo EEPROM, the server uses `range_min`/`range_max` (for gripper normalization) and `drive_mode` (for axis sign) without double-subtracting `homing_offset`. Set `REBOT_LEADER_APPLY_HOMING_OFFSET=1` only for un-homed servos.
+- Joints `1..5`: each STS3215 servo applies its EEPROM `homing_offset` in hardware when reporting `present_position`.
+- Gripper (`id: 6`): on connect, `teleop.js` reads `min_position_limit` and `max_position_limit` (EEPROM addrs `9..12`) from motor 6 and maps `[range_min, range_max] -> [0.0, 1.5]` rad automatically (falling back to midpoint scaling for factory-default `0..4095` servos).
 
 ## Safety Guarantees
 

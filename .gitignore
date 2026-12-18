@@ -22,10 +22,9 @@ examples/host/tests/.e2e-*
 examples/host/config/tls/*.pem
 examples/host/export/
 
-# Standalone teleop stack local secrets/certs/calibration (examples/teleop)
+# Standalone teleop stack local secrets/certs (examples/teleop)
 examples/teleop/.env
 examples/teleop/config/tls/*.pem
-examples/teleop/config/leader-calibration.json
 
 # CAD visual meshes (~37 MB, fetched on demand by app/cad/fetch.py)
 examples/host/app/cad/meshes/

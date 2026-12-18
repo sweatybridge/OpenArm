@@ -20,6 +20,7 @@
   const INST_READ = 0x02;
   const INST_WRITE = 0x03;
   const INST_SYNC_READ = 0x82;
+  const ADDR_MIN_POSITION_LIMIT = 9; // 4 bytes: min_position_limit (u16 LE) + max_position_limit (u16 LE)
   const ADDR_TORQUE_ENABLE = 40;
   const ADDR_PRESENT_POSITION = 56;
   const STS_RESOLUTION = 4096;
@@ -180,6 +181,15 @@
       this._reader = this.port.readable.getReader();
       this._pendingRead = null;
       await this.disableTorque();
+      if (!this.calibration) {
+        try {
+          const gripperId = this.ids.includes(6) ? 6 : this.ids[this.ids.length - 1];
+          this.calibration = await this.readGripperLimitsFromEeprom(gripperId);
+        } catch {
+          // Non-fatal: fall back to midpoint gripper scaling if EEPROM read fails.
+          this.calibration = null;
+        }
+      }
     }
 
     async close() {
@@ -272,6 +282,33 @@
       this._rxBuf = new Uint8Array(0);
     }
 
+    /**
+     * Read calibrated `[min_position_limit, max_position_limit]` from the gripper
+     * servo's STS3215 EEPROM (addrs 9..12). Returns `{ gripper: { id, range_min, range_max } }`
+     * when valid calibrated bounds are programmed, or `null` for factory-default (`0..4095`).
+     */
+    async readGripperLimitsFromEeprom(gripperId = 6) {
+      await this._write(buildReadPacket(gripperId, ADDR_MIN_POSITION_LIMIT, 4));
+      const replies = await this._readPackets(1, 30);
+      for (const pkt of replies) {
+        if (pkt.id === gripperId && pkt.params.length >= 4) {
+          const rangeMin = pkt.params[0] | (pkt.params[1] << 8);
+          const rangeMax = pkt.params[2] | (pkt.params[3] << 8);
+          if (
+            rangeMin >= 0 &&
+            rangeMax < STS_RESOLUTION &&
+            rangeMax > rangeMin &&
+            !(rangeMin === 0 && rangeMax === STS_RESOLUTION - 1)
+          ) {
+            return {
+              gripper: { id: gripperId, range_min: rangeMin, range_max: rangeMax },
+            };
+          }
+        }
+      }
+      return null;
+    }
+
     async readTicks() {
       const ticks = {};
       const validIds = new Set(this.ids);
@@ -294,15 +331,6 @@
         }
       }
       return ticks;
-    }
-
-    async readTicksArray() {
-      const ticks = await this.readTicks();
-      const missing = this.ids.filter((id) => ticks[id] === undefined);
-      if (missing.length > 0) {
-        throw new Error(`missing encoder reply from servo IDs: ${missing.join(", ")}`);
-      }
-      return this.ids.map((id) => ticks[id]);
     }
 
     async readRadians() {
@@ -488,12 +516,6 @@
           channel.send(JSON.stringify({ seq, t_ms: Date.now(), q, clutch }));
           return true;
         },
-        sendTicks(ticks, clutch = true) {
-          if (channel.readyState !== "open") return false;
-          seq += 1;
-          channel.send(JSON.stringify({ seq, t_ms: Date.now(), ticks, clutch }));
-          return true;
-        },
         stop() {
           closed = true;
           if (channel.readyState === "open") {
@@ -517,10 +539,10 @@
 
   /**
    * High-level browser teleop loop:
-   * 1. Opens the USB-connected SO-101 leader via Web Serial (disabling torque)
+   * 1. Opens the USB-connected SO-101 leader via Web Serial (disabling torque and
+   *    auto-reading motor 6's calibrated gripper limits from STS3215 EEPROM)
    * 2. Connects an unordered WebRTC DataChannel
-   * 3. Streams 50 Hz raw 12-bit ticks (for server-side calibration) or radians if
-   *    an explicit client-side `calibration` object was supplied
+   * 3. Streams 50 Hz joint radians while `getClutch()` returns true
    */
   async function startWebSerialTeleop({
     arm = "b601",
@@ -572,21 +594,13 @@
     }
 
     const periodMs = Math.max(10, Math.round(1000 / Math.max(10, Math.min(100, hz))));
-    const useClientCal = Boolean(calibration);
 
     (async () => {
       while (running) {
         const t0 = performance.now();
         try {
-          let sent = false;
-          if (useClientCal) {
-            const q = await bus.readRadians();
-            sent = running && link.sendPose(q, Boolean(getClutch()));
-          } else {
-            const ticks = await bus.readTicksArray();
-            sent = running && link.sendTicks(ticks, Boolean(getClutch()));
-          }
-          if (!sent) {
+          const q = await bus.readRadians();
+          if (!running || !link.sendPose(q, Boolean(getClutch()))) {
             break;
           }
         } catch (err) {
@@ -605,6 +619,7 @@
       sessionId: link.sessionId,
       arm: link.arm,
       mode: link.mode,
+      calibration: bus.calibration,
       stop,
     };
   }
@@ -612,6 +627,7 @@
   return {
     STS_MIDPOINT,
     STS_RESOLUTION,
+    ADDR_MIN_POSITION_LIMIT,
     ADDR_TORQUE_ENABLE,
     ADDR_PRESENT_POSITION,
     feetechChecksum,
