@@ -63,7 +63,7 @@ No calibration JSON files are needed on client or server for any SO-101 leader c
 
 - **Multi-viewer camera, exclusive control lease & deadman watchdog**: Multiple clients can view the live camera simultaneously, while only one operator holds control of an arm at a time. Both `examples/edge-rust` and `examples/so101-edge` hold an exclusive lease and stop/hold the arm automatically if frames pause longer than `watchdog_ms` (default 250 ms). Do not run `examples/host` planner executions against the same arm concurrently.
 - **Pose-match gate & deadman clutch**: SO-101→SO-101 waits until the leader matches the follower pose within `0.15 rad` (or uses `relative_clutch`), and SO-101→B601 requires holding **Space** (or press-and-hold **Hold Clutch**) for relative Cartesian retargeting.
-- **Gentle disconnect vs immediate E-Stop**: Releasing control (**Disconnect Leader**) or idle timeout gently returns B601 home while holding the current gripper jaw position; pressing **Esc** or clicking **E-Stop** triggers an immediate torque cut (`POST /teleop/stop {"emergency": true}`).
+- **Gentle return home on every stop**: Releasing control (**Disconnect Leader**), idle timeout, or pressing **Esc** / **E-Stop** (available to any viewer) stops teleop immediately and gently returns B601 home while holding the current gripper jaw position before disabling torque (matching agent mode so the arm never drops under gravity).
 
 ## Tests
 
