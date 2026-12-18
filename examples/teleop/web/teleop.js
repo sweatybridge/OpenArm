@@ -296,6 +296,15 @@
       return ticks;
     }
 
+    async readTicksArray() {
+      const ticks = await this.readTicks();
+      const missing = this.ids.filter((id) => ticks[id] === undefined);
+      if (missing.length > 0) {
+        throw new Error(`missing encoder reply from servo IDs: ${missing.join(", ")}`);
+      }
+      return this.ids.map((id) => ticks[id]);
+    }
+
     async readRadians() {
       const ticks = await this.readTicks();
       const missing = this.ids.filter((id) => ticks[id] === undefined);
@@ -479,6 +488,12 @@
           channel.send(JSON.stringify({ seq, t_ms: Date.now(), q, clutch }));
           return true;
         },
+        sendTicks(ticks, clutch = true) {
+          if (channel.readyState !== "open") return false;
+          seq += 1;
+          channel.send(JSON.stringify({ seq, t_ms: Date.now(), ticks, clutch }));
+          return true;
+        },
         stop() {
           closed = true;
           if (channel.readyState === "open") {
@@ -504,7 +519,8 @@
    * High-level browser teleop loop:
    * 1. Opens the USB-connected SO-101 leader via Web Serial (disabling torque)
    * 2. Connects an unordered WebRTC DataChannel
-   * 3. Streams 50 Hz poses while `getClutch()` returns true
+   * 3. Streams 50 Hz raw 12-bit ticks (for server-side calibration) or radians if
+   *    an explicit client-side `calibration` object was supplied
    */
   async function startWebSerialTeleop({
     arm = "b601",
@@ -556,13 +572,21 @@
     }
 
     const periodMs = Math.max(10, Math.round(1000 / Math.max(10, Math.min(100, hz))));
+    const useClientCal = Boolean(calibration);
 
     (async () => {
       while (running) {
         const t0 = performance.now();
         try {
-          const q = await bus.readRadians();
-          if (!running || !link.sendPose(q, Boolean(getClutch()))) {
+          let sent = false;
+          if (useClientCal) {
+            const q = await bus.readRadians();
+            sent = running && link.sendPose(q, Boolean(getClutch()));
+          } else {
+            const ticks = await bus.readTicksArray();
+            sent = running && link.sendTicks(ticks, Boolean(getClutch()));
+          }
+          if (!sent) {
             break;
           }
         } catch (err) {

@@ -43,6 +43,13 @@ docker compose up -d --build
 docker compose -f compose.yaml -f compose.usb.yaml up -d --build
 ```
 
+## Server-Side Leader Calibration
+
+The browser streams raw 12-bit STS3215 encoder ticks (`[t1..t6]`) over WebRTC and the server converts them to joint radians using a server-side calibration JSON (exact same LeRobot / `so101-edge calibrate` format):
+
+1. Place your leader arm's calibration file at `examples/teleop/config/leader-calibration.json` (auto-loaded if present), **or** set `REBOT_LEADER_CALIBRATION=/path/to/leader-calibration.json`.
+2. Because `so101-edge calibrate` / LeRobot writes `homing_offset` into servo EEPROM, the server uses `range_min`/`range_max` (for gripper normalization) and `drive_mode` (for axis sign) without double-subtracting `homing_offset`. Set `REBOT_LEADER_APPLY_HOMING_OFFSET=1` only for un-homed servos.
+
 ## Safety Guarantees
 
 - **Single-operator edge lease & deadman watchdog**: Both `examples/edge-rust` and `examples/so101-edge` hold an exclusive teleop lease and stop/hold the arm automatically if frames pause longer than `watchdog_ms` (default 250 ms). Do not run `examples/host` planner executions against the same arm concurrently.

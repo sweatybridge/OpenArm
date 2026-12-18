@@ -57,6 +57,7 @@ APP_MANAGER = web.AppKey("teleop_manager", teleop.TeleopManager)
 APP_PEERS = web.AppKey("teleop_peers", dict)
 APP_ICE_SERVERS = web.AppKey("ice_servers", str)
 APP_DEFAULT_VIDEO = web.AppKey("default_video_source", teleop_video.VideoSourceSpec)
+APP_LEADER_CAL = web.AppKey("leader_calibration", object)
 
 
 def _env_truthy(name: str, default: str = "0") -> bool:
@@ -102,6 +103,7 @@ async def handle_health(request: web.Request) -> web.Response:
     arms: dict[str, multi_arm.ArmSpec] = request.app[APP_ARMS_FN]()
     manager: teleop.TeleopManager = request.app[APP_MANAGER]
     default_vid: teleop_video.VideoSourceSpec = request.app[APP_DEFAULT_VIDEO]
+    cal = request.app[APP_LEADER_CAL]
     return web.json_response({
         "ok": True,
         "service": "rebot-teleop",
@@ -113,8 +115,19 @@ async def handle_health(request: web.Request) -> web.Response:
             for spec in arms.values()
         ],
         "video": default_vid.public_summary(),
+        "leader_calibration": cal.public_summary() if cal is not None else {"loaded": False, "source": "default"},
         "active": manager.active_arm_id() is not None,
         "active_arm": manager.active_arm_id(),
+    })
+
+
+async def handle_teleop_ice(request: web.Request) -> web.Response:
+    denied = _check_auth(request)
+    if denied is not None:
+        return denied
+    return web.json_response({
+        "ok": True,
+        "ice_servers": teleop_webrtc.parse_ice_servers(request.app[APP_ICE_SERVERS]),
     })
 
 
@@ -275,6 +288,8 @@ def create_app(
     ice_servers: str | None = None,
     default_video_source: teleop_video.VideoSourceSpec | None = None,
     default_arm: str | None = None,
+    leader_calibration: teleop.LeaderCalibration | None = None,
+    load_calibration_from_env: bool = True,
 ) -> web.Application:
     app = web.Application(client_max_size=1024 * 1024)
     app[APP_TOKEN] = (os.environ.get("REBOT_TOKEN", "") if token is None else token).strip()
@@ -283,9 +298,16 @@ def create_app(
     resolved_arms = arms if arms is not None else multi_arm.load_arms_from_env()
     app[APP_ARMS_FN] = lambda: resolved_arms
     app[APP_DEFAULT_ARM] = default_arm or ("so101" if "so101" in resolved_arms else next(iter(resolved_arms), "b601"))
+    resolved_cal = (
+        leader_calibration
+        if leader_calibration is not None
+        else (teleop.load_leader_calibration_from_env() if load_calibration_from_env else None)
+    )
+    app[APP_LEADER_CAL] = resolved_cal
     app[APP_MANAGER] = manager or teleop.TeleopManager(
         get_arms=app[APP_ARMS_FN],
         is_execute_enabled=app[APP_EXECUTE_FN],
+        leader_calibration=resolved_cal,
     )
     app[APP_PEERS] = {}
     app[APP_ICE_SERVERS] = os.environ.get("REBOT_ICE_SERVERS", "") if ice_servers is None else ice_servers
@@ -294,6 +316,7 @@ def create_app(
     for route, (fname, ctype) in STATIC_ASSETS.items():
         app.router.add_get(route, _build_asset_handler(fname, ctype))
     app.router.add_get("/health", handle_health)
+    app.router.add_get("/teleop/ice", handle_teleop_ice)
     app.router.add_get("/teleop/status", handle_teleop_status)
     app.router.add_post("/teleop/stop", handle_teleop_stop)
     app.router.add_post("/teleop/webrtc/offer", handle_teleop_webrtc_offer)
@@ -331,16 +354,19 @@ def main(argv: list[str] | None = None) -> int:
     app = create_app()
     ssl_ctx = _build_ssl_context(args.cert, args.key)
     scheme = "https" if ssl_ctx else "http"
-    vid = app["default_video_source"].public_summary()
+    vid = app[APP_DEFAULT_VIDEO].public_summary()
+    cal = app[APP_LEADER_CAL]
+    cal_summary = cal.public_summary() if cal is not None else {"loaded": False, "source": "default"}
     logging.info(
-        "reBot standalone teleop server v%s listening on %s://%s:%d (arms=%s, execute=%s, video=%s)",
+        "reBot standalone teleop server v%s listening on %s://%s:%d (arms=%s, execute=%s, video=%s, leader_cal=%s)",
         VERSION,
         scheme,
         args.host,
         args.port,
-        list(app["get_arms"]().keys()),
-        app["is_execute_enabled"](),
+        list(app[APP_ARMS_FN]().keys()),
+        app[APP_EXECUTE_FN](),
         vid,
+        cal_summary,
     )
     web.run_app(app, host=args.host, port=args.port, ssl_context=ssl_ctx, print=None)
     return 0

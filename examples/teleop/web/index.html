@@ -350,7 +350,10 @@
         if (h.arms.some((a) => a.id === cur)) armSelect.value = cur;
       }
       const vidSummary = h.video ? `${h.video.mode}${h.video.detail ? " " + h.video.detail : ""}` : "none";
-      footerServer.textContent = `server: v${h.version || "?"} · execute=${h.execute ? "ON" : "OFF"} · video=${vidSummary}`;
+      const calSummary = h.leader_calibration && h.leader_calibration.loaded
+        ? h.leader_calibration.source
+        : "default";
+      footerServer.textContent = `server: v${h.version || "?"} · execute=${h.execute ? "ON" : "OFF"} · video=${vidSummary} · cal=${calSummary}`;
       if (!h.execute && !activeSession) {
         setStatus("REBOT_EXECUTE=0 (dry)", "warn");
       }
