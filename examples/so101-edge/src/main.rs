@@ -486,7 +486,9 @@ fn play_trajectory_on_servos<B: ServoBus>(
 
 const DEFAULT_TELEOP_HZ: u64 = 50;
 const DEFAULT_TELEOP_WATCHDOG_MS: u64 = 250;
+const MAX_TELEOP_WATCHDOG_MS: u64 = 500;
 const DEFAULT_TELEOP_MAX_STEP_RAD: f64 = 0.08;
+const MAX_TELEOP_STEP_RAD: f64 = 0.12;
 const TELEOP_IDLE_ABORT_S: u64 = 10;
 const SO101_TELEOP_LIMITS: [(f64, f64); 6] = [
     (-1.93, 1.93),
@@ -533,7 +535,7 @@ impl Default for TeleopSlot {
 }
 
 fn clamp_teleop_step(q_prev: &[f64; 6], q_target: &[f64; 6], max_step: f64) -> [f64; 6] {
-    let limit = max_step.abs().clamp(0.005, 0.25);
+    let limit = max_step.abs().clamp(0.005, MAX_TELEOP_STEP_RAD);
     let mut out = [0.0; 6];
     for i in 0..6 {
         let delta = (q_target[i] - q_prev[i]).clamp(-limit, limit);
@@ -602,7 +604,11 @@ fn teleop_loop_on_servos<B: ServoBus>(
         s.watchdog_tripped = false;
         s.fault = None;
         s.active = true;
-        (s.hz.clamp(10, 100), s.watchdog_ms.clamp(100, 2000), s.max_step_rad)
+        (
+            s.hz.clamp(10, 100),
+            s.watchdog_ms.clamp(100, MAX_TELEOP_WATCHDOG_MS),
+            s.max_step_rad.clamp(0.005, MAX_TELEOP_STEP_RAD),
+        )
     };
     if let Some(tx) = ready_tx {
         let _ = tx.send(Ok(q_seed));
@@ -873,6 +879,14 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
             }),
         );
     }
+    if let Some(prev) = state
+        .teleop_thread
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let _ = prev.join();
+    }
     state.stop_flag.store(false, Ordering::SeqCst);
 
     let speed: f64 = request
@@ -1025,13 +1039,13 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
         .get("watchdog_ms")
         .and_then(|v| v.as_u64())
         .unwrap_or(DEFAULT_TELEOP_WATCHDOG_MS)
-        .clamp(100, 2000);
+        .clamp(100, MAX_TELEOP_WATCHDOG_MS);
     let max_step_rad = parsed
         .get("max_step_rad")
         .and_then(|v| v.as_f64())
         .filter(|v| v.is_finite())
         .unwrap_or(DEFAULT_TELEOP_MAX_STEP_RAD)
-        .clamp(0.005, 0.25);
+        .clamp(0.005, MAX_TELEOP_STEP_RAD);
 
     if state
         .playing
@@ -1112,10 +1126,31 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
             })
         }
     };
+    // Register handle BEFORE waiting on bring-up so a concurrent POST /stop
+    // always joins the thread and never returns 200 while servos are still live.
+    *state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
 
     match ready_rx.recv_timeout(Duration::from_secs(10)) {
         Ok(Ok(initial_q)) => {
-            *state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+            let aborted = state.teleop.lock().unwrap_or_else(|e| e.into_inner()).stop_requested
+                || state.stop_flag.load(Ordering::SeqCst);
+            if aborted {
+                if let Some(h) = state
+                    .teleop_thread
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    let _ = h.join();
+                }
+                return (
+                    503,
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "SO-101 teleop start aborted by stop",
+                    }),
+                );
+            }
             (
                 200,
                 serde_json::json!({
@@ -1129,7 +1164,14 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
             )
         }
         Ok(Err(msg)) => {
-            let _ = handle.join();
+            if let Some(h) = state
+                .teleop_thread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = h.join();
+            }
             (
                 503,
                 serde_json::json!({
@@ -1146,7 +1188,6 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
                 state.teleop_wake.notify_all();
             }
             state.stop_flag.store(true, Ordering::SeqCst);
-            *state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
             (
                 503,
                 serde_json::json!({
@@ -1177,7 +1218,15 @@ fn handle_teleop_setpoint(state: &ServerState, request: &Request) -> (u16, serde
             );
         }
     };
-    let seq = parsed.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+    let seq = match parsed.get("seq").and_then(|v| v.as_i64()) {
+        Some(n) if n >= 0 => n,
+        _ => {
+            return (
+                400,
+                serde_json::json!({ "ok": false, "error": "setpoint 'seq' must be a non-negative integer" }),
+            );
+        }
+    };
     let q_arr = match parsed.get("q").and_then(|v| v.as_array()) {
         Some(arr) if arr.len() == 6 => arr,
         _ => {
@@ -1915,5 +1964,37 @@ mod tests {
         assert!((next[0] - 0.05).abs() < 1e-9);
         assert!((next[1] + 0.05).abs() < 1e-9);
         assert!((next[2] - 0.02).abs() < 1e-9);
+
+        // Oversized max_step is unconditionally capped at MAX_TELEOP_STEP_RAD.
+        let capped = clamp_teleop_step(&prev, &target, 10.0);
+        assert!((capped[0] - MAX_TELEOP_STEP_RAD).abs() < 1e-9);
+        assert!((capped[1] + MAX_TELEOP_STEP_RAD).abs() < 1e-9);
+    }
+
+    #[test]
+    fn teleop_safety_kernel_caps_start_params_and_requires_explicit_seq() {
+        let state = mock_state(true, "secret");
+        // Attempt to widen watchdog_ms to 9000 and max_step_rad to 5.0 -> clamped to safety ceilings.
+        let (st, body) = route(
+            &state,
+            &req("POST", "/teleop/start", Some("secret"), r#"{"hz":50,"watchdog_ms":9000,"max_step_rad":5.0}"#),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(body["watchdog_ms"].as_u64(), Some(MAX_TELEOP_WATCHDOG_MS));
+        assert!((body["max_step_rad"].as_f64().unwrap() - MAX_TELEOP_STEP_RAD).abs() < 1e-9);
+
+        // Missing or negative seq must be rejected with 400.
+        for bad in [
+            r#"{"q":[0.0,0.0,0.0,0.0,0.0,0.6]}"#,
+            r#"{"seq":-1,"q":[0.0,0.0,0.0,0.0,0.0,0.6]}"#,
+            r#"{"seq":"1","q":[0.0,0.0,0.0,0.0,0.0,0.6]}"#,
+        ] {
+            let (st_bad, _) = route(&state, &req("POST", "/teleop/setpoint", Some("secret"), bad));
+            assert_eq!(st_bad, 400, "expected 400 for {bad}");
+        }
+
+        let (st_stop, _) = route(&state, &req("POST", "/teleop/stop", Some("secret"), "{}"));
+        assert_eq!(st_stop, 200);
+        assert!(!state.playing.load(Ordering::SeqCst));
     }
 }

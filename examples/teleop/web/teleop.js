@@ -660,7 +660,7 @@
     arm = "b601",
     hz = 50,
     baudRate = 1000000,
-    getClutch = () => true,
+    getClutch = () => false,
     onError = () => {},
     onStop = () => {},
   } = {}) {
@@ -699,6 +699,14 @@
       bus.setDisconnectListener(null);
       await bus.close();
       throw err;
+    }
+
+    // If the leader USB cable was unplugged while POST /teleop/start was in flight,
+    // immediately release the newly created server lease instead of leaking it.
+    if (!running) {
+      await peer.releaseControl({ sessionId, emergency: false });
+      await bus.close();
+      throw new Error("SO-101 leader USB cable disconnected during connect");
     }
 
     const periodMs = Math.max(10, Math.round(1000 / Math.max(10, Math.min(100, hz))));
@@ -753,7 +761,7 @@
     videoCanvas = null,
     videoSource = "",
     onVideoFrame = null,
-    getClutch = () => true,
+    getClutch = () => false,
     onTelemetry = () => {},
     onControlStatus = () => {},
     onError = () => {},

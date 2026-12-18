@@ -936,5 +936,266 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
         asyncio.run(_check_502())
 
 
+class TestSafetyKernelInvariants(unittest.TestCase):
+    """Automated invariants ensuring untrusted browser/network events cannot wedge or bypass safety."""
+
+    def test_omitted_clutch_fails_closed(self):
+        cfg = teleop.TeleopConfig(arm_id="so101", arm_kind="so101", relative_clutch=True)
+        sess = teleop.TeleopSession("s-fail-closed", cfg, np.zeros(6))
+        reply = sess.process_frame({"seq": 1, "q": [0.5, 0.5, 0.5, 0.5, 0.5, 1.0]}, now_s=1.0)
+        self.assertEqual(reply["state"], "disengaged")
+        self.assertEqual(reply["q_cmd"], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+    def test_peer_disconnect_during_inflight_start_aborts_and_stops_edge(self):
+        entered_edge_start = threading.Event()
+        release_edge_start = threading.Event()
+        edge_calls: list[str] = []
+
+        def _slow_edge(_spec, _method, path, body=None, timeout=10.0):
+            edge_calls.append(path)
+            if path == "/teleop/start":
+                entered_edge_start.set()
+                release_edge_start.wait(timeout=3.0)
+                return 200, {"ok": True, "arm_kind": "so101", "initial_q": [0.0] * 6}
+            if path == "/teleop/stop":
+                return 200, {"ok": True, "stopping": True}
+            return 200, {"ok": True}
+
+        arms = {"so101": multi_arm.ArmSpec("so101", "so101", "http://127.0.0.1:1")}
+        mgr = teleop.TeleopManager(
+            get_arms=lambda: arms,
+            is_execute_enabled=lambda: True,
+            edge_request_fn=_slow_edge,
+        )
+
+        outcome: dict[str, object] = {}
+
+        def _run_start():
+            try:
+                outcome["res"] = mgr.start({"arm": "so101"}, owner_peer_id="peer-A")
+            except Exception as exc:  # noqa: BLE001
+                outcome["err"] = exc
+
+        t = threading.Thread(target=_run_start)
+        t.start()
+        self.assertTrue(entered_edge_start.wait(timeout=2.0))
+
+        # Unrelated peer disconnecting must NOT abort peer-A's start.
+        other_stop = mgr.stop(owner_peer_id="peer-B")
+        self.assertFalse(other_stop["stopped"])
+
+        # Owning peer disconnecting mid-start MUST abort and stop edge cleanly.
+        owner_stop = mgr.stop(owner_peer_id="peer-A")
+        self.assertTrue(owner_stop["stopped"])
+        self.assertTrue(owner_stop.get("aborted_start"))
+        release_edge_start.set()
+        t.join(timeout=3.0)
+
+        self.assertIsInstance(outcome.get("err"), RuntimeError)
+        self.assertIn("/teleop/stop", edge_calls)
+        self.assertIsNone(mgr.active_arm_id())
+        self.assertFalse(mgr.status()["starting"])
+
+    def test_edge_error_rolls_back_q_cmd_and_connection_error_releases_lease(self):
+        mode = ["503"]
+
+        def _flaky_edge(_spec, _method, path, body=None, timeout=10.0):
+            if path == "/teleop/start":
+                return 200, {"ok": True, "arm_kind": "so101", "initial_q": [0.0] * 6}
+            if path == "/teleop/setpoint":
+                if mode[0] == "503":
+                    return 503, {"ok": False, "error": "transient busy"}
+                if mode[0] == "conn":
+                    raise RuntimeError("unreachable") from OSError("network down")
+                return 200, {"ok": True, "q_cmd": body["q"], "q_meas": body["q"]}
+            return 200, {"ok": True}
+
+        arms = {"so101": multi_arm.ArmSpec("so101", "so101", "http://127.0.0.1:1")}
+        mgr = teleop.TeleopManager(
+            get_arms=lambda: arms,
+            is_execute_enabled=lambda: True,
+            edge_request_fn=_flaky_edge,
+        )
+        mgr.start({"arm": "so101", "relative_clutch": True})
+
+        # Transient 503 must roll back session.q_cmd so server never diverges from edge.
+        r1 = mgr.frame({"seq": 1, "q": [0.1, 0.0, 0.0, 0.0, 0.0, 1.0], "clutch": True})
+        self.assertFalse(r1["edge_ok"])
+        self.assertEqual(mgr.status()["session"]["q_cmd"], [0.0] * 6)
+
+        # Edge ConnectionError must immediately release the control lease.
+        mode[0] = "conn"
+        with self.assertRaises(ConnectionError):
+            mgr.frame({"seq": 2, "q": [0.1, 0.0, 0.0, 0.0, 0.0, 1.0], "clutch": True})
+        self.assertIsNone(mgr.active_arm_id())
+
+    def test_idle_reaper_releases_frozen_operator_lease(self):
+        stop_calls = []
+
+        def _fake_edge(_spec, _method, path, body=None, timeout=10.0):
+            if path == "/teleop/start":
+                return 200, {"ok": True, "arm_kind": "so101", "initial_q": [0.0] * 6}
+            if path == "/teleop/stop":
+                stop_calls.append(True)
+                return 200, {"ok": True, "stopping": True}
+            return 200, {"ok": True}
+
+        arms = {"so101": multi_arm.ArmSpec("so101", "so101", "http://127.0.0.1:1")}
+        mgr = teleop.TeleopManager(
+            get_arms=lambda: arms,
+            is_execute_enabled=lambda: True,
+            edge_request_fn=_fake_edge,
+        )
+        mgr.start({"arm": "so101"}, owner_peer_id="frozen-peer")
+        t0 = mgr._session.last_rx_monotonic
+        self.assertIsNone(mgr.reap_idle_session(now_s=t0 + 5.0))
+        self.assertEqual(mgr.active_arm_id(), "so101")
+
+        reaped = mgr.reap_idle_session(now_s=t0 + 15.0)
+        self.assertIsNotNone(reaped)
+        self.assertTrue(reaped["stopped"])
+        self.assertIsNone(mgr.active_arm_id())
+        self.assertEqual(len(stop_calls), 1)
+
+    def test_server_policy_ignores_client_safety_overrides_caps_peers_and_guards_lan(self):
+        import asyncio
+        import os
+        from aiohttp.test_utils import TestClient, TestServer
+        import teleop_server
+        import teleop_video
+
+        seen_start_bodies: list[dict] = []
+
+        def _fake_edge(_spec, _method, path, body=None, timeout=10.0):
+            if path == "/teleop/start":
+                seen_start_bodies.append(dict(body or {}))
+                return 200, {"ok": True, "arm_kind": "so101", "initial_q": [0.0] * 6}
+            return 200, {"ok": True, "stopping": True}
+
+        arms = {"so101": multi_arm.ArmSpec("so101", "so101", "http://127.0.0.1:1")}
+        mgr = teleop.TeleopManager(
+            get_arms=lambda: arms,
+            is_execute_enabled=lambda: True,
+            edge_request_fn=_fake_edge,
+        )
+
+        async def _run():
+            app = teleop_server.create_app(
+                token="sec",
+                execute=True,
+                arms=arms,
+                manager=mgr,
+                default_video_source=teleop_video.VideoSourceSpec(mode="none"),
+                max_peers=1,
+            )
+            async with TestClient(TestServer(app)) as client:
+                headers = {"X-Rebot-Token": "sec"}
+                # Client attempts to loosen watchdog_ms, pos_scale, and relative_clutch -> must be ignored.
+                r = await client.post(
+                    "/teleop/start",
+                    headers=headers,
+                    json={"arm": "so101", "watchdog_ms": 2000, "pos_scale": 3.0, "relative_clutch": True},
+                )
+                self.assertEqual(r.status, 200)
+                body = await r.json()
+                self.assertEqual(body["watchdog_ms"], teleop.DEFAULT_WATCHDOG_MS)
+                self.assertEqual(seen_start_bodies[-1]["watchdog_ms"], teleop.DEFAULT_WATCHDOG_MS)
+                self.assertFalse(mgr._session.config.relative_clutch)
+                await client.post("/teleop/stop", headers=headers, json={"emergency": True})
+
+                # Client attempting arbitrary RTSP SSRF on /teleop/webrtc/offer must get 400.
+                r_ssrf = await client.post(
+                    "/teleop/webrtc/offer",
+                    headers=headers,
+                    json={"sdp": "v=0", "type": "offer", "video_source": "rtsp://10.0.0.1:554/stream"},
+                )
+                self.assertEqual(r_ssrf.status, 400)
+
+                # MAX_PEERS cap enforced with 503.
+                app[teleop_server.APP_PEERS]["p1"] = object()
+                r_cap = await client.post(
+                    "/teleop/webrtc/offer",
+                    headers=headers,
+                    json={"sdp": "v=0", "type": "offer"},
+                )
+                self.assertEqual(r_cap.status, 503)
+                app[teleop_server.APP_PEERS].clear()
+
+        asyncio.run(_run())
+
+        # Non-loopback REBOT_EXECUTE=1 without REBOT_TOKEN must be refused (exit code 2).
+        with unittest.mock.patch.dict(os.environ, {"REBOT_EXECUTE": "1", "REBOT_TOKEN": "", "REBOT_ALLOW_NO_TOKEN": "0"}):
+            rc = teleop_server.main(["--host", "0.0.0.0", "--port", "8444"])
+            self.assertEqual(rc, 2)
+
+    def test_usb_disconnect_during_claim_control_releases_lease_in_node(self):
+        import subprocess
+
+        js_path = APP_DIR.parent / "web" / "teleop.js"
+        script = f"""
+const assert = require('assert');
+const T = require({json.dumps(str(js_path))});
+
+(async () => {{
+  const released = [];
+  let triggerDisconnect = null;
+  let resolveClaim = null;
+
+  // Stub WebSerialFeetechBus.requestAndOpen to simulate a live port that disconnects mid-claimControl
+  const origOpen = T.WebSerialFeetechBus.requestAndOpen;
+  T.WebSerialFeetechBus.requestAndOpen = async () => ({{
+    calibration: {{}},
+    _closed: false,
+    setDisconnectListener(fn) {{ triggerDisconnect = fn; }},
+    async close() {{ this._closed = true; }},
+    async readRadians() {{ return [0, 0, 0, 0, 0, 0]; }},
+  }});
+
+  const fakePeer = {{
+    isOpen: () => true,
+    claimControl: () => new Promise((resolve) => {{ resolveClaim = resolve; }}),
+    releaseControl: async (opts) => {{ released.push(opts); }},
+    sendPose: () => true,
+  }};
+
+  const startPromise = T.startLeaderControl({{ peer: fakePeer, arm: 'b601', hz: 50 }});
+  // Yield so requestAndOpen finishes and claimControl is in flight
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(triggerDisconnect, 'disconnect listener must be installed');
+  assert.ok(resolveClaim, 'claimControl must be in flight');
+
+  // Pull the USB cable BEFORE claimControl resolves
+  triggerDisconnect();
+  resolveClaim({{ sessionId: 'sid-leaked-check', arm: 'b601', mode: 'cartesian' }});
+
+  let failed = false;
+  try {{
+    await startPromise;
+  }} catch (err) {{
+    failed = /disconnected/i.test(String(err.message));
+  }}
+  T.WebSerialFeetechBus.requestAndOpen = origOpen;
+  assert.strictEqual(failed, true, 'startLeaderControl must reject when USB unplugged mid-claim');
+  assert.ok(
+    released.some((r) => r.sessionId === 'sid-leaked-check'),
+    'must release newly claimed sessionId when USB unplugged mid-claim: ' + JSON.stringify(released)
+  );
+  console.log('USB_UNPLUG_MID_CLAIM_OK');
+}})().catch((err) => {{
+  console.error(err);
+  process.exit(1);
+}});
+"""
+        proc = subprocess.run(
+            ["node", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"node failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
+        self.assertIn("USB_UNPLUG_MID_CLAIM_OK", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

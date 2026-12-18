@@ -293,11 +293,25 @@
         onControlStatus: handleControlStatus,
         onTelemetry: (t) => {
           if (!activeControl || myPeerGen !== peerGen) return;
-          if (t.fault || t.edge_ok === false) {
+          const lostControl = Boolean(
+            t.session_released ||
+            t.fault ||
+            t.status === 409 ||
+            t.status === 403 ||
+            t.status === 502
+          );
+          if (lostControl || t.edge_ok === false) {
             const msg = t.fault || t.edge_error || t.error || "edge error";
             hudState.textContent = `fault: ${msg}`;
             hudState.className = "pill mono bad";
             setStatus(`fault: ${msg}`, "bad");
+            if (lostControl && activeControl) {
+              const c = activeControl;
+              activeControl = null;
+              clutchEngaged = false;
+              c.stop({ notifyServer: false });
+              renderControls();
+            }
             return;
           }
           if (t.watchdog_tripped) {
@@ -481,12 +495,15 @@
   });
 
   window.addEventListener("keydown", (ev) => {
-    const tag = (ev.target && ev.target.tagName) || "";
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    // E-Stop must ALWAYS work regardless of which form input or dropdown has focus.
     if (ev.code === "Escape") {
       ev.preventDefault();
       releaseLeaderControl({ emergency: true });
-    } else if (ev.code === "Space" && activeControl) {
+      return;
+    }
+    const tag = (ev.target && ev.target.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (ev.code === "Space" && activeControl) {
       // Prevent default on ALL Space keydown events (including repeats) so focused
       // header buttons can never be activated when releasing Space.
       ev.preventDefault();
@@ -525,6 +542,16 @@
       tokenWrap.hidden = !h.auth_required;
       remoteActiveArm = h.active ? (h.active_arm || "arm") : null;
       remoteOwnerPeerId = h.active ? (h.owner_peer_id || null) : null;
+      // Reconcile local leader loop if the server ended control (e.g. idle timeout or restart).
+      if (activeControl && !controlConnecting && (!h.active || (activePeer && h.owner_peer_id && h.owner_peer_id !== activePeer.peerId))) {
+        const c = activeControl;
+        activeControl = null;
+        clutchEngaged = false;
+        c.stop({ notifyServer: false });
+        hudState.textContent = "state: idle";
+        hudState.className = "pill mono";
+        setStatus(activePeer ? "watching video" : "idle", activePeer ? "ok" : "");
+      }
       if (Array.isArray(h.arms) && h.arms.length > 0 && !activeControl && !controlConnecting) {
         const cur = armSelect.value;
         armSelect.innerHTML = "";
