@@ -562,9 +562,18 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
           return body;
         }}
 
-        function makeFakePort(eepromMin, eepromMax, gripTick) {{
+        function mergeBytes(chunks) {{
+          const total = chunks.reduce((n, r) => n + r.length, 0);
+          const merged = new Uint8Array(total);
+          let off = 0;
+          for (const r of chunks) {{ merged.set(r, off); off += r.length; }}
+          return merged;
+        }}
+
+        function makeFakePort(limitsById, gripTick) {{
           const queue = [];
           let waiter = null;
+          const state = {{ closed: false }};
           const push = (bytes) => {{
             if (waiter) {{
               const w = waiter;
@@ -574,34 +583,43 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
               queue.push(bytes);
             }}
           }};
-          return {{
+          const port = {{
+            state,
             async open() {{}},
-            async close() {{}},
+            async close() {{ state.closed = true; }},
             writable: {{
               getWriter: () => ({{
                 async write(pkt) {{
                   const id = pkt[2];
                   const inst = pkt[4];
                   if (inst === 0x03) {{
-                    // Torque disable ACK
                     push(makeReply(id, []));
+                  }} else if (inst === 0x82 && pkt[5] === T.ADDR_MIN_POSITION_LIMIT && pkt[6] === 4) {{
+                    const replies = [];
+                    for (let sid = 1; sid <= 6; sid += 1) {{
+                      const lim = limitsById[sid];
+                      if (!lim) continue;
+                      replies.push(makeReply(sid, [
+                        lim[0] & 0xff, (lim[0] >> 8) & 0xff,
+                        lim[1] & 0xff, (lim[1] >> 8) & 0xff,
+                      ]));
+                    }}
+                    if (replies.length) push(mergeBytes(replies));
                   }} else if (inst === 0x02 && pkt[5] === T.ADDR_MIN_POSITION_LIMIT && pkt[6] === 4) {{
-                    push(makeReply(id, [
-                      eepromMin & 0xff, (eepromMin >> 8) & 0xff,
-                      eepromMax & 0xff, (eepromMax >> 8) & 0xff,
-                    ]));
+                    const lim = limitsById[id];
+                    if (lim) {{
+                      push(makeReply(id, [
+                        lim[0] & 0xff, (lim[0] >> 8) & 0xff,
+                        lim[1] & 0xff, (lim[1] >> 8) & 0xff,
+                      ]));
+                    }}
                   }} else if (inst === 0x82 && pkt[5] === T.ADDR_PRESENT_POSITION) {{
-                    // Sync read reply for IDs 1..6
                     const replies = [];
                     for (let sid = 1; sid <= 6; sid += 1) {{
                       const pos = sid === 6 ? gripTick : 2047;
                       replies.push(makeReply(sid, [pos & 0xff, (pos >> 8) & 0xff]));
                     }}
-                    const total = replies.reduce((n, r) => n + r.length, 0);
-                    const merged = new Uint8Array(total);
-                    let off = 0;
-                    for (const r of replies) {{ merged.set(r, off); off += r.length; }}
-                    push(merged);
+                    push(mergeBytes(replies));
                   }}
                 }},
                 releaseLock() {{}},
@@ -620,25 +638,38 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
               }}),
             }},
           }};
+          return port;
         }}
 
         (async () => {{
-          // 1. Calibrated gripper EEPROM (2000..3000): tick 3000 -> 1.5 rad, tick 2500 -> 0.75 rad
-          const busCal = new T.WebSerialFeetechBus(makeFakePort(2000, 3000, 2500));
+          // 1. All 6 servos calibrated -> succeeds and maps gripper [2000..3000] to [0..1.5] rad
+          const goodLimits = {{
+            1: [800, 3300], 2: [900, 3200], 3: [950, 3150],
+            4: [900, 3200], 5: [500, 3600], 6: [2000, 3000],
+          }};
+          const busCal = new T.WebSerialFeetechBus(makeFakePort(goodLimits, 2500));
           await busCal.open();
-          assert.deepStrictEqual(busCal.calibration, {{ gripper: {{ id: 6, range_min: 2000, range_max: 3000 }} }});
+          assert.deepStrictEqual(busCal.calibration.gripper, {{ id: 6, range_min: 2000, range_max: 3000 }});
           const qCal = await busCal.readRadians();
           assert.strictEqual(qCal[0], 0);
           assert.strictEqual(qCal[5], 0.75);
           await busCal.close();
 
-          // 2. Factory-default uncalibrated EEPROM (0..4095): ignored (calibration=null), falls back to midpoint
-          const busDef = new T.WebSerialFeetechBus(makeFakePort(0, 4095, 2047 + 512));
-          await busDef.open();
-          assert.strictEqual(busDef.calibration, null);
-          const qDef = await busDef.readRadians();
-          assert.ok(Math.abs(qDef[5] - Math.PI / 4) < 1e-4);
-          await busDef.close();
+          // 2. Uncalibrated servo (ID 2 still factory 0..4095, ID 6 span too narrow) -> rejected & port closed
+          const badLimits = {{
+            1: [800, 3300], 2: [0, 4095], 3: [950, 3150],
+            4: [900, 3200], 5: [500, 3600], 6: [2000, 2050],
+          }};
+          const badPort = makeFakePort(badLimits, 2047);
+          const busBad = new T.WebSerialFeetechBus(badPort);
+          let errMsg = '';
+          try {{
+            await busBad.open();
+          }} catch (err) {{
+            errMsg = String(err.message || err);
+          }}
+          assert.ok(errMsg.includes('uncalibrated') && errMsg.includes('2') && errMsg.includes('6'), 'unexpected error: ' + errMsg);
+          assert.strictEqual(badPort.state.closed, true, 'serial port must be closed on rejection');
 
           console.log('EEPROM_AUTO_CAL_OK');
         }})().catch((err) => {{ console.error(err); process.exit(1); }});

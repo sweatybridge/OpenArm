@@ -47,8 +47,9 @@ docker compose -f compose.yaml -f compose.usb.yaml up -d --build
 
 No calibration JSON files are needed on client or server for any SO-101 leader calibrated with `so101-edge calibrate` or LeRobot:
 
-- Joints `1..5`: each STS3215 servo applies its EEPROM `homing_offset` in hardware when reporting `present_position`.
-- Gripper (`id: 6`): on connect, `teleop.js` reads `min_position_limit` and `max_position_limit` (EEPROM addrs `9..12`) from motor 6 and maps `[range_min, range_max] -> [0.0, 1.5]` rad automatically (falling back to midpoint scaling for factory-default `0..4095` servos).
+- On connect, `teleop.js` reads `min_position_limit` and `max_position_limit` (STS3215 EEPROM addrs `9..12`) from **all 6 servos (`IDs 1..6`)** in one `SYNC_READ`.
+- **Uncalibrated leaders are rejected** (factory-default `0..4095`, span `< 100` ticks, or missing servo reply) so un-homed joints cannot produce warped kinematics on B601 or wrap around `0 / 4095`.
+- Joints `1..5` use each servo's hardware-applied EEPROM `homing_offset`; gripper (`id: 6`) maps its EEPROM `[range_min, range_max]` linearly to `[0.0, 1.5]` rad.
 
 ## Safety Guarantees
 

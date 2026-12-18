@@ -25,7 +25,16 @@
   const ADDR_PRESENT_POSITION = 56;
   const STS_RESOLUTION = 4096;
   const STS_MIDPOINT = 2047;
+  const MIN_CALIBRATED_SPAN = 100; // matches so101-edge MIN_SWEEP_STEPS
   const DEFAULT_IDS = [1, 2, 3, 4, 5, 6];
+  const JOINT_NAMES = [
+    "shoulder_pan",
+    "shoulder_lift",
+    "elbow_flex",
+    "wrist_flex",
+    "wrist_roll",
+    "gripper",
+  ];
   const RAD_PER_TICK = (2 * Math.PI) / STS_RESOLUTION;
 
   // Common USB-to-TTL chips used on Waveshare / Seeed SO-101 servo driver boards.
@@ -180,15 +189,14 @@
       this._writer = this.port.writable.getWriter();
       this._reader = this.port.readable.getReader();
       this._pendingRead = null;
-      await this.disableTorque();
-      if (!this.calibration) {
-        try {
-          const gripperId = this.ids.includes(6) ? 6 : this.ids[this.ids.length - 1];
-          this.calibration = await this.readGripperLimitsFromEeprom(gripperId);
-        } catch {
-          // Non-fatal: fall back to midpoint gripper scaling if EEPROM read fails.
-          this.calibration = null;
+      try {
+        await this.disableTorque();
+        if (!this.calibration) {
+          this.calibration = await this.readCalibrationFromEeprom();
         }
+      } catch (err) {
+        await this.close();
+        throw err;
       }
     }
 
@@ -283,30 +291,69 @@
     }
 
     /**
-     * Read calibrated `[min_position_limit, max_position_limit]` from the gripper
-     * servo's STS3215 EEPROM (addrs 9..12). Returns `{ gripper: { id, range_min, range_max } }`
-     * when valid calibrated bounds are programmed, or `null` for factory-default (`0..4095`).
+     * Read and verify calibrated `[min_position_limit, max_position_limit]` from
+     * every leader servo's STS3215 EEPROM (addrs 9..12). Rejects uncalibrated arms
+     * (missing reply, factory-default `0..4095`, invalid bounds, or span < 100 ticks)
+     * so warped leader kinematics can never drive a follower arm.
      */
-    async readGripperLimitsFromEeprom(gripperId = 6) {
-      await this._write(buildReadPacket(gripperId, ADDR_MIN_POSITION_LIMIT, 4));
-      const replies = await this._readPackets(1, 30);
+    async readCalibrationFromEeprom() {
+      const limitsById = {};
+      const validIds = new Set(this.ids);
+      await this._write(buildSyncReadPacket(ADDR_MIN_POSITION_LIMIT, 4, this.ids));
+      const replies = await this._readPackets(this.ids.length, 30);
       for (const pkt of replies) {
-        if (pkt.id === gripperId && pkt.params.length >= 4) {
-          const rangeMin = pkt.params[0] | (pkt.params[1] << 8);
-          const rangeMax = pkt.params[2] | (pkt.params[3] << 8);
-          if (
-            rangeMin >= 0 &&
-            rangeMax < STS_RESOLUTION &&
-            rangeMax > rangeMin &&
-            !(rangeMin === 0 && rangeMax === STS_RESOLUTION - 1)
-          ) {
-            return {
-              gripper: { id: gripperId, range_min: rangeMin, range_max: rangeMax },
+        if (validIds.has(pkt.id) && pkt.params.length >= 4) {
+          limitsById[pkt.id] = {
+            range_min: pkt.params[0] | (pkt.params[1] << 8),
+            range_max: pkt.params[2] | (pkt.params[3] << 8),
+          };
+        }
+      }
+      // Fallback per-servo read for any ID missed in the sync burst.
+      for (const id of this.ids) {
+        if (limitsById[id] !== undefined) continue;
+        await this._write(buildReadPacket(id, ADDR_MIN_POSITION_LIMIT, 4));
+        const single = await this._readPackets(1, 20);
+        for (const pkt of single) {
+          if (validIds.has(pkt.id) && pkt.params.length >= 4) {
+            limitsById[pkt.id] = {
+              range_min: pkt.params[0] | (pkt.params[1] << 8),
+              range_max: pkt.params[2] | (pkt.params[3] << 8),
             };
           }
         }
       }
-      return null;
+
+      const missing = this.ids.filter((id) => limitsById[id] === undefined);
+      if (missing.length > 0) {
+        throw new Error(`missing EEPROM calibration reply from leader servo ID(s): ${missing.join(", ")}`);
+      }
+
+      const uncalibrated = [];
+      const cal = {};
+      for (let i = 0; i < this.ids.length; i += 1) {
+        const id = this.ids[i];
+        const { range_min: rMin, range_max: rMax } = limitsById[id];
+        const ok =
+          rMin >= 0 &&
+          rMax < STS_RESOLUTION &&
+          rMax > rMin &&
+          (rMax - rMin) >= MIN_CALIBRATED_SPAN &&
+          !(rMin === 0 && rMax === STS_RESOLUTION - 1);
+        if (!ok) {
+          uncalibrated.push(id);
+          continue;
+        }
+        const name = (id >= 1 && id <= JOINT_NAMES.length) ? JOINT_NAMES[id - 1] : `motor_${id}`;
+        cal[name] = { id, range_min: rMin, range_max: rMax };
+      }
+
+      if (uncalibrated.length > 0) {
+        throw new Error(
+          `leader arm is uncalibrated on servo ID(s): ${uncalibrated.join(", ")} — run 'so101-edge calibrate' or LeRobot calibration first`
+        );
+      }
+      return cal;
     }
 
     async readTicks() {
