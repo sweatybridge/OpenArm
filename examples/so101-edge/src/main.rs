@@ -489,7 +489,19 @@ const DEFAULT_TELEOP_WATCHDOG_MS: u64 = 250;
 const MAX_TELEOP_WATCHDOG_MS: u64 = 500;
 const DEFAULT_TELEOP_MAX_STEP_RAD: f64 = 0.08;
 const MAX_TELEOP_STEP_RAD: f64 = 0.12;
+const MAX_TELEOP_VEL_RAD_S: f64 = 6.0;
 const TELEOP_IDLE_ABORT_S: u64 = 10;
+const TELEOP_MAX_FOLLOW_ERR_RAD: f64 = 0.35;
+const TELEOP_FOLLOW_ERR_TICKS: u32 = 10;
+
+fn effective_teleop_step(max_step_rad: f64, hz: u64) -> f64 {
+    let hz_clamped = hz.clamp(10, 100) as f64;
+    let vel_step = MAX_TELEOP_VEL_RAD_S / hz_clamped;
+    max_step_rad
+        .abs()
+        .clamp(0.005, MAX_TELEOP_STEP_RAD)
+        .min(vel_step)
+}
 const SO101_TELEOP_LIMITS: [(f64, f64); 6] = [
     (-1.93, 1.93),
     (-1.76, 1.76),
@@ -568,9 +580,7 @@ fn teleop_loop_on_servos<B: ServoBus>(
     let initial_fb = match servos.read_feedback().context("SO-101 initial feedback failed") {
         Ok(fb) => fb,
         Err(err) => {
-            if !hw.stay_enabled {
-                let _ = servos.release();
-            }
+            let _ = servos.release();
             if let Some(tx) = ready_tx {
                 let _ = tx.send(Err(format!("{err:#}")));
             }
@@ -588,9 +598,7 @@ fn teleop_loop_on_servos<B: ServoBus>(
         let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
         if s.stop_requested || stop_flag.load(Ordering::SeqCst) {
             drop(s);
-            if !hw.stay_enabled {
-                let _ = servos.release();
-            }
+            let _ = servos.release();
             if let Some(tx) = ready_tx {
                 let _ = tx.send(Err("SO-101 teleop aborted during startup".into()));
             }
@@ -604,10 +612,11 @@ fn teleop_loop_on_servos<B: ServoBus>(
         s.watchdog_tripped = false;
         s.fault = None;
         s.active = true;
+        let hz = s.hz.clamp(10, 100);
         (
-            s.hz.clamp(10, 100),
+            hz,
             s.watchdog_ms.clamp(100, MAX_TELEOP_WATCHDOG_MS),
-            s.max_step_rad.clamp(0.005, MAX_TELEOP_STEP_RAD),
+            effective_teleop_step(s.max_step_rad, hz),
         )
     };
     if let Some(tx) = ready_tx {
@@ -618,6 +627,7 @@ fn teleop_loop_on_servos<B: ServoBus>(
     let idle_abort = Duration::from_millis(watchdog_ms) + Duration::from_secs(TELEOP_IDLE_ABORT_S);
     let mut gripper_stall_since: Option<Instant> = None;
     let mut gripper_latched_angle: Option<f64> = None;
+    let mut follow_err_ticks = [0u32; 5];
 
     while !stop_flag.load(Ordering::SeqCst) {
         let tick_start = Instant::now();
@@ -677,9 +687,26 @@ fn teleop_loop_on_servos<B: ServoBus>(
                         }
                     }
                 }
+                let mut follow_fault: Option<String> = None;
+                for i in 0..5 {
+                    let err = (q_next[i] - q_meas[i]).abs();
+                    if err > TELEOP_MAX_FOLLOW_ERR_RAD {
+                        follow_err_ticks[i] = follow_err_ticks[i].saturating_add(1);
+                        if follow_err_ticks[i] >= TELEOP_FOLLOW_ERR_TICKS {
+                            follow_fault = Some(format!(
+                                "joint {} following error {err:.3} rad exceeded {TELEOP_MAX_FOLLOW_ERR_RAD:.2} rad for {} ticks",
+                                i + 1,
+                                follow_err_ticks[i]
+                            ));
+                            break;
+                        }
+                    } else {
+                        follow_err_ticks[i] = 0;
+                    }
+                }
                 let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
                 s.q_meas = q_meas;
-                if let Some(fault) = fb.fault {
+                if let Some(fault) = fb.fault.or(follow_fault) {
                     s.fault = Some(fault);
                     break;
                 }
@@ -699,9 +726,9 @@ fn teleop_loop_on_servos<B: ServoBus>(
         }
     }
 
-    if !hw.stay_enabled {
-        let _ = servos.release();
-    }
+    // Always release torque on teleop exit (stop/E-Stop, fault, or idle timeout),
+    // even when --stay-enabled is configured for agent-mode playback.
+    let _ = servos.release();
     let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
     s.active = false;
     Ok(())
@@ -792,6 +819,15 @@ fn handle_pose(state: &ServerState) -> (u16, serde_json::Value) {
                 }),
             );
         }
+    }
+    if state.playing.load(Ordering::SeqCst) {
+        return (
+            409,
+            serde_json::json!({
+                "ok": false,
+                "error": "arm bus is busy (playback or teleop transition in progress)",
+            }),
+        );
     }
     let res = match &state.backend {
         Backend::Mock(lock) => {
@@ -1040,12 +1076,12 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
         .and_then(|v| v.as_u64())
         .unwrap_or(DEFAULT_TELEOP_WATCHDOG_MS)
         .clamp(100, MAX_TELEOP_WATCHDOG_MS);
-    let max_step_rad = parsed
+    let raw_max_step = parsed
         .get("max_step_rad")
         .and_then(|v| v.as_f64())
         .filter(|v| v.is_finite())
-        .unwrap_or(DEFAULT_TELEOP_MAX_STEP_RAD)
-        .clamp(0.005, MAX_TELEOP_STEP_RAD);
+        .unwrap_or(DEFAULT_TELEOP_MAX_STEP_RAD);
+    let max_step_rad = effective_teleop_step(raw_max_step, hz);
 
     if state
         .playing
@@ -1996,5 +2032,22 @@ mod tests {
         let (st_stop, _) = route(&state, &req("POST", "/teleop/stop", Some("secret"), "{}"));
         assert_eq!(st_stop, 200);
         assert!(!state.playing.load(Ordering::SeqCst));
+
+        // Raising hz to 100 must tighten per-tick step so rad/s stays <= MAX_TELEOP_VEL_RAD_S.
+        let (st_100, body_100) = route(
+            &state,
+            &req("POST", "/teleop/start", Some("secret"), r#"{"hz":100,"max_step_rad":0.12}"#),
+        );
+        assert_eq!(st_100, 200);
+        let step_100 = body_100["max_step_rad"].as_f64().unwrap();
+        assert!(step_100 * 100.0 <= MAX_TELEOP_VEL_RAD_S + 1e-9);
+        let (st_stop2, _) = route(&state, &req("POST", "/teleop/stop", Some("secret"), "{}"));
+        assert_eq!(st_stop2, 200);
+
+        // Single-writer bus safety: GET /pose must return 409 while playing=true and teleop is not active.
+        state.playing.store(true, Ordering::SeqCst);
+        let (st_busy_pose, _) = route(&state, &req("GET", "/pose", Some("secret"), ""));
+        assert_eq!(st_busy_pose, 409);
+        state.playing.store(false, Ordering::SeqCst);
     }
 }

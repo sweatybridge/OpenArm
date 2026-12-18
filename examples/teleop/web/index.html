@@ -160,8 +160,19 @@
   let autoWatchAttempted = false;
   const webCodecsSupported = Boolean(window.RebotWebCodecsPlayer && window.RebotWebCodecsPlayer.isSupported());
   let useVideo = webCodecsSupported;
+  const VIDEO_STALL_TIMEOUT_MS = 1000;
+  const VIDEO_INIT_TIMEOUT_MS = 2500;
   let fpsFrames = 0;
   let fpsLastT = performance.now();
+  let videoConnectedAt = 0;
+  let lastVideoFrameAt = 0;
+  let videoStalled = false;
+  function isVideoExpected() {
+    return Boolean(useVideo && activePeer && activePeer.video && activePeer.video.mode && activePeer.video.mode !== "none");
+  }
+  function isVideoBlocked() {
+    return isVideoExpected() && (videoStalled || lastVideoFrameAt <= 0);
+  }
   let lastDims = "";
 
   function setStatus(text, cls = "") {
@@ -216,8 +227,12 @@
     videoCanvas.hidden = true;
     placeholder.hidden = false;
     fpsFrames = 0;
+    videoConnectedAt = 0;
+    lastVideoFrameAt = 0;
+    videoStalled = false;
     lastDims = "";
     hudVideo.textContent = useVideo ? "video: idle" : "video: off";
+    hudVideo.className = "pill mono";
   }
 
   function sendHttpStop({ sessionId = "", peerId = "", emergency = false } = {}) {
@@ -280,12 +295,21 @@
             videoCanvas.hidden = false;
             placeholder.hidden = true;
           }
+          const now = performance.now();
+          lastVideoFrameAt = now;
+          if (videoStalled) {
+            videoStalled = false;
+            hudVideo.className = "pill mono ok";
+            if (activeControl) {
+              setStatus(`controlling (${activeControl.arm} · ${activeControl.mode})`, "ok");
+            }
+          }
           fpsFrames += 1;
           lastDims = `${w}x${h}`;
-          const now = performance.now();
           if (now - fpsLastT >= 500) {
             const fps = (fpsFrames * 1000) / (now - fpsLastT);
             hudVideo.textContent = `video: ${lastDims} @ ${fps.toFixed(1)} fps`;
+            hudVideo.className = "pill mono ok";
             fpsFrames = 0;
             fpsLastT = now;
           }
@@ -349,6 +373,7 @@
         throw new Error("connection canceled");
       }
       activePeer = peer;
+      videoConnectedAt = isVideoExpected() ? performance.now() : 0;
       remoteActiveArm = peer.active ? peer.activeArm : null;
       remoteOwnerPeerId = peer.active ? peer.ownerPeerId : null;
       if (!activeControl) {
@@ -421,9 +446,9 @@
     }
   });
 
-  // Strict press-and-hold deadman clutch (never latches ON hands-free).
+  // Strict press-and-hold deadman clutch (never latches ON hands-free or while expected video is stalled).
   clutchBtn.addEventListener("pointerdown", (ev) => {
-    if (!activeControl) return;
+    if (!activeControl || isVideoBlocked()) return;
     ev.preventDefault();
     try { clutchBtn.setPointerCapture(ev.pointerId); } catch {}
     clutchEngaged = true;
@@ -507,7 +532,7 @@
       // Prevent default on ALL Space keydown events (including repeats) so focused
       // header buttons can never be activated when releasing Space.
       ev.preventDefault();
-      if (!ev.repeat) {
+      if (!ev.repeat && !isVideoBlocked()) {
         clutchEngaged = true;
         renderControls();
       }
@@ -587,6 +612,27 @@
       footerServer.textContent = "server: unreachable";
     }
   }
+
+  // Video staleness watchdog: block clutch before first frame and auto-release if live frames freeze.
+  setInterval(() => {
+    if (!isVideoExpected()) return;
+    const now = performance.now();
+    const noInitialFeed = lastVideoFrameAt <= 0 && videoConnectedAt > 0 && (now - videoConnectedAt > VIDEO_INIT_TIMEOUT_MS);
+    const frameFrozen = lastVideoFrameAt > 0 && (now - lastVideoFrameAt > VIDEO_STALL_TIMEOUT_MS);
+    if (noInitialFeed || frameFrozen) {
+      if (!videoStalled) {
+        videoStalled = true;
+        hudVideo.textContent = noInitialFeed ? "video: NO FEED" : "video: STALLED";
+        hudVideo.className = "pill mono bad";
+        if (clutchEngaged) {
+          releaseClutch();
+        }
+        if (activeControl) {
+          setStatus(noInitialFeed ? "no video feed — clutch released" : "video stalled — clutch released", "bad");
+        }
+      }
+    }
+  }, 250);
 
   renderControls();
   resetVideoUI();

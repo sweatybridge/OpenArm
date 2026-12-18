@@ -79,19 +79,24 @@ class TestSo101ToSo101Teleop(unittest.TestCase):
         self.assertTrue(r_stale["dropped"])
         self.assertFalse(r_stale["send_to_edge"])
 
-        # Releasing clutch and moving leader far away must re-engage the pose-match gate (no sudden snap)
+        # Releasing clutch sends an immediate hold setpoint and re-arms the pose-match gate
         r_rel = sess.process_frame({"seq": 20, "q": [0.9, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": False}, now_s=1.42)
         self.assertEqual(r_rel["state"], "disengaged")
-        self.assertFalse(r_rel["send_to_edge"])
+        self.assertTrue(r_rel["send_to_edge"])
+        self.assertTrue(r_rel.get("clutch_release_hold"))
 
-        # Holding clutch off for >= 1s must send a hold-pose keepalive so edge doesn't idle-abort
-        r_ka = sess.process_frame({"seq": 21, "q": [0.9, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": False}, now_s=2.50)
+        # Subsequent disengaged frame inside keepalive window does not spam edge
+        r_idle = sess.process_frame({"seq": 21, "q": [0.9, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": False}, now_s=1.44)
+        self.assertFalse(r_idle["send_to_edge"])
+
+        # Holding clutch off past keepalive interval (< watchdog_ms/2) refreshes edge watchdog
+        r_ka = sess.process_frame({"seq": 22, "q": [0.9, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": False}, now_s=1.60)
         self.assertEqual(r_ka["state"], "disengaged")
         self.assertTrue(r_ka["send_to_edge"])
         self.assertTrue(r_ka["keepalive"])
         self.assertEqual(r_ka["q_cmd"], r_rel["q_cmd"])
 
-        r_re = sess.process_frame({"seq": 22, "q": [0.9, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": True}, now_s=2.52)
+        r_re = sess.process_frame({"seq": 23, "q": [0.9, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": True}, now_s=1.62)
         self.assertEqual(r_re["state"], "waiting_match")
         self.assertFalse(r_re["send_to_edge"])
 
@@ -131,17 +136,25 @@ class TestSo101ToB601CartesianTeleop(unittest.TestCase):
         self.assertEqual(r0["state"], "disengaged")
         self.assertFalse(r0["send_to_edge"])
 
-        # Engage clutch at leader pose -> captures reference, minimal error
+        # Engage clutch with mismatched leader gripper (1.5 -> 4.90 vs follower 2.0):
+        # soft-takeover holds follower gripper at 2.0 until leader matches it.
         r1 = sess.process_frame({"seq": 2, "q": [0.0, 0.2, -0.2, 0.0, 0.0, 1.5], "clutch": True}, now_s=1.02)
         self.assertEqual(r1["state"], "tracking")
         self.assertTrue(r1["send_to_edge"])
+        self.assertTrue(r1.get("gripper_waiting_match"))
+        self.assertAlmostEqual(r1["q_cmd"][6], 2.0, places=4)
         self.assertEqual(len(r1["q_cmd"]), 7)
         self.assertEqual(len(r1["tau_ff"]), 7)
 
-        # Move leader shoulder_pan -> B601 tip should move smoothly while staying within limits
+        # Match leader gripper near 2.0/4.9*1.5 ~= 0.61 rad -> unlocks gripper, then open to 1.5
         p_before = rebot_ik.forward(np.asarray(r1["q_cmd"][:6]))[:3, 3]
         last = r1
-        for seq in range(3, 25):
+        for seq in range(3, 12):
+            last = sess.process_frame(
+                {"seq": seq, "q": [0.15, 0.2, -0.2, 0.0, 0.0, 0.61], "clutch": True},
+                now_s=1.0 + seq * 0.02,
+            )
+        for seq in range(12, 35):
             last = sess.process_frame(
                 {"seq": seq, "q": [0.30, 0.2, -0.2, 0.0, 0.0, 1.5], "clutch": True},
                 now_s=1.0 + seq * 0.02,
@@ -149,7 +162,7 @@ class TestSo101ToB601CartesianTeleop(unittest.TestCase):
         p_after = rebot_ik.forward(np.asarray(last["q_cmd"][:6]))[:3, 3]
         self.assertGreater(float(np.linalg.norm(p_after - p_before)), 0.02)
         self.assertTrue(rebot_ik.within_limits(np.asarray(last["q_cmd"][:6])))
-        # Gripper should have slewed toward open (4.90 rad)
+        # Gripper should have unlocked and slewed toward open (4.90 rad)
         self.assertGreater(last["q_cmd"][6], 2.5)
         self.assertLessEqual(last["q_cmd"][6], rebot_ik.GRIPPER["motor7_open"] + 1e-6)
 
@@ -820,8 +833,19 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
                 )
                 self.assertEqual(r_claim_b.status, 409)
 
-                code_a, reply_a = await stub_peers[peer_a_id]._forward_fn(
+                # Mismatched gripper (1.5 vs initial 0.5) must hold in waiting_match
+                code_a_wait, reply_a_wait = await stub_peers[peer_a_id]._forward_fn(
                     {"seq": 1, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 1.5], "clutch": True}
+                )
+                self.assertEqual(code_a_wait, 200)
+                self.assertEqual(reply_a_wait["state"], "waiting_match")
+
+                # Release clutch to reset filter, then engage with matched pose including gripper
+                await stub_peers[peer_a_id]._forward_fn(
+                    {"seq": 2, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.55], "clutch": False}
+                )
+                code_a, reply_a = await stub_peers[peer_a_id]._forward_fn(
+                    {"seq": 3, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.55], "clutch": True}
                 )
                 self.assertEqual(code_a, 200)
                 self.assertEqual(reply_a["state"], "tracking")
@@ -1016,17 +1040,22 @@ class TestSafetyKernelInvariants(unittest.TestCase):
             is_execute_enabled=lambda: True,
             edge_request_fn=_flaky_edge,
         )
-        mgr.start({"arm": "so101", "relative_clutch": True})
+        started = mgr.start({"arm": "so101", "relative_clutch": True})
+        sid = started["session_id"]
+
+        # Direct API session (owner_peer_id=None) must reject frames omitting session_id.
+        with self.assertRaises(PermissionError):
+            mgr.frame({"seq": 1, "q": [0.1, 0.0, 0.0, 0.0, 0.0, 1.0], "clutch": True})
 
         # Transient 503 must roll back session.q_cmd so server never diverges from edge.
-        r1 = mgr.frame({"seq": 1, "q": [0.1, 0.0, 0.0, 0.0, 0.0, 1.0], "clutch": True})
+        r1 = mgr.frame({"session_id": sid, "seq": 1, "q": [0.1, 0.0, 0.0, 0.0, 0.0, 1.0], "clutch": True})
         self.assertFalse(r1["edge_ok"])
         self.assertEqual(mgr.status()["session"]["q_cmd"], [0.0] * 6)
 
         # Edge ConnectionError must immediately release the control lease.
         mode[0] = "conn"
         with self.assertRaises(ConnectionError):
-            mgr.frame({"seq": 2, "q": [0.1, 0.0, 0.0, 0.0, 0.0, 1.0], "clutch": True})
+            mgr.frame({"session_id": sid, "seq": 2, "q": [0.1, 0.0, 0.0, 0.0, 0.0, 1.0], "clutch": True})
         self.assertIsNone(mgr.active_arm_id())
 
     def test_idle_reaper_releases_frozen_operator_lease(self):
@@ -1090,15 +1119,16 @@ class TestSafetyKernelInvariants(unittest.TestCase):
             )
             async with TestClient(TestServer(app)) as client:
                 headers = {"X-Rebot-Token": "sec"}
-                # Client attempts to loosen watchdog_ms, pos_scale, and relative_clutch -> must be ignored.
+                # Client attempts to loosen hz, watchdog_ms, pos_scale, and relative_clutch -> must be ignored.
                 r = await client.post(
                     "/teleop/start",
                     headers=headers,
-                    json={"arm": "so101", "watchdog_ms": 2000, "pos_scale": 3.0, "relative_clutch": True},
+                    json={"arm": "so101", "hz": 100, "watchdog_ms": 2000, "pos_scale": 3.0, "relative_clutch": True},
                 )
                 self.assertEqual(r.status, 200)
                 body = await r.json()
                 self.assertEqual(body["watchdog_ms"], teleop.DEFAULT_WATCHDOG_MS)
+                self.assertEqual(seen_start_bodies[-1]["hz"], teleop.DEFAULT_HZ)
                 self.assertEqual(seen_start_bodies[-1]["watchdog_ms"], teleop.DEFAULT_WATCHDOG_MS)
                 self.assertFalse(mgr._session.config.relative_clutch)
                 await client.post("/teleop/stop", headers=headers, json={"emergency": True})
@@ -1127,6 +1157,19 @@ class TestSafetyKernelInvariants(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"REBOT_EXECUTE": "1", "REBOT_TOKEN": "", "REBOT_ALLOW_NO_TOKEN": "0"}):
             rc = teleop_server.main(["--host", "0.0.0.0", "--port", "8444"])
             self.assertEqual(rc, 2)
+
+        # Single-arm SO101_EDGE_URL without REBOT_EDGE_URL must NOT register a phantom b601 partner.
+        with unittest.mock.patch.dict(
+            os.environ,
+            {"SO101_EDGE_URL": "http://192.168.1.50:8082", "REBOT_EDGE_URL": "", "REBOT_ARMS_JSON": ""},
+            clear=False,
+        ):
+            app_single = teleop_server.create_app(
+                token="sec",
+                execute=True,
+                default_video_source=teleop_video.VideoSourceSpec(mode="none"),
+            )
+            self.assertEqual(list(app_single[teleop_server.APP_ARMS_FN]().keys()), ["so101"])
 
     def test_usb_disconnect_during_claim_control_releases_lease_in_node(self):
         import subprocess
@@ -1195,6 +1238,157 @@ const T = require({json.dumps(str(js_path))});
         )
         self.assertEqual(proc.returncode, 0, f"node failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
         self.assertIn("USB_UNPLUG_MID_CLAIM_OK", proc.stdout)
+
+    def test_p0_velocity_ceiling_independent_of_hz(self):
+        cfg_100 = teleop.TeleopConfig(arm_id="b601", arm_kind="b601", hz=100, max_step_rad=0.12)
+        self.assertLessEqual(cfg_100.max_step_rad * 100.0, teleop.MAX_VEL_RAD_S + 1e-9)
+
+    def test_p1_b601_post_ik_tip_min_z_guard_blocks_table_dip(self):
+        q_seed = np.array([0.0, 1.0, 1.2, 0.2, 0.0, 0.0, 2.0])
+        cfg = teleop.TeleopConfig(arm_id="b601", arm_kind="b601", min_z=0.50, max_step_rad=0.08)
+        sess = teleop.TeleopSession("s_minz", cfg, initial_follower_q=q_seed)
+        prev_tip_z, _ = sess._b601_z_margins(q_seed[:6])
+
+        sess.config.min_z = prev_tip_z + 0.05
+        sess.process_frame({"seq": 1, "q": [0.0, 0.2, -0.2, 0.0, 0.0, 0.6], "clutch": True}, now_s=1.0)
+        q_lower = q_seed[:6].copy()
+        q_lower[1] = max(0.0, q_lower[1] - 0.05)
+        low_tip_z, _ = sess._b601_z_margins(q_lower)
+        if low_tip_z >= prev_tip_z:
+            q_lower[1] = min(3.14, q_seed[1] + 0.05)
+            low_tip_z, _ = sess._b601_z_margins(q_lower)
+        self.assertLess(low_tip_z, prev_tip_z)
+
+        orig_ik = teleop.rebot_ik.ik
+        try:
+            teleop.rebot_ik.ik = lambda *_a, **_kw: (q_lower, {"pos_err": 0.03, "reason": "converged"})
+            res = sess.process_frame({"seq": 2, "q": [0.0, 0.2, -0.2, 0.0, 0.0, 0.6], "clutch": True}, now_s=1.02)
+        finally:
+            teleop.rebot_ik.ik = orig_ik
+
+        self.assertEqual(res["state"], "collision_hold")
+        self.assertIn("tip_z_m", res)
+        self.assertLess(res["tip_z_m"], sess.config.min_z)
+
+    def test_p1_partner_pose_unavailable_fails_closed_by_default(self):
+        def _fake_edge(_spec, _method, path, body=None, timeout=10.0):
+            return 200, {"ok": True, "arm_kind": "b601", "initial_q": [0.0, 1.0, 1.2, 0.2, 0.0, 0.0, 2.0]}
+
+        def _fail_partner(_spec):
+            raise ConnectionError("partner edge offline")
+
+        arms = {
+            "b601": multi_arm.ArmSpec("b601", "b601", "http://127.0.0.1:8081"),
+            "so101": multi_arm.ArmSpec("so101", "so101", "http://127.0.0.1:8082"),
+        }
+        mgr = teleop.TeleopManager(
+            get_arms=lambda: arms,
+            is_execute_enabled=lambda: True,
+            edge_request_fn=_fake_edge,
+            dump_pose_fn=_fail_partner,
+        )
+        with self.assertRaises(ConnectionError):
+            mgr.start({"arm": "b601"})
+        self.assertIsNone(mgr.active_arm_id())
+
+        # Explicit opt-in succeeds and surfaces partner_collision_guard="unavailable"
+        started = mgr.start({"arm": "b601", "allow_unverified_partner": True})
+        self.assertEqual(started["partner_collision_guard"], "unavailable")
+        self.assertEqual(mgr.status()["session"]["partner_collision_guard"], "unavailable")
+        mgr.stop()
+
+    def test_p1_self_collision_guard_real_kinematics_blocks_inward_fold_without_false_holds(self):
+        # Normal extended poses on both B601 and SO-101 must have positive self-clearance.
+        cfg_b = teleop.TeleopConfig(arm_id="b601", arm_kind="b601")
+        sess_b = teleop.TeleopSession("s_self_b", cfg_b, initial_follower_q=np.array([0.0, 1.0, 1.2, 0.2, 0.0, 0.0, 2.0]))
+        self.assertGreater(sess_b._self_collision_clearance(sess_b.q_cmd), 0.02)
+
+        cfg_s = teleop.TeleopConfig(arm_id="so101", arm_kind="so101", relative_clutch=True, max_step_rad=0.08)
+        sess_s = teleop.TeleopSession("s_self_s", cfg_s, initial_follower_q=np.array([0.0, 0.3, -0.3, 0.2, 0.0, 0.6]))
+        self.assertGreater(sess_s._self_collision_clearance(sess_s.q_cmd), 0.05)
+
+        # Folding SO-101 wrist tightly back into the shoulder must yield negative clearance and block deepening.
+        folded = np.array([0.0, -1.5, 1.6, 1.4, 0.0, 0.6])
+        self.assertLess(sess_s._self_collision_clearance(folded), 0.0)
+        sess_fold = teleop.TeleopSession("s_self_fold", cfg_s, initial_follower_q=folded)
+        sess_fold.process_frame({"seq": 1, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.6], "clutch": True}, now_s=1.0)
+        r_hold = sess_fold.process_frame({"seq": 2, "q": [0.0, 0.0, 0.0, 0.15, 0.0, 0.6], "clutch": True}, now_s=1.02)
+        self.assertEqual(r_hold["state"], "collision_hold")
+        self.assertLess(r_hold["self_clearance_m"], 0.0)
+
+    def test_p1_clutch_release_sends_immediate_hold_and_retries_on_transient_503(self):
+        fail_next = {"status": None}
+        sent_setpoints: list[dict] = []
+
+        def fake_edge(spec, method, path, body=None, timeout=5.0):
+            if path == "/teleop/start":
+                return 200, {"ok": True, "initial_q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.5]}
+            if path == "/teleop/setpoint":
+                if fail_next["status"] is not None:
+                    return fail_next["status"], {"ok": False, "error": "transient busy"}
+                sent_setpoints.append(dict(body or {}))
+                return 200, {"ok": True, "q_meas": (body or {}).get("q", [0.0] * 6)}
+            if path == "/teleop/stop":
+                return 200, {"ok": True}
+            return 404, {"ok": False}
+
+        arms = {"so101": multi_arm.ArmSpec("so101", "so101", "http://127.0.0.1:9999")}
+        mgr = teleop.TeleopManager(lambda: arms, lambda: True, edge_request_fn=fake_edge)
+        start = mgr.start({"arm": "so101", "watchdog_ms": 250})
+        sid = start["session_id"]
+
+        # Engage clutch with matched pose including gripper.
+        r1 = mgr.frame({"session_id": sid, "seq": 1, "q": [0.05, 0.0, 0.0, 0.0, 0.0, 0.5], "clutch": True})
+        self.assertEqual(r1["state"], "tracking")
+        self.assertTrue(r1["send_to_edge"])
+
+        # Simulate transient 503 on the clutch release frame.
+        fail_next["status"] = 503
+        r_rel_fail = mgr.frame({"session_id": sid, "seq": 2, "q": [0.2, 0.0, 0.0, 0.0, 0.0, 0.5], "clutch": False})
+        self.assertTrue(r_rel_fail.get("clutch_release_hold"))
+        self.assertFalse(r_rel_fail["edge_ok"])
+
+        # Clear transient fault -> next disengaged frame must immediately retry sending hold setpoint.
+        fail_next["status"] = None
+        r_rel_ok = mgr.frame({"session_id": sid, "seq": 3, "q": [0.2, 0.0, 0.0, 0.0, 0.0, 0.5], "clutch": False})
+        self.assertEqual(r_rel_ok["state"], "disengaged")
+        self.assertTrue(r_rel_ok["send_to_edge"])
+        self.assertTrue(r_rel_ok["edge_ok"])
+        self.assertEqual(r_rel_ok["q_cmd"], r1["q_cmd"])
+        self.assertEqual(sent_setpoints[-1]["q"], r1["q_cmd"])
+        mgr.stop(session_id=sid)
+
+    def test_p1_seq_bounds_and_emergency_stop_fanout_when_untracked(self):
+        cfg = teleop.TeleopConfig(arm_id="so101", arm_kind="so101")
+        sess = teleop.TeleopSession(session_id="s-seq", config=cfg, initial_follower_q=np.zeros(6))
+        with self.assertRaises(ValueError):
+            sess.process_frame({"seq": -1, "q": [0.0] * 6, "clutch": False}, now_s=1.0)
+        with self.assertRaises(ValueError):
+            sess.process_frame({"seq": (1 << 63), "q": [0.0] * 6, "clutch": False}, now_s=1.0)
+        ok_res = sess.process_frame({"seq": 1, "q": [0.0] * 6, "clutch": False}, now_s=1.0)
+        self.assertFalse(ok_res["dropped"])
+
+        stopped_arms: list[str] = []
+
+        def fake_edge(spec, method, path, body=None, timeout=5.0):
+            if path == "/teleop/stop":
+                stopped_arms.append(spec.arm_id)
+                return 200, {"ok": True, "stopping": True}
+            return 404, {"ok": False}
+
+        arms = {
+            "b601": multi_arm.ArmSpec("b601", "b601", "http://127.0.0.1:8081"),
+            "so101": multi_arm.ArmSpec("so101", "so101", "http://127.0.0.1:8082"),
+        }
+        mgr = teleop.TeleopManager(lambda: arms, lambda: True, edge_request_fn=fake_edge)
+        noop = mgr.stop()
+        self.assertFalse(noop["stopped"])
+        self.assertEqual(stopped_arms, [])
+
+        estop = mgr.stop(emergency=True)
+        self.assertTrue(estop["stopped"])
+        self.assertTrue(estop["emergency_fanout"])
+        self.assertEqual(set(stopped_arms), {"b601", "so101"})
 
 
 if __name__ == "__main__":
