@@ -1684,7 +1684,7 @@ def cmd_extract(args):
         raise EvalError("no frame at %.2f s in %s" % (args.at, source))
     out = Path(args.out)
     if not out.is_absolute():
-        # Relative to examples/host, so `--out tests/stills/x.jpg` means what it
+        # Relative to apps/host, so `--out tests/stills/x.jpg` means what it
         # looks like; a case then says "still": "stills/x.jpg" (relative to tests).
         out = (HOST / out).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)

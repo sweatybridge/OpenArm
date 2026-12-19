@@ -1,6 +1,6 @@
 # reBot B601 — Durable Postgres State Substrate
 
-Implementation spec against `sweatybridge/reBot-B601-Agent-Guide`. Companion to
+Implementation spec against `sweatybridge/OpenArm`. Companion to
 `rebot-trace-collector-spec.md` (the collector/oracle/replay design); this document
 replaces that spec's *storage* layer (§3 state directory) and extends it to a
 two-arm cooperating system. Line references to app code are to the current checkout.
@@ -12,7 +12,7 @@ two-arm cooperating system. Line references to app code are to the current check
 1. One authoritative substrate — Postgres — for world config, learning state,
    coordination state, durable orchestration, the evidence catalog, the pgvector
    similarity index, and the bounded media corpus.
-2. Flatten `examples/host/state/` into `config/` (boot + secrets) and `export/`
+2. Flatten `apps/host/state/` into `config/` (boot + secrets) and `export/`
    (derived handoff bundles). Nothing authoritative remains on the filesystem.
 3. Permanent visual-record retention: human review may happen months later and
    improved methods must re-process old episodes. The spec's 30-day prune is
@@ -109,7 +109,7 @@ one invariant this design will not trade away.
 ## 3. Filesystem layout (flattened)
 
 ```
-examples/host/
+apps/host/
   config/
     tls/                      # certs/keys (deploy secrets, read at startup)
     bootstrap.toml            # PG DSN, edge endpoints, gate flags
@@ -1253,7 +1253,7 @@ upload/serving/list PG-only (bit-identical frame, no scratch file), `/trace` →
 `evidence.event`, rig + witness schema seeded into `world.shared_rig`.
 
 **Reproduction:** see §11 (build the image, `docker compose up -d`, apply migrations
-`0001`–`0011`, run the SQL + Python suites under `examples/host/substrate/tests/`).
+`0001`–`0011`, run the SQL + Python suites under `apps/host/substrate/tests/`).
 
 ## 10. Open forks / decisions
 
@@ -1272,7 +1272,7 @@ upload/serving/list PG-only (bit-identical frame, no scratch file), `/trace` →
 
 ## 11. Substrate build & deployment (validated)
 
-Reference implementation lives in `examples/host/substrate/`:
+Reference implementation lives in `apps/host/substrate/`:
 
 ```
 substrate/
@@ -1328,7 +1328,7 @@ pg_durable itself is NOT compiled from source.
 
 **Build & run:**
 ```
-cd examples/host/substrate
+cd apps/host/substrate
 docker build -t rebot-substrate:pg18 .
 docker compose up -d                 # named volume; PG18 mount at /var/lib/postgresql
 # connect: psql "postgresql://postgres@localhost:5433/postgres"

@@ -6,8 +6,8 @@
 # Raspberry Pi OS). The binary is statically linked, so it has no glibc or
 # Python/numpy dependency on the board.
 #
-#   docker build --target bin --output dist examples/edge-rust
-#   ls dist/rebot-edge
+#   docker build --target bin --output apps/edge-b601/dist apps/edge-b601
+#   ls apps/edge-b601/dist/rebot-edge
 #
 # Other boards:
 #   --build-arg TARGET=aarch64-unknown-linux-musl         (64-bit Pi OS)
@@ -37,8 +37,8 @@ RUN rustup target add "${HOST_TARGET}" \
     && cargo test --release --target "${HOST_TARGET}" --locked
 
 # A runnable image for `--check` on a workstation (x86_64 Linux container):
-#   docker run --rm -v "$PWD/examples/trajectories:/data:ro" rebot-edge-host \
-#       --check /data/seq_pino_peel.json
+#   docker run --rm -v "$PWD/apps/edge-b601/testdata:/data:ro" rebot-edge-host \
+#       --check /data/mini_trajectory.json
 FROM build AS hostrun
 ARG HOST_TARGET=x86_64-unknown-linux-musl
 RUN rustup target add "${HOST_TARGET}" \

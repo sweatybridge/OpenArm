@@ -7,7 +7,7 @@ viewers can turn a tap into motion without the host needing Python, OpenCV or
 shell access: the phone posts a tapped frame to the capture server, the capture
 server posts the target here, and this container talks to the board.
 
-The board side is `rebot-edge serve` (see examples/edge-rust), so there is no
+The board side is `rebot-edge serve` (see apps/edge-b601), so there is no
 ssh, no scp and no key on the host:
 
     GET  /pose on the edge   <- the `rebot-edge dump` JSON
@@ -146,7 +146,7 @@ PLAY_TIMEOUT = float(os.environ.get("REBOT_PLAY_TIMEOUT", "900"))
 # plans/telemetry are written and read there ONLY (no file fallback). The pure
 # planner paths (plan_to_target/sweep) still consume rig/sag files, so PG mode
 # materializes a read-cache refreshed per plan/move. The substrate seam lives in
-# examples/host/substrate (mounted at /app/substrate); psycopg must be installed.
+# apps/host/substrate (mounted at /app/substrate); psycopg must be installed.
 PG_DSN = os.environ.get("REBOT_PG_DSN", "")
 PG_WORKSPACE = os.environ.get("REBOT_PG_WORKSPACE", "default")
 PG_ARM = os.environ.get("REBOT_PG_ARM", "b601")

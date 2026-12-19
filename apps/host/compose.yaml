@@ -227,7 +227,7 @@ services:
       # Pinocchio publishes no win_amd64 wheels, so the arm gateway is its own
       # image; the app is mounted, not copied, so edits need no rebuild.
       context: ../..
-      dockerfile: examples/host/Dockerfile.pinocchio
+      dockerfile: apps/host/Dockerfile.pinocchio
     image: rebot-pino
     restart: unless-stopped
     depends_on:

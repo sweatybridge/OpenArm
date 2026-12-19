@@ -7,7 +7,7 @@ TLS endpoint the phone talks to; it also relays the WebRTC signaling to MediaMTX
 so the page is same-origin and MediaMTX can stay on plain loopback. Nothing here
 touches the arm -- the output is a directory on disk that the planner reads.
 
-    python examples/host/app/capture_server.py --cert tls/cert.pem --key tls/key.pem
+    python apps/host/app/capture_server.py --cert tls/cert.pem --key tls/key.pem
 
 Writes one directory per capture:
 

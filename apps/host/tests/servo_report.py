@@ -7,8 +7,8 @@ Adapted from Yakamoz-27/rebot-b601-pingpong (`tools/servo_report.py`) to consume
 `planner_server` telemetry.
 
 Usage:
-    python examples/host/tests/servo_report.py path/to/telemetry.json
-    python examples/host/tests/servo_report.py path/to/telemetry.json --json
+    python apps/host/tests/servo_report.py path/to/telemetry.json
+    python apps/host/tests/servo_report.py path/to/telemetry.json --json
 """
 
 from __future__ import annotations

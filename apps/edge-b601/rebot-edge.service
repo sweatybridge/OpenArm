@@ -1,6 +1,6 @@
 # systemd unit for the edge HTTP server.
 #
-#   sudo install -m 644 examples/edge-rust/rebot-edge.service /etc/systemd/system/
+#   sudo install -m 644 apps/edge-b601/rebot-edge.service /etc/systemd/system/
 #   sudo install -m 755 dist/rebot-edge /usr/local/bin/rebot-edge
 #   sudo sh -c 'head -c 32 /dev/urandom | base64 > /etc/rebot-edge.token && chmod 600 /etc/rebot-edge.token'
 #   sudo systemctl daemon-reload && sudo systemctl enable --now rebot-edge
@@ -12,7 +12,7 @@
 # The token is read from a file so it does not show up in `ps`.
 [Unit]
 Description=B601 edge player over HTTP
-Documentation=https://github.com/sweatybridge/reBot-B601-Agent-Guide
+Documentation=https://github.com/sweatybridge/OpenArm
 After=network-online.target can0-setup.service
 Wants=network-online.target can0-setup.service
 

@@ -11,7 +11,7 @@ Runs completely independently of the capture/planner/Postgres/MediaMTX stack:
 
 Usage:
     REBOT_EXECUTE=1 SO101_EDGE_URL=http://192.168.1.50:8082 \\
-        python examples/teleop/app/teleop_server.py --port 8444
+        python apps/teleop/app/teleop_server.py --port 8444
 """
 from __future__ import annotations
 

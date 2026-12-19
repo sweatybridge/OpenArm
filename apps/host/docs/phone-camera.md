@@ -47,10 +47,10 @@ pose and need nothing from the host at all.
 
 ```bash
 # in the compose stack (nothing else needed)
-docker compose -f examples/host/compose.yaml --profile tools run --rm tools tests/selftest.py
+docker compose -f apps/host/compose.yaml --profile tools run --rm tools tests/selftest.py
 
 # or from a venv, see "Or run it on the host directly" below
-python examples/host/tests/selftest.py
+python apps/host/tests/selftest.py
 ```
 
 The suite needs no phone and no arm: a synthetic camera calibrates itself, a
@@ -70,7 +70,7 @@ height drag and the floor:
 # with the capture server already running
 chrome --headless=new --remote-debugging-port=9333 --ignore-certificate-errors \
     --user-data-dir=/tmp/rebot-chrome about:blank
-python examples/host/tests/browser_check.py --connect 9333 \
+python apps/host/tests/browser_check.py --connect 9333 \
     --url "https://127.0.0.1:8443/?token=test-token"
 ```
 
@@ -84,7 +84,7 @@ gateway (Pinocchio, talking HTTP to `rebot-edge serve`) and a one-shot `tools`
 container (certificates, calibration, tags).
 
 ```bash
-cd examples/host
+cd apps/host
 cp .env.example .env            # REBOT_HOST_IP, REBOT_EDGE_URL, camera, tag
 docker compose up -d --build
 docker compose --profile tools run --rm tools app/make_cert.py --host rebot-host
@@ -120,13 +120,13 @@ Four things that matter:
   The phone will refuse the camera until `make_cert.py` has run. That is
   deliberate: `compose up` should not crash-loop before the CA is installed.
 
-The planner image is built from `examples/host/Dockerfile.pinocchio` (Pinocchio
+The planner image is built from `apps/host/Dockerfile.pinocchio` (Pinocchio
 has no Windows wheels) by `docker compose build`, about two minutes once. The
 gateway needs `REBOT_EDGE_URL` to point at the board's `rebot-edge serve`;
 without a reachable edge the stack still plans from taps but every plan fails at
 the pose, which is what the panel will say.
 
-In the commands that follow, `python examples/host/app/<script>.py` is either
+In the commands that follow, `python apps/host/app/<script>.py` is either
 the venv form or, in containers,
 `docker compose --profile tools run --rm tools app/<script>.py`.
 
@@ -136,7 +136,7 @@ The same code runs from a host venv; this is the shorter loop while editing the
 page or the geometry, because it skips a rebuild.
 
 ```bash
-uv pip install -r examples/host/requirements.txt
+uv pip install -r apps/host/requirements.txt
 ```
 
 `opencv-contrib` is required: `cv2.aruco` is not in the plain build.
@@ -146,7 +146,7 @@ Download a MediaMTX binary from <https://github.com/bluenviron/mediamtx/releases
 and run it with the config next to this file:
 
 ```bash
-mediamtx examples/host/deploy/mediamtx.yml
+mediamtx apps/host/deploy/mediamtx.yml
 ```
 
 ## TLS: the phone will not open the camera without it
@@ -159,7 +159,7 @@ docker compose --profile tools run --rm tools app/make_cert.py --host rebot-host
 docker compose restart capture
 
 # host venv
-python examples/host/app/make_cert.py --host rebot-host --ip 192.168.1.23
+python apps/host/app/make_cert.py --host rebot-host --ip 192.168.1.23
 ```
 
 Install `tls/ca.pem` on the phone once:
@@ -174,9 +174,9 @@ Install `tls/ca.pem` on the phone once:
 it is:
 
 ```bash
-python examples/host/app/capture_server.py \
-    --cert examples/host/config/tls/cert.pem \
-    --key  examples/host/config/tls/key.pem \
+python apps/host/app/capture_server.py \
+    --cert apps/host/config/tls/cert.pem \
+    --key  apps/host/config/tls/key.pem \
     --token pick-something
 ```
 
@@ -190,7 +190,7 @@ stays installed.
 Skip this section if the camera is on a bracket: the next one replaces it, and
 no marker is needed at all.
 
-The sheet is `examples/host/docs/base-marker.pdf`: an ArUco 4x4, id 0, **4 cm**
+The sheet is `apps/host/docs/base-marker.pdf`: an ArUco 4x4, id 0, **4 cm**
 across the black square, on a 70 x 82 mm page with a 15 mm quiet zone and a 4 cm
 bar. Print it at actual size (no "fit to page") and check the bar with a ruler.
 
@@ -446,8 +446,8 @@ Take 15-20 shots of a printed checkerboard with **Calibration mode** on: tilt it
 put it in the corners, fill the frame, then pull back. Then:
 
 ```bash
-python examples/host/app/calibrate_intrinsics.py \
-    --captures examples/host/work/captures --cols 9 --rows 6 --square 0.025
+python apps/host/app/calibrate_intrinsics.py \
+    --captures apps/host/work/captures --cols 9 --rows 6 --square 0.025
 ```
 
 It writes `calib/<device>.json`. The RMS gate is 1 px; drop views above 2 px

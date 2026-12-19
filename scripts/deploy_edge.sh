@@ -8,7 +8,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-ENV_FILE="${REPO_ROOT}/examples/host/.env"
+ENV_FILE="${REPO_ROOT}/apps/host/.env"
 
 PI_HOST=""
 PI_USER="${REBOT_PI_USER:-${PI_USER:-}}"
@@ -27,7 +27,7 @@ Build, test, and deploy only edge binaries whose SHA-256 differs from the Pi.
 
 Options:
   --targets <list>      Comma-separated binaries: rebot-edge,so101-edge (default: both)
-  --host <host>         Override Pi hostname/IP (default: from examples/host/.env, fallback raspberrypi.local)
+  --host <host>         Override Pi hostname/IP (default: from apps/host/.env, fallback raspberrypi.local)
   --user <user>         SSH user on the Pi (default: REBOT_PI_USER env/.env, fallback pi)
   --rust-target <t>     Rust musl target triple (default: arm-unknown-linux-musleabihf)
   --env-file <path>     Path to .env with REBOT_EDGE_URL/SO101_EDGE_URL/REBOT_PI_USER (tokens are never read)
@@ -140,15 +140,15 @@ fi
 # Metadata lookups (bash 3.2 compatible, no associative arrays)
 crate_rel_dir() {
   case "$1" in
-    rebot-edge) echo "examples/edge-rust" ;;
-    so101-edge) echo "examples/so101-edge" ;;
+    rebot-edge) echo "apps/edge-b601" ;;
+    so101-edge) echo "apps/edge-so101" ;;
   esac
 }
 
 dist_rel_dir() {
   case "$1" in
-    rebot-edge) echo "examples/edge-rust/dist" ;;
-    so101-edge) echo "examples/so101-edge/dist" ;;
+    rebot-edge) echo "apps/edge-b601/dist" ;;
+    so101-edge) echo "apps/edge-so101/dist" ;;
   esac
 }
 

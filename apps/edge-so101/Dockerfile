@@ -3,9 +3,9 @@
 # Cross-build the static `so101-edge` binary for the Raspberry Pi (Rust 1.98 / edition 2024).
 #
 # Default target is ARMv6 hard-float static musl (Raspberry Pi Zero W, 32-bit
-# Raspberry Pi OS), matching `examples/edge-rust/Dockerfile`:
+# Raspberry Pi OS), matching `apps/edge-b601/Dockerfile`:
 #
-#   docker build --output examples/so101-edge/dist examples/so101-edge
+#   docker build --output apps/edge-so101/dist apps/edge-so101
 #
 # Other boards:
 #   --build-arg TARGET=armv7-unknown-linux-musleabihf     (32-bit Pi 2/3/4)
@@ -13,8 +13,8 @@
 #   --build-arg TARGET=x86_64-unknown-linux-musl          (workstation / CI)
 #
 # Offline unit tests & local mock container:
-#   docker build --target test examples/so101-edge
-#   docker build --target runtime -t so101-edge:local examples/so101-edge
+#   docker build --target test apps/edge-so101
+#   docker build --target runtime -t so101-edge:local apps/edge-so101
 #   docker run --rm -p 8082:8082 so101-edge:local serve --mock --allow-no-token --allow-execute
 
 ARG RUST_VERSION=1.98

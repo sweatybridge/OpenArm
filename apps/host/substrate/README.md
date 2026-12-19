@@ -47,7 +47,7 @@ can never crash the cluster (see "Isolated embed activity" below).
 ## Quickstart
 
 ```bash
-cd examples/host/substrate
+cd apps/host/substrate
 docker build -t rebot-substrate:pg18 .
 docker compose up -d                       # named volume; loopback port 127.0.0.1:5433
 # Apply all 6 idempotent migrations, install rebot_kinematics, and seed the URDF:
@@ -151,7 +151,7 @@ artifacts under `work/` instead of `state/`.
 
 The host compose includes the `substrate`, `activities`, `capture`, `planner` and
 `mediamtx` services (the database reuses the `substrate_rebot-pgdata` named
-volume). From `examples/host`:
+volume). From `apps/host`:
 
 1. `docker compose up -d --build` — substrate + mediamtx + capture + planner +
    activities; capture/planner/activities wait for substrate healthy.

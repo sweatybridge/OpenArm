@@ -8,7 +8,7 @@ worst moment. This rebuilds all three from synthetic images with a known camera
 and checks the numbers against ground truth, then round-trips a capture through
 the real HTTP server.
 
-    python examples/host/tests/selftest.py
+    python apps/host/tests/selftest.py
 
 Everything here is deterministic. If it fails, the pipeline is wrong, not the
 measurement.

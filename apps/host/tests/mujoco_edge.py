@@ -17,8 +17,8 @@ integrator with the same gains, armature, and effort limits so `selftest.py`,
 tracking dynamics on CPU.
 
 Usage:
-    python examples/host/tests/mujoco_edge.py --port 8081 --allow-execute
-    python examples/host/tests/mujoco_edge.py --xml path/to/rs_arm.xml --port 8081
+    python apps/host/tests/mujoco_edge.py --port 8081 --allow-execute
+    python apps/host/tests/mujoco_edge.py --xml path/to/rs_arm.xml --port 8081
 """
 
 from __future__ import annotations

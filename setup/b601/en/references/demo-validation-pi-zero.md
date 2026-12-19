@@ -2,7 +2,7 @@
 
 > **Note: This reference document is a beta version and for reference only. If you have any questions or encounter issues, please contact Seeed for support.**
 
-This documents how motion is developed and validated on a 32-bit Raspberry Pi with the [Rust player](../../examples/edge-rust/README.md) (`rebot-edge`) and the offline planner — and, more usefully, the checks that catch real defects before they reach the arm, with the measurements taken on the reference unit. Follow the same order for any new motion on this class of hardware.
+This documents how motion is developed and validated on a 32-bit Raspberry Pi with the [Rust player](../../../../apps/edge-b601/README.md) (`rebot-edge`) and the offline planner — and, more usefully, the checks that catch real defects before they reach the arm, with the measurements taken on the reference unit. Follow the same order for any new motion on this class of hardware.
 
 **Verified baseline**
 
@@ -120,17 +120,17 @@ All 7 joints, δ = 0.1048 rad (6°), `--track`, tracking error at the far point 
 | 6 | −0.007 | −0.003 |
 | 7 | −0.001 | +0.002 |
 
-Joints 3 and 4 remain short — joint 4 even at 45 Nm/rad, joint 3 still at the 20 base — and both track to ~2 mrad when the arm is at rest, which points at load rather than mistuning. Gravity feedforward is the correct fix: the planner bakes the Pinocchio gravity torque of every waypoint into the trajectory (`examples/host/app/plan_with_pinocchio.py`) and the player sends it in the MIT torque field; the measured effect is below. The player holds the 30 Hz schedule for all 7 joints on this board — see the control-loop budget below and the [edge README](../../examples/edge-rust/README.md)'s "Measured on the reference arm".
+Joints 3 and 4 remain short — joint 4 even at 45 Nm/rad, joint 3 still at the 20 base — and both track to ~2 mrad when the arm is at rest, which points at load rather than mistuning. Gravity feedforward is the correct fix: the planner bakes the Pinocchio gravity torque of every waypoint into the trajectory (`apps/host/app/plan_with_pinocchio.py`) and the player sends it in the MIT torque field; the measured effect is below. The player holds the 30 Hz schedule for all 7 joints on this board — see the control-loop budget below and the [edge README](../../../../apps/edge-b601/README.md)'s "Measured on the reference arm".
 
 ## Checklist for the next Pi Zero W session
 
-1. The board needs only the static `rebot-edge` binary — build and copy it per the [edge README](../../examples/edge-rust/README.md); no Python, numpy or apt packages
+1. The board needs only the static `rebot-edge` binary — build and copy it per the [edge README](../../../../apps/edge-b601/README.md); no Python, numpy or apt packages
 2. `ip -details link show can0` — `ERROR-ACTIVE`, `bitrate 1000000`
 3. Motor scan before any motion; confirm IDs 1–7
 4. **Dry run first** — the plan should match what you expect to see physically
 5. Validate one joint before seven; the others being limp hides gravity load
 6. Use `--track` and the tick-spacing summary the player prints (mean / max / late) against the plan's duration to catch loop overrun
-7. Set the rate in the trajectory file's `control_hz` — the player holds 30–100 Hz for 7 joints on the Zero W ([edge README](../../examples/edge-rust/README.md), "Measured on the reference arm")
+7. Set the rate in the trajectory file's `control_hz` — the player holds 30–100 Hz for 7 joints on the Zero W ([edge README](../../../../apps/edge-b601/README.md), "Measured on the reference arm")
 8. After torque drops the arm sags — re-read positions before the next run rather than assuming the previous start pose
 
 ## Running the pipeline
@@ -139,9 +139,9 @@ Joints 3 and 4 remain short — joint 4 even at 45 Nm/rad, joint 3 still at the 
 # on the board: read-only pose snapshot
 ./rebot-edge dump --ids 1,2,3,4,5,6,7 > current.json
 
-# on the workstation: plan inside the Pinocchio image (see examples/README.md)
+# on the workstation: plan inside the Pinocchio image (see apps/README.md)
 docker run --rm -v "$PWD:/work" rebot-pino \
-    python /work/examples/host/app/plan_with_pinocchio.py \
+    python /work/apps/host/app/plan_with_pinocchio.py \
     --joints /work/current.json --out /work/seq.json
 
 # back on the board
@@ -151,7 +151,7 @@ docker run --rm -v "$PWD:/work" rebot-pino \
 
 ## Offline cartesian planning
 
-The Pi cannot do IK in a control loop: one damped-least-squares solve costs ~1.3 s on a Zero W, so 20 Hz is hopeless. Planning therefore lives on the workstation; the layout is `edge-rust/`, `host/` and `trajectories/`, with commands in [`examples/README.md`](../../examples/README.md).
+The Pi cannot do IK in a control loop: one damped-least-squares solve costs ~1.3 s on a Zero W, so 20 Hz is hopeless. Planning therefore lives on the workstation; the layout is `edge-b601/` and `host/`, with commands in [`apps/README.md`](../../../../apps/README.md).
 
 | Stage | Where | Tool | Job |
 |---|---|---|---|
@@ -165,7 +165,7 @@ Kinematics come from Seeed's URDF (`ReBot_Arm_RS.urdf`), transcribed into `host/
 
 The board sets the budget. A numpy scalar operation costs ~1 ms on the 1 GHz ARMv6, and a 7-joint MIT tick built through numpy measured **50 ms** (~72 ms with the reply drain and motors enabled) — over the 50 ms budget of 20 Hz. Packing the same frames with plain arithmetic costs **8.2 ms** per 7-joint tick, which is what the Rust player does: integer scaling in `mit_frame`, pinned by golden-vector unit tests.
 
-At 30 Hz the player ran **22.00 s of 22.00 s planned, 33.3 ms mean tick spacing, max 34.8 ms, 0 of 660 ticks late**; 50–200 Hz resamples of the same path also hold schedule ([edge README](../../examples/edge-rust/README.md), "Measured on the reference arm"). Keep command intervals at 33 ms or shorter: a 66 ms interval (15 Hz) at kp 30–45 makes the motor execute discrete position steps and dwell between them — visible stepping and 8–9 % lag.
+At 30 Hz the player ran **22.00 s of 22.00 s planned, 33.3 ms mean tick spacing, max 34.8 ms, 0 of 660 ticks late**; 50–200 Hz resamples of the same path also hold schedule ([edge README](../../../../apps/edge-b601/README.md), "Measured on the reference arm"). Keep command intervals at 33 ms or shorter: a 66 ms interval (15 Hz) at kp 30–45 makes the motor execute discrete position steps and dwell between them — visible stepping and 8–9 % lag.
 
 Do not chase timing problems with read-side tuning: telemetry is non-blocking (the player drains queued status frames with zero-timeout reads), so the write path is the only place ticks are spent.
 
@@ -216,11 +216,11 @@ Three things the runs made concrete:
 - **A pose on the stops measures the support, not gravity.** The same experiment at the resting pose (joints 2-3 exactly on their 0 rad limits) gave scales of 0.08 and 0.63 and removed 4 %: the arm was resting on its support. Lift it clear before calibrating.
 - **The model costs ~80 ms per call on this board** — which is why gravity is computed offline, per waypoint, on the workstation, and the player only sends the precomputed torque.
 
-The planner bakes Pinocchio gravity feedforward into every waypoint (`examples/host/app/plan_with_pinocchio.py`). Setup and usage: [Examples](../../examples/README.md).
+The planner bakes Pinocchio gravity feedforward into every waypoint (`apps/host/app/plan_with_pinocchio.py`). Setup and usage: [Apps](../../../../apps/README.md).
 
 ### Gripper (motor 7)
 
-Motor 7 is not part of the arm chain, so no IK applies: it is planned directly in joint space by `examples/host/app/plan_with_pinocchio.py` (closed target −0.015 rad, open 4.90 rad) and replayed by `rebot-edge` like any other motor.
+Motor 7 is not part of the arm chain, so no IK applies: it is planned directly in joint space by `apps/host/app/plan_with_pinocchio.py` (closed target −0.015 rad, open 4.90 rad) and replayed by `rebot-edge` like any other motor.
 
 Two things measured on the reference unit:
 
@@ -240,6 +240,6 @@ The tool moves by pure translation (orientation is held constant), so **any sing
 
 ## Known limits
 
-- **Cartesian motion is planned offline.** `examples/host/app/plan_with_pinocchio.py` (with `app/rebot_ik.py`) runs on a workstation; the Pi only replays joint waypoints. Accuracy at the tool is limited by joint compliance (21 mm of a 100 mm lift at kp 30-45), not by the planner.
+- **Cartesian motion is planned offline.** `apps/host/app/plan_with_pinocchio.py` (with `app/rebot_ik.py`) runs on a workstation; the Pi only replays joint waypoints. Accuracy at the tool is limited by joint compliance (21 mm of a 100 mm lift at kp 30-45), not by the planner.
 - **Gravity compensation is offline feedforward, not a vendor feature.** The model is numerically validated (`gravity_torques` in `host/app/rebot_ik.py`) and the planner bakes it into every waypoint; measured, it removes ~65 % of the static droop with the per-joint motor models (RS-06 on joints 1-3, RS-00 on 4-6) and a scale fitted from measured droop at the pose in question. The remainder is joint friction. The vendor `reBotArm_control_py` path has its own compensation but needs motorbridge, which does not run on this board.
 - **`write_id()` in Seeed's `RobStride_Control` SDK is broken**: it calls `CommunicationType.SET_CAN_ID`, which does not exist (the constant is `SET_DEVICE_ID = 7`). Irrelevant once IDs are set, but do not trust that method.

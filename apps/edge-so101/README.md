@@ -2,16 +2,16 @@
 
 SO-101 edge trajectory player and HTTP service backed by [`hebbian-so101`](https://github.com/Hebbian-Robotics/so101).
 
-It speaks the same HTTP contract as [`examples/edge-rust`](../edge-rust/) (`GET /health`, `GET /pose`, `POST /play`, `POST /stop`) so the host planner (`examples/host/app/planner_server.py`) can coordinate a B601-RS and an SO-101 as heterogeneous arms in a single workspace.
+It speaks the same HTTP contract as [`apps/edge-b601`](../edge-b601/) (`GET /health`, `GET /pose`, `POST /play`, `POST /stop`) so the host planner (`apps/host/app/planner_server.py`) can coordinate a B601-RS and an SO-101 as heterogeneous arms in a single workspace.
 
 ## Offline / Mock Testing
 
 ```bash
 # Run unit, mock-bus, and HTTP contract tests inside Docker (Rust 1.92)
-docker build --target test examples/so101-edge
+docker build --target test apps/edge-so101
 
 # Run a mock SO-101 edge server locally on :8082
-docker build --target runtime -t so101-edge:local examples/so101-edge
+docker build --target runtime -t so101-edge:local apps/edge-so101
 docker run --rm -p 8082:8082 so101-edge:local \
   serve --mock --allow-no-token --allow-execute
 ```
@@ -20,7 +20,7 @@ docker run --rm -p 8082:8082 so101-edge:local \
 
 ```bash
 # Cross-compile a static binary for Raspberry Pi Zero W (ARMv6 hard-float musl, default stage):
-docker build --output examples/so101-edge/dist examples/so101-edge
+docker build --output apps/edge-so101/dist apps/edge-so101
 
 # Interactive torque-off calibration & servo register commissioning on the Pi:
 sudo systemctl stop so101-edge

@@ -9,7 +9,7 @@ version: 1.0.0
 The bench edge board is a **Pi Zero W Rev 1.1 (armv6l, 32-bit Raspbian 12)**.
 motorbridge, its gateway, and the Motorbridge Studio zero-calibration UI
 **cannot run on it** (no armv6l wheels; see
-`en/references/demo-validation-pi-zero.md`). The Rust edge player only reads
+`setup/b601/en/references/demo-validation-pi-zero.md`). The Rust edge player only reads
 parameter 0x7019 and plays trajectories — it has no zero-write. The documented
 Studio flow therefore does not apply; the zero is set with **two raw CAN
 frames** sent from a stdlib-only Python script on the Pi itself.
@@ -19,7 +19,7 @@ frames** sent from a stdlib-only Python script on the Pi itself.
 - A joint reads far from its rest reference while the arm is physically at
   rest (e.g. gripper j7 ≈ −0.186 rad when the jaws-closed rest reference is 0).
 - The oracle flags `joint-zeros` (constant per-joint bias across poses,
-  > 30 mrad, spread ≤ 5 mrad — `examples/host/app/oracle.py`).
+  > 30 mrad, spread ≤ 5 mrad — `apps/host/app/oracle.py`).
 - Spec §7.2: zero drift is a re-zeroing job, never absorbed into the camera
   rig; the tag cannot observe joint zeros.
 
@@ -27,7 +27,7 @@ frames** sent from a stdlib-only Python script on the Pi itself.
 
 - Zero = **jaws fully closed stop**. `MOTOR7_CLOSED = −0.015` rad (close
   margin into the stop), `MOTOR7_OPEN = 4.90` rad
-  (`examples/host/app/plan_to_target.py`). Configured j7 limits: [−0.1, 5.0].
+  (`apps/host/app/plan_to_target.py`). Configured j7 limits: [−0.1, 5.0].
 - A reading *below* the closed stop at rest cannot be jaw position (rigid
   jaws cannot pass the stop) — it is a zero-reference offset.
 - Arm joints 1–6 rest reference = 0; ≤ ~10 mrad at rest is normal slop, not
@@ -37,7 +37,7 @@ frames** sent from a stdlib-only Python script on the Pi itself.
 
 Sources: RobStride RS00 manual §4.1.5 / §4.1.9,
 `RobStride/Python_Sample` → `robstride_dynamics/protocol.py`, and the frame
-layout in `examples/edge-rust/src/main.rs` (`ext_id`, `read_position`).
+layout in `apps/edge-b601/src/main.rs` (`ext_id`, `read_position`).
 
 - 29-bit extended ID: `(comm_type << 24) | (host_id << 8) | motor_id`,
   host_id = **0xFF**. SocketCAN `can_id` needs the **0x80000000 EFF flag** or

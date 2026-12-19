@@ -1,4 +1,4 @@
-# Offline host pipeline selftest (examples/host/tests/selftest.py).
+# Offline host pipeline selftest (apps/host/tests/selftest.py).
 #
 # The full offline suite for the capture pipeline: no phone, no arm, no
 # Pinocchio, no model endpoint -- it rebuilds the intrinsics fit, the tag
@@ -6,7 +6,7 @@
 # round-trips a capture through the real aiohttp server, and runs the HTTP
 # round trip (the same suite the substrate README describes as "682 checks,
 # file mode"). It needs cv2 (opencv-contrib for cv2.aruco), numpy and aiohttp
-# from examples/host/requirements.txt.
+# from apps/host/requirements.txt.
 #
 # Held out of scope here (documented as env-dependent/manual elsewhere):
 #   - browser_check.py   (needs a Chromium; autodetects only Windows paths)
@@ -18,12 +18,12 @@ name: host
 on:
   push:
     paths:
-      - "examples/host/**"
+      - "apps/host/**"
       - "skills/batch-validation/**"
       - ".github/workflows/host.yml"
   pull_request:
     paths:
-      - "examples/host/**"
+      - "apps/host/**"
       - "skills/batch-validation/**"
       - ".github/workflows/host.yml"
 
@@ -36,7 +36,7 @@ concurrency:
 
 defaults:
   run:
-    working-directory: examples/host
+    working-directory: apps/host
 
 jobs:
   selftest:
@@ -45,7 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       # The headless OpenCV wheel still links glib at import time (mirrors
-      # examples/host/Dockerfile), so the runner needs libglib2.0-0.
+      # apps/host/Dockerfile), so the runner needs libglib2.0-0.
       - name: Install glib (needed by headless OpenCV)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libglib2.0-0
       - name: Set up Python 3.11
@@ -53,7 +53,7 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-          cache-dependency-path: examples/host/requirements.txt
+          cache-dependency-path: apps/host/requirements.txt
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
       # The selftest's CAD-model checks load the visual STLs, which are ~37 MB

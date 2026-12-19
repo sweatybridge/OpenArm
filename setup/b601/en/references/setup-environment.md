@@ -181,7 +181,7 @@ uv pip install --python .rebot-venv\Scripts\python.exe motorbridge
 >
 > ```markdown
 > ## Python Environment (uv)
-> - venv path: `D:\work\reBot-B601-Agent-Guide\.rebot-venv`
+> - venv path: `D:\work\OpenArm\.rebot-venv`
 > - Activate: `.rebot-venv\Scripts\Activate.ps1`
 > ```
 

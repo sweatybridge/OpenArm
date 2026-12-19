@@ -1,6 +1,6 @@
 # reBot B601 — Failure-Trace Collector, Closed-Loop Oracle & Offline Replay
 
-Implementation spec against `sweatybridge/reBot-B601-Agent-Guide` (main, cloned 2026-11-18).
+Implementation spec against `sweatybridge/OpenArm` (main, cloned 2026-11-18).
 All line numbers refer to that checkout. Paths are relative to the repo root unless absolute.
 
 ## 1. Goals and non-goals
@@ -60,7 +60,7 @@ Two planes, mirroring the repo's own split:
 - **Evidence plane** (live, on the bench): record everything needed to reconstruct a failure — conversation, frames, geometry provenance, gateway responses, joint telemetry, post-move verification. Once recorded, it is immutable.
 - **Analysis plane** (offline, anywhere): label, bundle, replay, dedup, export. Never touches hardware. The only component that moves the arm is the hillclimb (§7), and it does so through the existing `/move` safety path.
 
-## 3. State directory layout (all under `examples/host/state/`, already gitignored)
+## 3. State directory layout (all under `apps/host/state/`, already gitignored)
 
 ```
 state/
@@ -89,7 +89,7 @@ Rules:
 
 ## 4. Phase 1 — Session trace collector
 
-### 4.1 New module: `examples/host/app/trace.py`
+### 4.1 New module: `apps/host/app/trace.py`
 
 ```python
 class TraceRecorder:
@@ -161,7 +161,7 @@ Common fields: `seq` (server-assigned), `pseq` (page-assigned, page events only)
 
 The judge-style checks catch protocol violations; they cannot catch a wrong `T_base_cam` or a sag-sign error, because every tool returns `ok: true`. The oracle measures the physical loop `pixel → tip → joints → motors → held pose → pixel` and attributes the residual to a layer. All evidence is recorded **live**; offline analysis only reads it.
 
-### 5.1 Edge: structured playback telemetry (`examples/edge-rust/src/main.rs`)
+### 5.1 Edge: structured playback telemetry (`apps/edge-b601/src/main.rs`)
 
 Today the structured log exists but is CLI-only: `LogFile`/`write_log` (:2163–2213) produce `rebot-trajectory-log` v1 with `samples:[{t, cmd, meas}]`, but serve-mode `run_child` (:3025–3123) never forwards `--log`, so `/play` returns only stdout text (:3108–3113), truncated to 4000 chars by the gateway.
 

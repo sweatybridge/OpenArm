@@ -6,8 +6,8 @@ The phone page has a "calibration" capture mode that writes `purpose: calib`
 captures. Point it at a printed board in 15-20 different poses -- tilt it, put it
 in the corners, fill the frame and then pull back -- and run this on the host:
 
-    python examples/host/app/calibrate_intrinsics.py \
-        --captures examples/host/work/captures --cols 9 --rows 6 --square 0.025
+    python apps/host/app/calibrate_intrinsics.py \
+        --captures apps/host/work/captures --cols 9 --rows 6 --square 0.025
 
 Output is `calib/<device>.json`, which `locate_target.py` reads. The RMS gate
 matters more than the number of views: a 0.5 px fit on 12 good views beats

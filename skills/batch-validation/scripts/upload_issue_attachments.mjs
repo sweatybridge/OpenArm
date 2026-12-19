@@ -9,7 +9,7 @@
  * Usage:
  *   node skills/batch-validation/scripts/upload_issue_attachments.mjs \
  *     --issue 12 \
- *     --repo sweatybridge/reBot-B601-Agent-Guide \
+ *     --repo sweatybridge/OpenArm \
  *     --manifest d:\...\batch_manifest.json \
  *     --export-dir d:\...\export_batch
  */
@@ -19,7 +19,7 @@ import path from "node:path";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function parseArgs(argv) {
-  const out = { repo: "sweatybridge/reBot-B601-Agent-Guide", force: false };
+  const out = { repo: "sweatybridge/OpenArm", force: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--issue") out.issue = argv[++i];

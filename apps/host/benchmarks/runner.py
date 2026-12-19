@@ -3,12 +3,12 @@
 """Unified runner & CLI for B601 X-Harness benchmarks (Offline & Semi-online tiers).
 
 Usage:
-    python examples/host/benchmarks/runner.py list
-    python examples/host/benchmarks/runner.py doctor rebot_b601
-    python examples/host/benchmarks/runner.py run --suite mock --task button_unmask_swap \
-        --program examples/host/benchmarks/programs/reference_mock.py
-    python examples/host/benchmarks/runner.py run --suite rebot_b601 --task A-01_flour_dough \
-        --program examples/host/benchmarks/programs/reference_kitchen.py
+    python apps/host/benchmarks/runner.py list
+    python apps/host/benchmarks/runner.py doctor rebot_b601
+    python apps/host/benchmarks/runner.py run --suite mock --task button_unmask_swap \
+        --program apps/host/benchmarks/programs/reference_mock.py
+    python apps/host/benchmarks/runner.py run --suite rebot_b601 --task A-01_flour_dough \
+        --program apps/host/benchmarks/programs/reference_kitchen.py
 """
 
 from __future__ import annotations

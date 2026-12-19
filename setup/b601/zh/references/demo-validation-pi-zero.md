@@ -2,7 +2,7 @@
 
 > **注意：本参考文档为 beta 版本，仅供参考。如有疑问或遇到问题，请联系 Seeed 获取支持。**
 
-本文记录运动是如何在 32 位树莓派上用 [Rust 回放器](../../examples/edge-rust/README.md)（`rebot-edge`）与离线规划器开发并验证的，以及更有价值的部分——那些在动作到达机械臂之前就把真实缺陷抓出来的检查，并附上在参考机上取得的测量。在这类硬件上开发任何新的运动，都建议按同样顺序进行。
+本文记录运动是如何在 32 位树莓派上用 [Rust 回放器](../../../../apps/edge-b601/README.md)（`rebot-edge`）与离线规划器开发并验证的，以及更有价值的部分——那些在动作到达机械臂之前就把真实缺陷抓出来的检查，并附上在参考机上取得的测量。在这类硬件上开发任何新的运动，都建议按同样顺序进行。
 
 **验证基线**
 
@@ -120,17 +120,17 @@ dump 读取每颗电机的 `0x7019` 参数；500 ms 内无应答的电机报告�
 | 6 | −0.007 | −0.003 |
 | 7 | −0.001 | +0.002 |
 
-3、4 号关节始终偏短——4 号即使给到 45 Nm/rad、3 号仍是 20 的基准值——而机械臂静止时两者都能跟到约 2 mrad，这说明是负载而非调参问题。正确的解法是重力前馈：规划器把每个路点的 Pinocchio 重力力矩烘焙进轨迹（`examples/host/app/plan_with_pinocchio.py`），回放器在 MIT 力矩字段里下发；实测效果见下文。回放器在这块板上能保持 7 关节 30 Hz 的时序——见下文控制回路预算与 [edge README](../../examples/edge-rust/README.md) 的 "Measured on the reference arm"。
+3、4 号关节始终偏短——4 号即使给到 45 Nm/rad、3 号仍是 20 的基准值——而机械臂静止时两者都能跟到约 2 mrad，这说明是负载而非调参问题。正确的解法是重力前馈：规划器把每个路点的 Pinocchio 重力力矩烘焙进轨迹（`apps/host/app/plan_with_pinocchio.py`），回放器在 MIT 力矩字段里下发；实测效果见下文。回放器在这块板上能保持 7 关节 30 Hz 的时序——见下文控制回路预算与 [edge README](../../../../apps/edge-b601/README.md) 的 "Measured on the reference arm"。
 
 ## 下一次 Pi Zero W 会话的检查清单
 
-1. 板上只需要静态 `rebot-edge` 二进制——按 [edge README](../../examples/edge-rust/README.md) 构建并拷贝；不需要 Python、numpy 或 apt 软件包
+1. 板上只需要静态 `rebot-edge` 二进制——按 [edge README](../../../../apps/edge-b601/README.md) 构建并拷贝；不需要 Python、numpy 或 apt 软件包
 2. `ip -details link show can0`——`ERROR-ACTIVE`、`bitrate 1000000`
 3. 任何动作之前先扫描电机，确认 ID 1–7
 4. **先 dry run**——计划应该与你期待看到的现象一致
 5. 先验证单个关节，再验证七个；其他关节松垮会掩盖重力负载
 6. 使用 `--track`，并把回放器打印的帧间隔统计（均值/最大/迟到）与计划时长对比，判断循环是否超时
-7. 速率由轨迹文件的 `control_hz` 决定——在 Zero W 上 7 关节可稳定跑 30–100 Hz（见 [edge README](../../examples/edge-rust/README.md) 的 "Measured on the reference arm"）
+7. 速率由轨迹文件的 `control_hz` 决定——在 Zero W 上 7 关节可稳定跑 30–100 Hz（见 [edge README](../../../../apps/edge-b601/README.md) 的 "Measured on the reference arm"）
 8. 断力矩后机械臂会下垂——下一次运行前重新读取位置，不要沿用上一次的起始位姿
 
 ## 运行流水线
@@ -139,9 +139,9 @@ dump 读取每颗电机的 `0x7019` 参数；500 ms 内无应答的电机报告�
 # 在板上：只读的位姿快照
 ./rebot-edge dump --ids 1,2,3,4,5,6,7 > current.json
 
-# 在工作站上：在 Pinocchio 镜像里规划（见 examples/README.md）
+# 在工作站上：在 Pinocchio 镜像里规划（见 apps/README.md）
 docker run --rm -v "$PWD:/work" rebot-pino \
-    python /work/examples/host/app/plan_with_pinocchio.py \
+    python /work/apps/host/app/plan_with_pinocchio.py \
     --joints /work/current.json --out /work/seq.json
 
 # 回到板上
@@ -151,7 +151,7 @@ docker run --rm -v "$PWD:/work" rebot-pino \
 
 ## 离线笛卡尔规划
 
-树莓派无法在控制回路里做 IK：在 Zero W 上一次阻尼最小二乘求解要花约 1.3 秒，20 Hz 完全没有希望。规划因此放在工作站上；目录布局为 `edge-rust/`、`host/`、`trajectories/`，命令见 [`examples/README.md`](../../examples/README.md)。
+树莓派无法在控制回路里做 IK：在 Zero W 上一次阻尼最小二乘求解要花约 1.3 秒，20 Hz 完全没有希望。规划因此放在工作站上；目录布局为 `edge-b601/`、`host/`，命令见 [`apps/README.md`](../../../../apps/README.md)。
 
 | 阶段 | 在哪 | 工具 | 做什么 |
 |---|---|---|---|
@@ -165,7 +165,7 @@ docker run --rm -v "$PWD:/work" rebot-pino \
 
 预算由板子决定。numpy 标量运算在 1 GHz 的 ARMv6 上每次约 1 ms，经 numpy 构造的一帧 7 关节 MIT 指令实测 **50 ms**（收掉回包、电机使能时约 72 ms）——超出 20 Hz 的 50 ms 预算。用普通算术打包同样的帧，7 关节一帧只要 **8.2 ms**，Rust 回放器正是这么做的：`mit_frame` 里做整数缩放，并用黄金向量单元测试锁定字节。
 
-30 Hz 下回放器跑出 **22.00 秒的计划跑出 22.00 秒，帧间隔均值 33.3 ms、最大 34.8 ms，660 帧中 0 帧迟到**；同一路径重采样到 50–200 Hz 也同样保持时序（[edge README](../../examples/edge-rust/README.md) 的 "Measured on the reference arm"）。指令间隔保持在 33 ms 或更短：66 ms 的间隔（15 Hz）配上 kp 30–45，会让电机一格格执行位置指令、然后在两格之间停住——出现可见的台阶感和 8–9 % 的滞后。
+30 Hz 下回放器跑出 **22.00 秒的计划跑出 22.00 秒，帧间隔均值 33.3 ms、最大 34.8 ms，660 帧中 0 帧迟到**；同一路径重采样到 50–200 Hz 也同样保持时序（[edge README](../../../../apps/edge-b601/README.md) 的 "Measured on the reference arm"）。指令间隔保持在 33 ms 或更短：66 ms 的间隔（15 Hz）配上 kp 30–45，会让电机一格格执行位置指令、然后在两格之间停住——出现可见的台阶感和 8–9 % 的滞后。
 
 不要试图通过调读取侧来解决时序问题：遥测是非阻塞的（回放器用零超时读取排空排队的状态帧），帧的时间只花在写入路径上。
 
@@ -216,11 +216,11 @@ docker run --rm -v "$PWD:/work" rebot-pino \
 - **顶在限位上的位姿测到的是支撑力，不是重力。** 同样的实验在静止位姿（2、3 号正好压在 0 rad 限位上）得到 0.08 和 0.63 的系数、只消除 4 %：那时机械臂靠在支撑物上。标定前先把机械臂抬离支撑。
 - **模型在这块板上每次调用约 80 ms**——因此重力在工作站上离线逐路点计算，回放器只下发预先算好的力矩。
 
-规划器把 Pinocchio 重力前馈烘焙进每个路点（`examples/host/app/plan_with_pinocchio.py`）。安装与用法见[示例说明](../../examples/README.md)。
+规划器把 Pinocchio 重力前馈烘焙进每个路点（`apps/host/app/plan_with_pinocchio.py`）。安装与用法见[示例说明](../../../../apps/README.md)。
 
 ### 夹爪（7 号电机）
 
-7 号电机不在手臂链上，所以没有 IK 可言：它由 `examples/host/app/plan_with_pinocchio.py` 直接在关节空间规划（闭合目标 −0.015 rad，张开 4.90 rad），像其他电机一样由 `rebot-edge` 回放。
+7 号电机不在手臂链上，所以没有 IK 可言：它由 `apps/host/app/plan_with_pinocchio.py` 直接在关节空间规划（闭合目标 −0.015 rad，张开 4.90 rad），像其他电机一样由 `rebot-edge` 回放。
 
 在参考机上有两个实测结论：
 
@@ -240,6 +240,6 @@ rad 到厘米的换算是小齿轮几何，URDF 并没有建模（它把手指�
 
 ## 已知限制
 
-- **笛卡尔运动是离线规划的。** `examples/host/app/plan_with_pinocchio.py`（配合 `app/rebot_ik.py`）在工作站上运行；树莓派只回放关节路点。末端的精度受关节柔度限制（kp 30–45 时 100 mm 的抬升差 21 mm），而不是受规划器限制。
+- **笛卡尔运动是离线规划的。** `apps/host/app/plan_with_pinocchio.py`（配合 `app/rebot_ik.py`）在工作站上运行；树莓派只回放关节路点。末端的精度受关节柔度限制（kp 30–45 时 100 mm 的抬升差 21 mm），而不是受规划器限制。
 - **重力补偿是离线前馈，不是厂商功能。** 模型已数值验证（`host/app/rebot_ik.py` 的 `gravity_torques`），规划器把它烘焙进每个路点；实测在用对每关节的电机型号（1–3 号 RS-06、4–6 号 RS-00）、并按该位姿的实测下垂拟合系数后，能消除约 65 % 的静态下垂，余下的是关节摩擦。厂商的 `reBotArm_control_py` 通路有自己的补偿，但依赖 motorbridge，无法在这块板上运行。
 - **Seeed 的 `RobStride_Control` SDK 里的 `write_id()` 是坏的**：它调用了不存在的 `CommunicationType.SET_CAN_ID`（正确常量是 `SET_DEVICE_ID = 7`）。ID 设好之后无关紧要，但不要相信那个方法。

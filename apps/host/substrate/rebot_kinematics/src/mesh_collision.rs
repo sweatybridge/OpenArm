@@ -1,7 +1,7 @@
 //! Exact convex-hull mesh self-collision and table surface clearance via `parry3d-f64`.
 //!
 //! Uses the precomputed per-link CAD convex hulls in `crate::meshes::B601_LINK_HULLS`
-//! (extracted from `examples/host/app/cad/meshes/*.STL` with <0.5 mm support error).
+//! (extracted from `apps/host/app/cad/meshes/*.STL` with <0.5 mm support error).
 //! Polyhedra are built ONCE per Postgres worker via `OnceLock` so per-pose checks
 //! take microseconds with zero runtime filesystem I/O.
 

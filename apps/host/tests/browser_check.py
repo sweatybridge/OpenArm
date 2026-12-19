@@ -15,9 +15,9 @@ placement (`--marker-at`/`REBOT_MARKER_AT`), because the browser locator reads
 `/reach.json` and this check stubs the tag solve.
 
     # terminal 1
-    python examples/host/app/capture_server.py --token test-token
+    python apps/host/app/capture_server.py --token test-token
     # terminal 2
-    python examples/host/tests/browser_check.py --url "https://127.0.0.1:8443/?token=test-token"
+    python apps/host/tests/browser_check.py --url "https://127.0.0.1:8443/?token=test-token"
 
 With `--serve` no external server is needed: the phone check's server is hosted
 in-process with a synthetic calibration, and everything runs offline.
@@ -33,7 +33,7 @@ If the shell cannot launch a browser itself (confined sandboxes block Chromium's
 IPC), start one separately and attach:
 
     chrome --headless=new --remote-debugging-port=9333 --user-data-dir=/tmp/x about:blank
-    python examples/host/tests/browser_check.py --connect 9333 --url "..."
+    python apps/host/tests/browser_check.py --connect 9333 --url "..."
 
 Browser autodetect only probes the Windows Chrome/Edge install paths; anywhere
 else pass `--chrome <path>`. When no browser is found the check skips with a

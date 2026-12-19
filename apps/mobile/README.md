@@ -1,6 +1,6 @@
 # RebotCapture — native iOS client for the B601 phone capture page
 
-A native iOS client for [`examples/host/web/phone.html`](https://github.com/sweatybridge/reBot-B601-Agent-Guide/blob/main/examples/host/web/phone.html)
+A native iOS client for [`apps/host/web/phone.html`](https://github.com/sweatybridge/OpenArm/blob/main/apps/host/web/phone.html)
 from the reBot B601 Agent Guide: the phone is a calibrated sensor, taps on the
 preview become tool-tip points in the arm base frame, and **Move arm** plans and
 runs the numbered marker sequence through the host's capture server.
@@ -92,10 +92,10 @@ camera, ARKit and WebRTC do not work in the simulator).
 
 From a fresh clone of the guide repo, generate the Xcode project and the test
 fixtures once (the web JS they are generated from lives in the same repo, at
-`examples/host/web`):
+`apps/host/web`):
 
 ```bash
-cd examples/mobile
+cd apps/mobile
 brew install xcodegen node
 xcodegen generate
 node tools/gen_fixtures.js RebotCore/Tests/RebotCoreTests/Fixtures ../..
@@ -113,7 +113,7 @@ after editing the spec, regenerate with `xcodegen generate`.
 
 ## Connect to the host
 
-Start the host stack exactly as the guide describes (`examples/host/compose.yaml`,
+Start the host stack exactly as the guide describes (`apps/host/compose.yaml`,
 `make_cert.py`, base tag or fitted rig). Then in the app's Settings:
 
 - **Host**: `https://<REBOT_HOST_IP>:8443`
@@ -157,8 +157,8 @@ tools/gen_fixtures.js  regenerates test fixtures from the guide repo's web JS
 ## Continuous Integration (GitHub Actions)
 
 [`.github/workflows/mobile.yml`](../../.github/workflows/mobile.yml) defines three
-jobs, run on pushes and pull requests that touch `examples/mobile`, the web JS
-it is validated against (`examples/host/web`), or the workflow itself:
+jobs, run on pushes and pull requests that touch `apps/mobile`, the web JS
+it is validated against (`apps/host/web`), or the workflow itself:
 
 | job | runner | what it proves |
 |---|---|---|

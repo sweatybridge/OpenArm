@@ -2,7 +2,7 @@
 
 Creates `rebot_kinematics` extension, applies `migrations/00*.sql` in lexical
 order, records applied checksums in `substrate_migrations`, and seeds
-`world.robot_model` from `examples/host/app/cad/ReBot_Arm_RS.urdf` if empty.
+`world.robot_model` from `apps/host/app/cad/ReBot_Arm_RS.urdf` if empty.
 
 Safe to re-run at any time (fresh database OR existing cluster).
 """

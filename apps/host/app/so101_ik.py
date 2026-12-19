@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Pure-numpy kinematics, IK, trajectory planner, and inter-arm clearance for SO-101.
 
-Chain transcribed directly from `examples/host/app/cad/SO101_Arm.urdf`
+Chain transcribed directly from `apps/host/app/cad/SO101_Arm.urdf`
 (sourced from `Hebbian-Robotics/so101`, rev `085102141021118480958f835227b46c9062af7f`,
 MIT license).
 

@@ -34,9 +34,9 @@ Both end in `rebot-joint-trajectory` JSON, validated by the player on the board.
 **CLI planning** (offline / Pinocchio fallback):
 
 ```bash
-docker build -t rebot-pino -f examples/host/Dockerfile.pinocchio .
+docker build -t rebot-pino -f apps/host/Dockerfile.pinocchio .
 docker run --rm -v "$PWD:/work" rebot-pino python \
-    /work/examples/host/app/plan_to_target.py \
+    /work/apps/host/app/plan_to_target.py \
     --joints /work/current.json --target /work/target.json --out /work/seq.json
 ```
 
@@ -55,13 +55,13 @@ The `/live` sidebar is off until the host is told which model to use: see
 Its conversations are replayable without a browser:
 
 ```bash
-python examples/host/tests/agent_eval.py --list    # cases and uncovered captures
-python examples/host/tests/agent_eval.py --runs 3  # same set, three times each
+python apps/host/tests/agent_eval.py --list    # cases and uncovered captures
+python apps/host/tests/agent_eval.py --runs 3  # same set, three times each
 ```
 
 The tap pipeline is documented end to end in
 [`docs/phone-camera.md`](docs/phone-camera.md); the board side is
-[`../edge-rust/README.md`](../edge-rust/README.md#http-server). Once a rig has
+[`../edge-b601/README.md`](../edge-b601/README.md#http-server). Once a rig has
 been fitted, it is stored in the Postgres substrate (and materialized to
 `work/calib/extrinsics-fixed.json` as scratch cache at startup): the
 camera is fixed and no tag is placed anywhere. Until then, the handheld phone

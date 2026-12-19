@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Unit tests for examples/host/web/chat-context.js (4-tier token-budget compaction
+ * Unit tests for apps/host/web/chat-context.js (4-tier token-budget compaction
  * and failure-resetting progress digest).
  */
 import assert from "node:assert/strict";

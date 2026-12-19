@@ -9,8 +9,8 @@ sequence (`base -> +amp -> -amp -> base`) and compares real vs. simulated
 steady-state gravity sag per joint.
 
 Usage:
-    python examples/host/tests/sysid.py generate --out step_test.json
-    python examples/host/tests/sysid.py compare real_log.json sim_log.json
+    python apps/host/tests/sysid.py generate --out step_test.json
+    python apps/host/tests/sysid.py compare real_log.json sim_log.json
 """
 
 from __future__ import annotations

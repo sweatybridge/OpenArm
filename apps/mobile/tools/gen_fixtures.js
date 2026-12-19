@@ -1,20 +1,20 @@
 /* Generates test fixtures from the REAL web JS modules, so the Swift port can
  * be checked against the exact code the phone page runs.
  *
- *   node tools/gen_fixtures.js <fixtures-out-dir> <path-to-reBot-B601-Agent-Guide>
+ *   node tools/gen_fixtures.js <fixtures-out-dir> <path-to-OpenArm>
  */
 "use strict";
 const fs = require("fs");
 const path = require("path");
 const REPO_ARG = process.argv[3] || process.env.REBOT_REPO;
 if (!REPO_ARG) {
-  console.error("usage: node tools/gen_fixtures.js <out-dir> <reBot-B601-Agent-Guide repo>");
+  console.error("usage: node tools/gen_fixtures.js <out-dir> <OpenArm repo>");
   process.exit(1);
 }
 // Resolve against the cwd so relative repo paths (e.g. ../..) work; require()
 // below would otherwise resolve them against this script's directory.
 const REPO = path.resolve(REPO_ARG);
-const WEB = path.join(REPO, "examples/host/web");
+const WEB = path.join(REPO, "apps/host/web");
 const G = require(path.join(WEB, "geometry.js"));
 const A = require(path.join(WEB, "arm-model.js"));
 const Ar = require(path.join(WEB, "aruco.js"));

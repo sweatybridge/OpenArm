@@ -2,7 +2,7 @@
 """Extract compact per-link convex-hull vertices from the stock SO-101 CAD STLs.
 
 Parses `robot.urdf` `<collision>` mesh elements (from `Hebbian-Robotics/so101`,
-MIT license) and writes `examples/host/substrate/rebot_kinematics/src/so101_meshes.rs`.
+MIT license) and writes `apps/host/substrate/rebot_kinematics/src/so101_meshes.rs`.
 
 Why baked vertices instead of reading STLs at runtime:
 `rebot_kinematics` runs inside PostgreSQL (`rebot-substrate`) without a mounted

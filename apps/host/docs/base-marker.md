@@ -23,7 +23,7 @@ The camera moves. The tag does not, and it is in every frame the user taps on.
      table,
    - its **heading**: which way the printed face points, in **degrees** from the
      base's +x, counter-clockwise seen from above.
-5. Put it in `examples/host/.env`:
+5. Put it in `apps/host/.env`:
    ```
    REBOT_MARKER_AT=0.000,0.047,0.043,90
    REBOT_MARKER_SIZE=0.04

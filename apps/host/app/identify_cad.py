@@ -54,7 +54,7 @@ camera on its network):
 
 The chart is rendered on the host from the trace (matplotlib lives there):
 
-    python examples/host/app/identify_cad.py --chart <trace.json> --out chart.png
+    python apps/host/app/identify_cad.py --chart <trace.json> --out chart.png
 """
 
 from __future__ import annotations

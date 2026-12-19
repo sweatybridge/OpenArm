@@ -4,7 +4,7 @@
 
 `plan_to_target.py` runs in the Pinocchio container; this module is pure numpy so
 the same payload can be built and checked on the host, which is what
-`selftest.py` does. The checks mirror `examples/edge-rust/src/main.rs` (monotonic
+`selftest.py` does. The checks mirror `apps/edge-b601/src/main.rs` (monotonic
 time, limits, the 0.5 rad step, `tau` on every waypoint or none, `v` likewise)
 so a file that passes here is not going to be refused by `rebot-edge --check`
 for a schema reason. The player still re-checks everything: this is a
@@ -63,7 +63,7 @@ def friction_ff(v, scale=0.0):
     return np.clip(tau, -FRICTION_MAX_NM, FRICTION_MAX_NM)
 # The default stream rate every producer inherits. 50 Hz is measured on the
 # reference board: 0 of 1100 ticks late, 20.0/20.0/21.8 ms, peak follow error
-# 0.0048 rad (edge-rust README's rate table) -- finer ticks than 30 Hz at no
+# 0.0048 rad (edge-b601 README's rate table) -- finer ticks than 30 Hz at no
 # timing cost. The player is timestamp-driven and accepts 5..200 Hz, so a file
 # planned at another rate still plays; this is only the default.
 # Single source: rebot_ik.MOTION (world.arm_config motion group).

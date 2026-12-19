@@ -1,6 +1,6 @@
 # X-Harness Benchmarks for reBot B601-RS
 
-`examples/host/benchmarks/` adopts the evaluation structure and safety discipline
+`apps/host/benchmarks/` adopts the evaluation structure and safety discipline
 of [`google-research/x-as-policies`](https://github.com/google-research/x-as-policies)
 for the fixed-base 6+1 DOF **reBot B601-RS** arm in three stages.
 
@@ -20,30 +20,30 @@ Bimanual suites (`robotwin`, `robodojo`) are intentionally excluded for single-a
 
 ```bash
 # List the 3-stage adoption suites
-python3 examples/host/benchmarks/runner.py list
+python3 apps/host/benchmarks/runner.py list
 
 # Check local readiness for a suite
-python3 examples/host/benchmarks/runner.py doctor rebot_b601
-python3 examples/host/benchmarks/runner.py doctor maniskill
+python3 apps/host/benchmarks/runner.py doctor rebot_b601
+python3 apps/host/benchmarks/runner.py doctor maniskill
 
 # Stage 1: run the frozen reference policy on CPU mock tasks
-python3 examples/host/benchmarks/runner.py run \
+python3 apps/host/benchmarks/runner.py run \
   --suite mock --task all \
-  --program examples/host/benchmarks/programs/reference_mock.py
+  --program apps/host/benchmarks/programs/reference_mock.py
 
 # Stage 3: run all 15 B601 kitchen mess scenarios (Offline tier, 0 VLM calls)
-python3 examples/host/benchmarks/runner.py run \
+python3 apps/host/benchmarks/runner.py run \
   --suite rebot_b601 --task all --max-seeds 1 \
-  --program examples/host/benchmarks/programs/reference_kitchen.py
+  --program apps/host/benchmarks/programs/reference_kitchen.py
 
 # Stage 3: generate & replay an offline .npz episode recording
-python3 examples/host/benchmarks/runner.py record-sample --out /tmp/b601_sample.npz
-python3 examples/host/benchmarks/runner.py run \
+python3 apps/host/benchmarks/runner.py record-sample --out /tmp/b601_sample.npz
+python3 apps/host/benchmarks/runner.py run \
   --replay /tmp/b601_sample.npz \
-  --program examples/host/benchmarks/programs/reference_replay.py
+  --program apps/host/benchmarks/programs/reference_replay.py
 
 # Run the full offline unit test suite
-python3 -m unittest examples/host/tests/test_xharness_benchmarks.py -v
+python3 -m unittest apps/host/tests/test_xharness_benchmarks.py -v
 ```
 
 ## Safety gates (mirroring `real_yam` and `rebot-edge`)

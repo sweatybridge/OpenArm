@@ -20,7 +20,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-_REPO_APP = Path(__file__).resolve().parents[3] / "examples" / "host" / "app"
+_REPO_APP = Path(__file__).resolve().parents[3] / "apps" / "host" / "app"
 for _candidate in ("/app/app", "/app/substrate", str(_REPO_APP)):
     if _candidate not in sys.path and os.path.isdir(_candidate):
         sys.path.insert(0, _candidate)

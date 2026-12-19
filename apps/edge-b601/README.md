@@ -4,7 +4,7 @@ The edge half of the B601-RS pipeline, in one static executable. Input is the
 trajectory JSON that `host/app/plan_to_target.py` (or the Postgres planner) writes:
 
 ```
-seq_pino_peel.json ──► rebot-edge ──► SocketCAN can0 ──► motors 1-7
+seq.json ──► rebot-edge ──► SocketCAN can0 ──► motors 1-7
 ```
 
 Everything lives in `src/main.rs` (serde + libc only): the wire format, the
@@ -18,7 +18,7 @@ The default target is **ARMv6 hard-float, statically linked musl** — the
 Raspberry Pi Zero W (`armv6l`) running 32-bit Raspberry Pi OS:
 
 ```bash
-# from examples/edge-rust
+# from apps/edge-b601
 docker build --target bin --output dist .
 file dist/rebot-edge
 # ELF 32-bit LSB executable, ARM, EABI5 version 1 (SYSV), statically linked, stripped
@@ -58,8 +58,8 @@ so the control loop is covered without hardware.
 
 ```bash
 docker build --target hostrun -t rebot-edge-host .
-docker run --rm -v "$PWD/../trajectories:/data:ro" rebot-edge-host \
-    --check /data/seq_pino_peel.json
+docker run --rm -v "$PWD/testdata:/data:ro" rebot-edge-host \
+    --check /data/mini_trajectory.json
 ```
 
 (Docker Desktop must be allowed to share the repository path for the bind mount;
@@ -75,9 +75,9 @@ chmod +x rebot-edge
 sudo systemctl start can0-setup.service      # bring can0 up at 1 Mbit/s
 ip -details link show can0
 
-./rebot-edge --check trajectories/seq_pino_peel.json   # offline sanity check
-./rebot-edge trajectories/seq_pino_peel.json           # dry run: reads poses, no frames
-sudo ./rebot-edge trajectories/seq_pino_peel.json --execute --track
+./rebot-edge --check testdata/mini_trajectory.json     # offline sanity check
+./rebot-edge seq.json                                  # dry run: reads poses, no frames
+sudo ./rebot-edge seq.json --execute --track
 ```
 
 The dry run still opens the CAN socket and reads `0x7019` from every motor
@@ -148,11 +148,11 @@ shared secret". Do not port-forward it.
 ```bash
 # 1. cross-build for the board (armv6 here; see the TARGET list at the top)
 docker build --target bin --output dist \
-    --build-arg TARGET=arm-unknown-linux-musleabihf examples/edge-rust
+    --build-arg TARGET=arm-unknown-linux-musleabihf apps/edge-b601
 
 # 2. copy and install
 scp dist/rebot-edge qh812@raspberrypi:/tmp/
-scp examples/edge-rust/rebot-edge.service qh812@raspberrypi:/tmp/
+scp apps/edge-b601/rebot-edge.service qh812@raspberrypi:/tmp/
 ssh qh812@raspberrypi
   sudo install -m 755 /tmp/rebot-edge /usr/local/bin/rebot-edge
   head -c 32 /dev/urandom | base64 | tr -d '\n' | sudo tee /etc/rebot-edge.token
@@ -380,7 +380,7 @@ opening when the grip matters.
 ## Layout
 
 ```
-examples/edge-rust/
+apps/edge-b601/
   src/main.rs              the whole player: CLI, JSON, CAN, MIT frames, playback
   testdata/mini_trajectory.json   fixture used by the parser tests
   Dockerfile               cross-build (musl) + test + host-run stages

@@ -139,7 +139,7 @@ def downsample(samples, limit=MAX_SAMPLES):
     measurement points the oracle averages, so they are never dropped. The rest
     is strided uniformly; the first and last sample survive for context. If the
     holds alone exceed the budget they still all survive: the budget yields to
-    the evidence. Mirrors downsample_samples in edge-rust/src/main.rs.
+    the evidence. Mirrors downsample_samples in edge-b601/src/main.rs.
     """
     count = len(samples)
     if count <= limit:

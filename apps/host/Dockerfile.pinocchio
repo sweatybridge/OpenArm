@@ -6,9 +6,9 @@
 # from Seeed's reBotArm_control_py, the output is a plain joint trajectory JSON
 # that the Pi replays with no Python dependencies beyond numpy.
 #
-#   docker build -t rebot-pino -f examples/host/Dockerfile.pinocchio .
+#   docker build -t rebot-pino -f apps/host/Dockerfile.pinocchio .
 #   docker run --rm -v "$PWD:/work" rebot-pino \
-#       python /work/examples/host/app/plan_to_target.py \
+#       python /work/apps/host/app/plan_to_target.py \
 #       --joints /work/current.json --target /work/target.json --out /work/seq.json
 FROM python:3.11-slim
 

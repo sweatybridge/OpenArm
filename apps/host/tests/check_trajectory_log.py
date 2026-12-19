@@ -8,7 +8,7 @@ excessive step jumps, or high follow errors before promoting a shadow/sim run
 to live hardware.
 
 Usage:
-    python examples/host/tests/check_trajectory_log.py path/to/plan_or_log.json
+    python apps/host/tests/check_trajectory_log.py path/to/plan_or_log.json
 """
 
 from __future__ import annotations

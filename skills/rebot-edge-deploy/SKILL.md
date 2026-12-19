@@ -29,7 +29,7 @@ bash scripts/deploy_edge.sh --user qh812 rebot-edge
 bash scripts/deploy_edge.sh --user qh812 --targets so101-edge --force
 ```
 
-Export `REBOT_PI_USER=qh812` (or set it in `examples/host/.env`) to omit `--user`.
+Export `REBOT_PI_USER=qh812` (or set it in `apps/host/.env`) to omit `--user`.
 
 ## Bench Context
 
@@ -37,7 +37,7 @@ Export `REBOT_PI_USER=qh812` (or set it in `examples/host/.env`) to omit `--user
   with passwordless SSH (`-o BatchMode=yes`) and `sudo -n`.
 - **Services & discovery:** `rebot-edge.service` (`:8081`, `REBOT_EDGE_URL`) and
   `so101-edge.service` (`:8082`, `SO101_EDGE_URL`). Host and port are read automatically from
-  `examples/host/.env` (token values are never read).
+  `apps/host/.env` (token values are never read).
 - **Windows sandbox note:** Running Git Bash (`C:\Program Files\Git\bin\bash.exe`), Docker Engine,
   and LAN SSH/SCP requires unsandboxed execution inside a sandboxed harness.
 
@@ -47,7 +47,7 @@ Export `REBOT_PI_USER=qh812` (or set it in `examples/host/.env`) to omit `--user
   `/etc/systemd/system/so101-edge.service`, `/etc/rebot-edge.token`, `/etc/so101/edge.env`, and
   `/etc/so101/calibration.json`.
 - **Check CLI flag compatibility first** when recent commits touched CLI parsing in
-  `examples/edge-rust/src/main.rs` or `examples/so101-edge/src/main.rs`:
+  `apps/edge-b601/src/main.rs` or `apps/edge-so101/src/main.rs`:
   ```bash
   ssh -o BatchMode=yes qh812@<host> "grep '^ExecStart=' /etc/systemd/system/rebot-edge.service /etc/systemd/system/so101-edge.service"
   ```

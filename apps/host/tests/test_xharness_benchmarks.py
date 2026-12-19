@@ -3,7 +3,7 @@
 """Offline CPU test suite for the 3-stage X-Harness benchmark adoption package.
 
 Run:
-    python3 -m unittest examples/host/tests/test_xharness_benchmarks.py -v
+    python3 -m unittest apps/host/tests/test_xharness_benchmarks.py -v
 """
 
 from __future__ import annotations

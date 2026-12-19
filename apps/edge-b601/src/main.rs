@@ -2698,9 +2698,9 @@ OPTIONS:
     -V, --version            Print the version
 
 EXAMPLES:
-    rebot-edge --check trajectories/seq_pino_peel.json
-    rebot-edge trajectories/seq_pino_peel.json
-    sudo ./rebot-edge trajectories/seq_pino_peel.json --execute --track
+    rebot-edge --check testdata/mini_trajectory.json
+    rebot-edge seq.json
+    sudo ./rebot-edge seq.json --execute --track
     ./rebot-edge dump --ids 1,2,3,4,5,6,7 > current.json
     sudo ./rebot-edge serve --listen 0.0.0.0:8081 --token secret --allow-execute
 

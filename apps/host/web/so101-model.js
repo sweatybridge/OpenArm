@@ -1,6 +1,6 @@
 /* Pure-JS SO-101 kinematics, base-pose transforms, IK, and reach envelope.
  *
- * Transcribed directly from `examples/host/app/so101_ik.py` (SO101_Arm.urdf)
+ * Transcribed directly from `apps/host/app/so101_ik.py` (SO101_Arm.urdf)
  * so the browser UI, agent reach checks, and 3D fused workbench view agree
  * with the host planner without extra server round-trips.
  */

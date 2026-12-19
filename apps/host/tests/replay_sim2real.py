@@ -9,7 +9,7 @@ simulated vs. real measured joint angles—isolating arm dynamics / gravity sag
 mismatch from camera or perception error.
 
 Usage:
-    python examples/host/tests/replay_sim2real.py real_telemetry.json
+    python apps/host/tests/replay_sim2real.py real_telemetry.json
 """
 
 from __future__ import annotations

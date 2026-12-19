@@ -3,17 +3,17 @@ name: teleop
 on:
   push:
     paths:
-      - "examples/teleop/**"
-      - "examples/host/app/rebot_ik.py"
-      - "examples/host/app/so101_ik.py"
-      - "examples/host/app/multi_arm.py"
+      - "apps/teleop/**"
+      - "apps/host/app/rebot_ik.py"
+      - "apps/host/app/so101_ik.py"
+      - "apps/host/app/multi_arm.py"
       - ".github/workflows/teleop.yml"
   pull_request:
     paths:
-      - "examples/teleop/**"
-      - "examples/host/app/rebot_ik.py"
-      - "examples/host/app/so101_ik.py"
-      - "examples/host/app/multi_arm.py"
+      - "apps/teleop/**"
+      - "apps/host/app/rebot_ik.py"
+      - "apps/host/app/so101_ik.py"
+      - "apps/host/app/multi_arm.py"
       - ".github/workflows/teleop.yml"
 
 permissions:
@@ -25,7 +25,7 @@ concurrency:
 
 defaults:
   run:
-    working-directory: examples/teleop
+    working-directory: apps/teleop
 
 jobs:
   unit-tests:
@@ -38,7 +38,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: examples/teleop/requirements.txt
+          cache-dependency-path: apps/teleop/requirements.txt
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:

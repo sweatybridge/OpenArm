@@ -1,4 +1,4 @@
-# Build context for the repo root: `docker build -f examples/host/Dockerfile.pinocchio .`
+# Build context for the repo root: `docker build -f apps/host/Dockerfile.pinocchio .`
 # and `docker compose build planner`.
 #
 # The Pinocchio image clones its own sources and copies nothing from here, so the
@@ -9,9 +9,11 @@
 .uv-python
 **/__pycache__
 **/*.pyc
-examples/edge-rust/target
-examples/edge-rust/dist
-examples/host/state
-examples/host/.env
-examples/host/tests/.selftest-work
+apps/edge-b601/target
+apps/edge-b601/dist
+apps/edge-so101/target
+apps/edge-so101/dist
+apps/host/state
+apps/host/.env
+apps/host/tests/.selftest-work
 manuals/assets

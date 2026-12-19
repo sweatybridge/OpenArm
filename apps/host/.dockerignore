@@ -1,4 +1,4 @@
-# Build context for examples/host/Dockerfile.
+# Build context for apps/host/Dockerfile.
 state/
 work/
 config/

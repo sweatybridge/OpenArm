@@ -32,7 +32,7 @@ filing a GitHub issue with native attachments (modeled on Issues `#10`, `#12`, `
   does not ship the `ffmpeg` CLI.
 - **GitHub uploads**: Use host **Node.js 24+** (`scripts/upload_issue_attachments.mjs`) over
   Chrome Remote Debugging (`%LOCALAPPDATA%\Google\Chrome\User Data\DevToolsActivePort`).
-  Always pass `--repo sweatybridge/reBot-B601-Agent-Guide` to `gh` (the repo also has an
+  Always pass `--repo sweatybridge/OpenArm` to `gh` (the repo also has an
   `upstream` remote).
 - **Plan expiry**: Plans expire after `600 s`. Always call `POST /sequence` and `POST /execute`
   **atomically in the same script/command** so user approval delays never stale a plan.
@@ -116,7 +116,7 @@ For **each** run:
    ```
    (Pass `--mcap` after the manifest path to also emit a canonical Foxglove/Rerun `.mcap` per run
    validated by `mcap_export.doctor`.)
-   This produces in `examples/host/work/export_batch/`:
+   This produces in `apps/host/work/export_batch/`:
    - `storyboard_<key>.jpg` (12-panel phase-aligned recording contact sheet per run, sequentially
      decoded with pixel-budget and black-frame checks to avoid H.264 keyframe seek drift)
    - `oracle_holds_all.jpg` (all oracle-extracted hold stills side-by-side)
@@ -161,8 +161,8 @@ default):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File skills\batch-validation\scripts\stitch_recordings.ps1 `
-  -ExportDir "d:\work\reBot-B601-Agent-Guide\examples\host\work\export_batch" `
-  -Manifest "d:\work\reBot-B601-Agent-Guide\examples\host\work\batch_manifest.json"
+  -ExportDir "d:\work\OpenArm\apps\host\work\export_batch" `
+  -Manifest "d:\work\OpenArm\apps\host\work\batch_manifest.json"
 ```
 
 This sorts segments numerically, normalizes mixed-resolution segments
@@ -178,7 +178,7 @@ safely below GitHub's 10 MB attachment cap (failing hard if still oversized).
 1. Write the graded report + prioritized areas of improvement (with exact `exec_id`s, metrics,
    and file/line citations) to a temporary markdown file and create the issue:
    ```powershell
-   gh issue create --repo sweatybridge/reBot-B601-Agent-Guide `
+   gh issue create --repo sweatybridge/OpenArm `
      --title "Pick-and-place batch validation (YYYY-MM-DD): <key findings>" `
      --body-file "<path-to-body.md>"
    ```
@@ -188,8 +188,8 @@ safely below GitHub's 10 MB attachment cap (failing hard if still oversized).
    ```powershell
    node skills\batch-validation\scripts\upload_issue_attachments.mjs `
      --issue <ISSUE_NUMBER> `
-     --manifest "d:\work\reBot-B601-Agent-Guide\examples\host\work\batch_manifest.json" `
-     --export-dir "d:\work\reBot-B601-Agent-Guide\examples\host\work\export_batch"
+     --manifest "d:\work\OpenArm\apps\host\work\batch_manifest.json" `
+     --export-dir "d:\work\OpenArm\apps\host\work\export_batch"
    ```
    - The script pre-checks that every `.zip` and `.mp4` is `< 10 MB` before connecting to Chrome
      and skips appending if the bundle/repro section is already in the issue body (pass `--force`
@@ -202,6 +202,6 @@ safely below GitHub's 10 MB attachment cap (failing hard if still oversized).
      matching Issues `#10` & `#12`, and clicks **Save**.
 3. Verify the persisted issue body:
    ```powershell
-   gh issue view <ISSUE_NUMBER> --repo sweatybridge/reBot-B601-Agent-Guide --json body -q ".body" | Select-Object -Last 30
+   gh issue view <ISSUE_NUMBER> --repo sweatybridge/OpenArm --json body -q ".body" | Select-Object -Last 30
    ```
    Confirm zero `Uploading ...` placeholders remain and every attachment URL is present.

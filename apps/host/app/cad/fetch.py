@@ -8,8 +8,8 @@ reBotArmController_ROS2, verifies the URDF's SHA-256 checksum, writes
 `ReBot_Arm_RS_dynamics.urdf` (visual/collision/material stripped for Pinocchio
 and Rust dynamics), and writes `visuals.json`.
 
-    python examples/host/app/cad/fetch.py                 # verify URDF + strip + fetch STLs
-    python examples/host/app/cad/fetch.py --dynamics-only # offline: verify URDF + regenerate stripped URDF
+    python apps/host/app/cad/fetch.py                 # verify URDF + strip + fetch STLs
+    python apps/host/app/cad/fetch.py --dynamics-only # offline: verify URDF + regenerate stripped URDF
 
 Re-running is cheap: meshes already on disk are kept. See `SOURCES.md` for
 exact provenance and checksums.

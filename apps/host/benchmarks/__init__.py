@@ -64,7 +64,7 @@ def register_with_xharness() -> bool:
         paper_tasks=0,
         status=STATUS_VERIFIED,
         example_tasks=("A-01_flour_dough", "B-01_cooled_grease_ring", "C-01_flour_dust"),
-        notes="15 kitchen mess-cleaning scenarios from reBot-B601-Agent-Guide/manuals/.",
+        notes="15 kitchen mess-cleaning scenarios from OpenArm/manuals/.",
     )
 
     class RebotB601XHarnessBenchmark(Benchmark):

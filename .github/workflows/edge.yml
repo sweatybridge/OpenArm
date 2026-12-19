@@ -1,11 +1,11 @@
-# Edge player unit tests (examples/edge-rust and examples/so101-edge).
+# Edge player unit tests (apps/edge-b601 and apps/edge-so101).
 #
-# - `unit-tests` (examples/edge-rust): rust 1.85 + x86_64-unknown-linux-musl
+# - `unit-tests` (apps/edge-b601): rust 1.85 + x86_64-unknown-linux-musl
 #   + `cargo test --release --target x86_64-unknown-linux-musl --locked`
-#   (matches examples/edge-rust/Dockerfile `--target test`). No CAN hardware needed.
-# - `so101-unit-tests` (examples/so101-edge): rust 1.98 + `cargo test --release --locked`
+#   (matches apps/edge-b601/Dockerfile `--target test`). No CAN hardware needed.
+# - `so101-unit-tests` (apps/edge-so101): rust 1.98 + `cargo test --release --locked`
 #   plus a Pi Zero W `arm-unknown-linux-musleabihf` cross-build check
-#   (matches examples/so101-edge/Dockerfile `--target test` and `--target cross`).
+#   (matches apps/edge-so101/Dockerfile `--target test` and `--target cross`).
 #   Exercises the real `hebbian-so101` driver against the in-memory mock bus.
 
 name: edge
@@ -13,13 +13,13 @@ name: edge
 on:
   push:
     paths:
-      - "examples/edge-rust/**"
-      - "examples/so101-edge/**"
+      - "apps/edge-b601/**"
+      - "apps/edge-so101/**"
       - ".github/workflows/edge.yml"
   pull_request:
     paths:
-      - "examples/edge-rust/**"
-      - "examples/so101-edge/**"
+      - "apps/edge-b601/**"
+      - "apps/edge-so101/**"
       - ".github/workflows/edge.yml"
 
 permissions:
@@ -35,7 +35,7 @@ jobs:
     timeout-minutes: 20
     defaults:
       run:
-        working-directory: examples/edge-rust
+        working-directory: apps/edge-b601
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@v1
@@ -53,7 +53,7 @@ jobs:
     timeout-minutes: 20
     defaults:
       run:
-        working-directory: examples/so101-edge
+        working-directory: apps/edge-so101
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@v1

@@ -1,6 +1,6 @@
 -- Kinematics integration test on the real reBot URDF.
 -- Prereq: the URDF is available in-container at /tmp/rebot.urdf, e.g.
---   docker cp examples/host/app/cad/ReBot_Arm_RS.urdf rebot-substrate:/tmp/rebot.urdf
+--   docker cp apps/host/app/cad/ReBot_Arm_RS.urdf rebot-substrate:/tmp/rebot.urdf
 -- The arm is joint1..joint6 (6 DOF); gripper_joint1/2 add 2 more (8 total).
 DO $$
 DECLARE

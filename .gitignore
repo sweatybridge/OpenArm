@@ -2,33 +2,33 @@
 __pycache__/
 *.py[cod]
 
-# Rust build output (examples/edge-rust, examples/so101-edge)
-examples/edge-rust/target/
-examples/edge-rust/dist/
-examples/edge-rust/.bench/
-examples/so101-edge/target/
-examples/so101-edge/dist/
+# Rust build output (apps/edge-b601, apps/edge-so101)
+apps/edge-b601/target/
+apps/edge-b601/dist/
+apps/edge-b601/.bench/
+apps/edge-so101/target/
+apps/edge-so101/dist/
 
-# Host local state (examples/host): captures, certs, per-phone calibration,
+# Host local state (apps/host): captures, certs, per-phone calibration,
 # printable tags and generated plans are machine-specific
-examples/host/state/
-examples/host/work/
-examples/host/.env
-examples/host/tests/.selftest-work/
-examples/host/tests/.browser-check-work/
-examples/host/tests/.e2e-*
+apps/host/state/
+apps/host/work/
+apps/host/.env
+apps/host/tests/.selftest-work/
+apps/host/tests/.browser-check-work/
+apps/host/tests/.e2e-*
 
 # Flattened deploy config (§8): TLS secrets are machine-specific; export/ is
 # derived handoff staging, not a source of truth.
-examples/host/config/tls/*.pem
-examples/host/export/
+apps/host/config/tls/*.pem
+apps/host/export/
 
-# Standalone teleop stack local secrets/certs (examples/teleop)
-examples/teleop/.env
-examples/teleop/config/tls/*.pem
+# Standalone teleop stack local secrets/certs (apps/teleop)
+apps/teleop/.env
+apps/teleop/config/tls/*.pem
 
 # CAD visual meshes (~37 MB, fetched on demand by app/cad/fetch.py)
-examples/host/app/cad/meshes/
+apps/host/app/cad/meshes/
 
 # Local tooling / venvs / scratch (machine-specific, not part of the guide)
 .rebot-venv/

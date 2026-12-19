@@ -29,18 +29,18 @@ name: mobile
 on:
   push:
     paths:
-      - "examples/mobile/**"
-      - "examples/host/web/**"
+      - "apps/mobile/**"
+      - "apps/host/web/**"
       - ".github/workflows/mobile.yml"
   pull_request:
     paths:
-      - "examples/mobile/**"
-      - "examples/host/web/**"
+      - "apps/mobile/**"
+      - "apps/host/web/**"
       - ".github/workflows/mobile.yml"
 
 defaults:
   run:
-    working-directory: examples/mobile
+    working-directory: apps/mobile
 
 jobs:
   core-tests:
@@ -56,7 +56,7 @@ jobs:
       - name: Generate fixtures from the guide's web JS
         run: node tools/gen_fixtures.js RebotCore/Tests/RebotCoreTests/Fixtures "$GITHUB_WORKSPACE"
       - name: Run core tests
-        working-directory: examples/mobile/RebotCore
+        working-directory: apps/mobile/RebotCore
         run: swift test
 
   ios-sdk-tests:
@@ -68,7 +68,7 @@ jobs:
     continue-on-error: true
     timeout-minutes: 45
     env:
-      CLONED_SOURCE_PACKAGES_DIR_PATH: ${{ github.workspace }}/examples/mobile/.spm
+      CLONED_SOURCE_PACKAGES_DIR_PATH: ${{ github.workspace }}/apps/mobile/.spm
     steps:
       - uses: actions/checkout@v5
       - name: Show Xcode version
@@ -89,7 +89,7 @@ jobs:
       - name: Cache SPM checkouts
         uses: actions/cache@v4
         with:
-          path: examples/mobile/.spm
+          path: apps/mobile/.spm
           key: spm-packages
       - name: Resolve package dependencies
         run: xcodebuild -resolvePackageDependencies -project RebotCapture.xcodeproj -scheme RebotCapture -clonedSourcePackagesDirPath "$CLONED_SOURCE_PACKAGES_DIR_PATH"
@@ -108,7 +108,7 @@ jobs:
         uses: actions/upload-artifact@v5
         with:
           name: RebotCapture.xcresult
-          path: examples/mobile/build/RebotCapture.xcresult
+          path: apps/mobile/build/RebotCapture.xcresult
           retention-days: 7
 
   # Publish every iOS change landed on main to TestFlight (internal testing).
@@ -125,10 +125,10 @@ jobs:
       ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
       ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-      CLONED_SOURCE_PACKAGES_DIR_PATH: ${{ github.workspace }}/examples/mobile/.spm
+      CLONED_SOURCE_PACKAGES_DIR_PATH: ${{ github.workspace }}/apps/mobile/.spm
     steps:
       # The gate runs before actions/checkout, so it cannot inherit the
-      # defaults' examples/mobile working directory (it does not exist yet).
+      # defaults' apps/mobile working directory (it does not exist yet).
       - name: Check TestFlight signing configuration
         id: gate
         working-directory: ${{ github.workspace }}
@@ -154,7 +154,7 @@ jobs:
         if: steps.gate.outputs.configured == 'true'
         uses: actions/cache@v4
         with:
-          path: examples/mobile/.spm
+          path: apps/mobile/.spm
           key: spm-packages
       - name: Write App Store Connect API key
         if: steps.gate.outputs.configured == 'true'
