@@ -43,7 +43,7 @@ calibration is off -- fix that in Studio and refit, rather than bending the rig
 to match a wrong model.
 
 Everything here is pure numpy: the estimator runs wherever the images are, not
-only in the Pinocchio image. `rebot_ik.forward()` is the kinematic model, so the
+only in the Pinocchio image. `b601_ik.forward()` is the kinematic model, so the
 extrinsics are only as good as that chain -- see the note in
 `docs/phone-camera.md` about what a joint-zero error does to them.
 
@@ -63,16 +63,16 @@ from pathlib import Path
 
 import numpy as np
 
-import rebot_ik
+import b601_ik
 
 FORMAT = "rebot-extrinsics"
 VERSION = 1
-MIN_POSES = rebot_ik.CALIBRATION["min_poses"]
+MIN_POSES = b601_ik.CALIBRATION["min_poses"]
 # Where a bench rig physically is: the camera within a few metres of the arm, the
 # tool's tip a few centimetres from the flange. A fit outside this is not a rig.
-# Single source: rebot_ik.CALIBRATION (world.arm_config calibration group).
-MAX_CAMERA_M = rebot_ik.CALIBRATION["max_camera_m"]
-MAX_TIP_M = rebot_ik.CALIBRATION["max_tip_m"]
+# Single source: b601_ik.CALIBRATION (world.arm_config calibration group).
+MAX_CAMERA_M = b601_ik.CALIBRATION["max_camera_m"]
+MAX_TIP_M = b601_ik.CALIBRATION["max_tip_m"]
 
 # Free parameters, in the order they appear in the solver's vector. 0-5 are the
 # camera pose (`T_cam<-base`), 6-8 the tip in `gripper_end`, 9-14 the joint
@@ -347,7 +347,7 @@ class _Model:
         if not options.refine_zeros:
             self.fixed = []
             for q in self.q:
-                T = rebot_ik.forward(q)
+                T = b601_ik.forward(q)
                 self.fixed.append((T[:3, :3].copy(), T[:3, 3].copy()))
 
         self.free = list(range(6))
@@ -378,7 +378,7 @@ class _Model:
             q = self.q[index]
         else:
             q = self.q[index] + zeros
-        T = rebot_ik.forward(q)
+        T = b601_ik.forward(q)
         return T[:3, :3] @ tip + T[:3, 3]
 
     def residuals(self, theta):
@@ -542,7 +542,7 @@ def _theta0(observations, tip, K, dist):
     normalized = _normalized_pixels(observations, K, dist)
     world = []
     for observation in observations:
-        T = rebot_ik.forward(np.asarray(observation.q, dtype=float))
+        T = b601_ik.forward(np.asarray(observation.q, dtype=float))
         world.append(T[:3, :3] @ np.asarray(tip, dtype=float) + T[:3, 3])
     rotation, translation = _dlt_pose(world, normalized)
     theta = np.zeros(15)
@@ -1059,7 +1059,7 @@ def leave_one_out(observations, K, dist, options: FitOptions | None = None):
             result = fit(subset, K, dist, options)
         except ExtrinsicsError:
             return None
-        T = rebot_ik.forward(np.asarray(observation.q, dtype=float))
+        T = b601_ik.forward(np.asarray(observation.q, dtype=float))
         point = T[:3, :3] @ result.rig.tip_offset + T[:3, 3]
         seen = pixel(point, K, dist, invert(result.rig.T_base_cam))
         values.append(float("inf") if seen is None else

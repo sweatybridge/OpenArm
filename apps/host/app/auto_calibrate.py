@@ -47,7 +47,7 @@ import base_marker
 import calib as calib_mod
 import locate_target
 import mediamtx
-import rebot_ik
+import b601_ik
 import sweep
 import sweep_video
 import witness
@@ -298,10 +298,10 @@ def _gray(frame):
 
 def _tool_pixels(q, K, dist, T_base_cam, t_tip):
     """Where the wrist, the last joint and the tip should be, in the image."""
-    tool = rebot_ik.forward(np.asarray(q, dtype=float))
+    tool = b601_ik.forward(np.asarray(q, dtype=float))
     wrist = tool[:3, 3]
     tip = tool[:3, :3] @ np.asarray(t_tip, dtype=float) + wrist
-    joint6 = rebot_ik.forward(np.asarray(q, dtype=float), with_frames=True)[1][-1][0]
+    joint6 = b601_ik.forward(np.asarray(q, dtype=float), with_frames=True)[1][-1][0]
     T_cam_base = ex.invert(np.asarray(T_base_cam, dtype=float))
     return (ex.pixel(wrist, K, dist, T_cam_base),
             ex.pixel(tip, K, dist, T_cam_base),
@@ -740,7 +740,7 @@ def click_seeds(click, K, dist):
     the whole sweep is and lets the normal two passes refine the winner.
     """
     q = np.asarray(click["q"], dtype=float).reshape(6)
-    point = rebot_ik.forward(q)[:3, 3]
+    point = b601_ik.forward(q)[:3, 3]
     u, v = (float(click["uv"][0]), float(click["uv"][1]))
     K = np.asarray(K, dtype=float).reshape(3, 3)
     x, y = ex.undistort((u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], dist)
@@ -1124,7 +1124,7 @@ def run(arm, eye, calibration, options: Options, captures_dir, recorder, mount="
     # and fitting through them produces a tidy-looking nonsense rig.
     far = []
     for number, observation in enumerate(observations, start=1):
-        motion = rebot_ik.forward(np.asarray(observation.q, dtype=float))
+        motion = b601_ik.forward(np.asarray(observation.q, dtype=float))
         point = motion[:3, :3] @ np.asarray(final.rig.tip_offset, dtype=float) + motion[:3, 3]
         seen = ex.pixel(point, K, dist, ex.invert(final.rig.T_base_cam))
         error = float("inf") if seen is None else float(

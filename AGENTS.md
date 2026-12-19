@@ -9,7 +9,7 @@ This file orients coding agents working on the **OpenArm** repository. For **phy
 | `apps/edge-b601/` | Rust edge player (`rebot-edge`) for B601-RS over SocketCAN (`:8081`) |
 | `apps/edge-so101/` | Rust edge player (`so101-edge`) for SO-101 over Feetech serial (`:8082`) |
 | `apps/host/` | Workstation capture, calibration, Pinocchio/Postgres planning (`substrate/`), `/live` UI, and `benchmarks/` |
-| `apps/teleop/` | Standalone browser Web Serial + WebRTC/WebCodecs teleop proxy (imports `rebot_ik`, `so101_ik`, `multi_arm` from `apps/host/app/`) |
+| `apps/teleop/` | Standalone browser Web Serial + WebRTC/WebCodecs teleop proxy (imports `b601_ik`, `so101_ik`, `multi_arm` from `apps/host/app/`) |
 | `apps/mobile/` | Native iOS capture client (`RebotCapture` + `RebotCore` Swift package) |
 | `setup/b601/{en,zh}/` | Bilingual B601-RS hardware initialization runbooks and references |
 | `docs/` | Architecture specifications (`rebot-durable-state-spec.md`, `rebot-trace-collector-spec.md`) |

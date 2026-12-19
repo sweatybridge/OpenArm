@@ -46,7 +46,7 @@ See [`host/README.md`](host/README.md) for the service map and [`host/docs/phone
 
 ## B601-RS Reference Model & Measured Tracking
 
-`apps/host/app/rebot_ik.py` carries the B601-RS kinematic/dynamic chain transcribed from Seeed's `ReBot_Arm_RS.urdf` (checked to 0.000 Nm against Pinocchio RNEA and the Postgres `rebot_kinematics` extension):
+`apps/host/app/b601_ik.py` carries the B601-RS kinematic/dynamic chain transcribed from Seeed's `ReBot_Arm_RS.urdf` (checked to 0.000 Nm against Pinocchio RNEA and the Postgres `rebot_kinematics` extension):
 
 ![model](host/docs/arm_model.png)
 

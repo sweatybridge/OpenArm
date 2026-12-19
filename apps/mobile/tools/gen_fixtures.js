@@ -16,7 +16,7 @@ if (!REPO_ARG) {
 const REPO = path.resolve(REPO_ARG);
 const WEB = path.join(REPO, "apps/host/web");
 const G = require(path.join(WEB, "geometry.js"));
-const A = require(path.join(WEB, "arm-model.js"));
+const A = require(path.join(WEB, "b601-model.js"));
 const Ar = require(path.join(WEB, "aruco.js"));
 const L = require(path.join(WEB, "locate.js"));
 const M = require(path.join(WEB, "markers.js"));
@@ -273,7 +273,7 @@ fixtureFor("tag_id2_flat", 0.6, 0.55, false,
 
 /* ------------------------------------------------------------ depth fit */
 // Synthetic LiDAR scenes: sample the arm's capsule surfaces using the REAL
-// arm-model.js FK (the same chain the Swift port uses), place them through a
+// b601-model.js FK (the same chain the Swift port uses), place them through a
 // known T_base_world, add noise + background outliers, and let the Swift fit
 // recover the transform. Radii are the host's collision table sweep.RADII[1..].
 const RADII = [0.055, 0.050, 0.045, 0.035, 0.030, 0.020];

@@ -1,5 +1,5 @@
 /* Depth-fit validation against synthetic scenes built from the REAL
- * arm-model.js FK (tools/gen_fixtures.js): the Swift fit must recover the
+ * b601-model.js FK (tools/gen_fixtures.js): the Swift fit must recover the
  * known T_base_world, and refuse the degenerate scenes instead of guessing.
  */
 import XCTest

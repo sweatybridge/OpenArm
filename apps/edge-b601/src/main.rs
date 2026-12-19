@@ -57,7 +57,7 @@ const HOST_ID: u8 = 0xFF;
 // during playback: a blocked jaw can sit at a position error indefinitely, with
 // the position loop pressing, while every other joint tracks normally.
 const GRIPPER_ID: u8 = 7;
-const GRIPPER_OPEN_RAD: f64 = 4.90;          // rad, full open jaw position (matches rebot_ik/config.rs)
+const GRIPPER_OPEN_RAD: f64 = 4.90;          // rad, full open jaw position (matches b601_ik/config.rs)
 const GRIPPER_OPEN_PEAK_SPEED: f64 = 3.0;    // rad/s, post-home gripper open speed cap
 const GRIPPER_OPEN_MIN_S: f64 = 0.8;         // s, minimum post-home gripper open leg duration
 const GRIPPER_STALL_ERROR: f64 = 0.15; // rad of commanded-vs-measured gap

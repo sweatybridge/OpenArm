@@ -55,7 +55,7 @@
   }
 
   function rotationError(current, target) {
-    // Axis-angle of `target @ current^T`, the same residual rebot_ik uses.
+    // Axis-angle of `target @ current^T`, the same residual b601_ik uses.
     const error = matMul(target, transpose(current));
     const cosine = Math.max(-1, Math.min(1, (error[0][0] + error[1][1] + error[2][2] - 1) / 2));
     const angle = Math.acos(cosine);

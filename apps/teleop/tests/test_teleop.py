@@ -26,7 +26,7 @@ for _p in (APP_DIR, HOST_APP_DIR):
         sys.path.insert(0, str(_p))
 
 import multi_arm  # noqa: E402
-import rebot_ik  # noqa: E402
+import b601_ik  # noqa: E402
 import so101_ik  # noqa: E402
 import teleop  # noqa: E402
 
@@ -120,7 +120,7 @@ class TestSo101ToB601CartesianTeleop(unittest.TestCase):
     def test_clutch_relative_cartesian_retargeting_and_gripper_map(self):
         # B601 valid mid-workspace seed pose (joint2, joint3 in [0.00, 3.14])
         q_b601_init = np.array([0.0, 1.0, 1.2, 0.2, 0.0, 0.0, 2.0])
-        self.assertTrue(rebot_ik.within_limits(q_b601_init[:6]))
+        self.assertTrue(b601_ik.within_limits(q_b601_init[:6]))
         cfg = teleop.TeleopConfig(
             arm_id="b601",
             arm_kind="b601",
@@ -147,7 +147,7 @@ class TestSo101ToB601CartesianTeleop(unittest.TestCase):
         self.assertEqual(len(r1["tau_ff"]), 7)
 
         # Match leader gripper near 2.0/4.9*1.5 ~= 0.61 rad -> unlocks gripper, then open to 1.5
-        p_before = rebot_ik.forward(np.asarray(r1["q_cmd"][:6]))[:3, 3]
+        p_before = b601_ik.forward(np.asarray(r1["q_cmd"][:6]))[:3, 3]
         last = r1
         for seq in range(3, 12):
             last = sess.process_frame(
@@ -159,12 +159,12 @@ class TestSo101ToB601CartesianTeleop(unittest.TestCase):
                 {"seq": seq, "q": [0.30, 0.2, -0.2, 0.0, 0.0, 1.5], "clutch": True},
                 now_s=1.0 + seq * 0.02,
             )
-        p_after = rebot_ik.forward(np.asarray(last["q_cmd"][:6]))[:3, 3]
+        p_after = b601_ik.forward(np.asarray(last["q_cmd"][:6]))[:3, 3]
         self.assertGreater(float(np.linalg.norm(p_after - p_before)), 0.02)
-        self.assertTrue(rebot_ik.within_limits(np.asarray(last["q_cmd"][:6])))
+        self.assertTrue(b601_ik.within_limits(np.asarray(last["q_cmd"][:6])))
         # Gripper should have unlocked and slewed toward open (4.90 rad)
         self.assertGreater(last["q_cmd"][6], 2.5)
-        self.assertLessEqual(last["q_cmd"][6], rebot_ik.GRIPPER["motor7_open"] + 1e-6)
+        self.assertLessEqual(last["q_cmd"][6], b601_ik.GRIPPER["motor7_open"] + 1e-6)
 
     def test_gripper_mapping_bounds(self):
         self.assertAlmostEqual(teleop.map_so101_gripper_to_b601(0.0), 0.0, places=4)
@@ -175,7 +175,7 @@ class TestSo101ToB601CartesianTeleop(unittest.TestCase):
     def test_inter_arm_collision_hold_triggers_when_overlapping(self):
         # Place both arms at the same origin so they collide
         q_b601 = np.array([0.0, 0.8, 0.9, 0.1, 0.0, 0.0, 2.0])
-        self.assertTrue(rebot_ik.within_limits(q_b601[:6]))
+        self.assertTrue(b601_ik.within_limits(q_b601[:6]))
         cfg = teleop.TeleopConfig(
             arm_id="b601",
             arm_kind="b601",
@@ -1259,12 +1259,12 @@ const T = require({json.dumps(str(js_path))});
             low_tip_z, _ = sess._b601_z_margins(q_lower)
         self.assertLess(low_tip_z, prev_tip_z)
 
-        orig_ik = teleop.rebot_ik.ik
+        orig_ik = teleop.b601_ik.ik
         try:
-            teleop.rebot_ik.ik = lambda *_a, **_kw: (q_lower, {"pos_err": 0.03, "reason": "converged"})
+            teleop.b601_ik.ik = lambda *_a, **_kw: (q_lower, {"pos_err": 0.03, "reason": "converged"})
             res = sess.process_frame({"seq": 2, "q": [0.0, 0.2, -0.2, 0.0, 0.0, 0.6], "clutch": True}, now_s=1.02)
         finally:
-            teleop.rebot_ik.ik = orig_ik
+            teleop.b601_ik.ik = orig_ik
 
         self.assertEqual(res["state"], "collision_hold")
         self.assertIn("tip_z_m", res)

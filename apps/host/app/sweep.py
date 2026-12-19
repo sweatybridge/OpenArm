@@ -33,7 +33,7 @@ from pathlib import Path
 
 import numpy as np
 
-import rebot_ik
+import b601_ik
 import traj
 
 # Parked pose: on the j2/j3 stops, the transit point before and after the
@@ -62,18 +62,18 @@ POSES = (
 )
 
 # Link capsule radii, the same table the collision probe uses (single source:
-# rebot_ik.LINK_RADII; witness.LINK_RADII aliases the same).
-RADII = rebot_ik.LINK_RADII
+# b601_ik.LINK_RADII; witness.LINK_RADII aliases the same).
+RADII = b601_ik.LINK_RADII
 
-CLEARANCE = rebot_ik.CLEARANCE   # m above the worktop for a link's outer surface
+CLEARANCE = b601_ik.CLEARANCE   # m above the worktop for a link's outer surface
 # The single minimum tool-tip height above the worktop, and the default hover
 # height. The planner's min_z floor, the capture server's REBOT_HOVER_M default
 # and the sweep pose band all derive from this one number so they cannot drift.
 # CLEARANCE above is a different quantity (a link's outer surface, not the tip).
-DEFAULT_MIN_Z = rebot_ik.MOTION["default_min_z"]
+DEFAULT_MIN_Z = b601_ik.MOTION["default_min_z"]
 X_MIN_TIP = 0.12
 RADIUS_MAX = 0.60          # the tip's distance from the base axis
-LINK_RADIUS_MAX = rebot_ik.LINK_RADIUS_MAX   # any link centre, for the interpolation check
+LINK_RADIUS_MAX = b601_ik.LINK_RADIUS_MAX   # any link centre, for the interpolation check
 
 
 class SweepError(Exception):
@@ -82,14 +82,14 @@ class SweepError(Exception):
 
 def joint_points(q):
     """Joint origins plus the tool point, in the base frame. (7, 3)."""
-    tool, frames, _links = rebot_ik.forward(np.asarray(q, dtype=float).reshape(6),
+    tool, frames, _links = b601_ik.forward(np.asarray(q, dtype=float).reshape(6),
                                             with_frames=True, with_links=True)
     return np.array([point for point, _axis in frames] + [tool[:3, 3]])
 
 
 def within_limits(q, margin=0.0):
     q = np.asarray(q, dtype=float).reshape(6)
-    lower, upper = rebot_ik.LIMITS[:, 0], rebot_ik.LIMITS[:, 1]
+    lower, upper = b601_ik.LIMITS[:, 0], b601_ik.LIMITS[:, 1]
     return bool(np.all(q >= lower + margin) and np.all(q <= upper - margin))
 
 
@@ -117,7 +117,7 @@ def unpark_pose(q):
     q = np.asarray(q, dtype=float).reshape(6).copy()
     if q[2] >= UNPARK_REST_J3:
         return q
-    q[2] = min(q[2] + math.radians(UNPARK_J3_DEG), float(rebot_ik.LIMITS[2, 1]))
+    q[2] = min(q[2] + math.radians(UNPARK_J3_DEG), float(b601_ik.LIMITS[2, 1]))
     return q
 
 
@@ -296,10 +296,10 @@ def check(start=None, verbose=False):
 # make a huge leg crawl. The old 3 s minimum is gone: it made short legs cruise
 # far below breakaway. The ramps provide the gentle start, so MIN_SECONDS is
 # just the triangle floor (2 x ramp).
-PEAK_SPEED = rebot_ik.MOTION["peak_speed"]         # rad/s
-MIN_CRUISE_SPEED = rebot_ik.MOTION["min_cruise_speed"]  # rad/s, above the ~0.2 rad/s stiction breakaway
-MIN_SECONDS = rebot_ik.MOTION["min_seconds"]
-MAX_SECONDS = rebot_ik.MOTION["max_seconds"]
+PEAK_SPEED = b601_ik.MOTION["peak_speed"]         # rad/s
+MIN_CRUISE_SPEED = b601_ik.MOTION["min_cruise_speed"]  # rad/s, above the ~0.2 rad/s stiction breakaway
+MIN_SECONDS = b601_ik.MOTION["min_seconds"]
+MAX_SECONDS = b601_ik.MOTION["max_seconds"]
 
 # The jaw is not the arm: a short-travel axis with real stiction. A fixed-duration
 # gripper leg commands whatever speed its travel implies -- the sequence's full
@@ -307,7 +307,7 @@ MAX_SECONDS = rebot_ik.MOTION["max_seconds"]
 # even with velocity feedforward. Cap its peak the same way the sweep caps the
 # arm's, with its own number: 3 rad/s is brisk but trackable at the vendor gains.
 # No MIN_SECONDS floor here -- the caller's own floor (0.8 s, grasp_s) stands.
-GRIPPER_PEAK_SPEED = rebot_ik.MOTION["gripper_peak_speed"]   # rad/s
+GRIPPER_PEAK_SPEED = b601_ik.MOTION["gripper_peak_speed"]   # rad/s
 
 # The board returns the arm to the pose a move started from as soon as the file
 # ends -- `shut_down` ramps to `self.start`, the pose at bring-up. So a pose only
@@ -324,9 +324,9 @@ HOLD_SECONDS = 1.5
 # The player's gain spec: `base,ID:value,ID:value`. The default is 50 everywhere
 # except motors 2 and 3 at 150 -- the two that carry the arm.
 KP_DEFAULT = "50,2:150,3:150"
-SAG_LIMIT_RAD = rebot_ik.MOTION["sag_limit_rad"]
-TAU_SAG_SCALE = rebot_ik.MOTION["tau_sag_scale"]
-VERTICAL_SAG_SCALE = rebot_ik.MOTION["vertical_sag_scale"]
+SAG_LIMIT_RAD = b601_ik.MOTION["sag_limit_rad"]
+TAU_SAG_SCALE = b601_ik.MOTION["tau_sag_scale"]
+VERTICAL_SAG_SCALE = b601_ik.MOTION["vertical_sag_scale"]
 
 # The tool is a gripper: its tip is a few centimetres from the flange. A fit that
 # puts it hundreds of millimetres away has locked onto something else -- a shadow,
@@ -407,7 +407,7 @@ def gravity_sag(q, kp, limit=None):
 
     The MIT frame has no integral term: at rest the motor's `kp * (q_des - q)`
     has to equal the gravity torque, so the joint sits `tau_g / kp` below where it
-    was told to be. `rebot_ik.gravity_torques` is the same URDF model the planner
+    was told to be. `b601_ik.gravity_torques` is the same URDF model the planner
     uses, so this is a prediction from geometry, not a fitted constant.
     """
     limit = SAG_LIMIT_RAD if limit is None else limit
@@ -415,7 +415,7 @@ def gravity_sag(q, kp, limit=None):
     kp = np.asarray(kp, dtype=float).reshape(6)
     if np.any(kp <= 0.0):
         raise ValueError("kp must be positive")
-    sag = rebot_ik.gravity_torques(q) / kp
+    sag = b601_ik.gravity_torques(q) / kp
     return np.clip(sag, -limit, limit)
 
 
@@ -449,7 +449,7 @@ def is_parked_hold(q) -> bool:
 
 def dynamics_key() -> str:
     """Active dynamics provenance key (URDF inertials, gravity, tau_scale, joint_direction)."""
-    return rebot_ik.dynamics_key()
+    return b601_ik.dynamics_key()
 
 
 def soft_clamp_sag(q, cmd, lower, upper):
@@ -635,7 +635,7 @@ def sag_correction_weights(q, sag_map, kp_key=None, rig_fingerprint=None,
     if expected_dyn and sag_map.get("dynamics_key") != expected_dyn:
         return zeros, zeros
     q = np.asarray(q, dtype=float).reshape(6)
-    tau = rebot_ik.gravity_torques(q)
+    tau = b601_ik.gravity_torques(q)
     envelope = sag_map.get("envelope") or {}
     tau_min = envelope.get("tau_min")
     tau_max = envelope.get("tau_max")

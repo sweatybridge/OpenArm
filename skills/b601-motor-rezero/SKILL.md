@@ -1,5 +1,5 @@
 ---
-name: rebot-motor-rezero
+name: b601-motor-rezero
 description: Re-zero a RobStride motor on the reBot B601 bench via raw SocketCAN frames on the Pi Zero W (armv6l cannot run motorbridge/Motorbridge Studio). Use when joint-zero drift is flagged, the gripper j7 reads past the closed stop at physical rest, or the user asks to re-zero / zero-calibrate a motor on this bench. Covers diagnosis, the verified type-6/type-22 protocol, a stdlib-only script, and verification.
 version: 1.0.0
 ---

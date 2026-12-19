@@ -26,7 +26,7 @@ HOST_APP = Path(__file__).resolve().parents[1] / "app"
 if str(HOST_APP) not in sys.path:
     sys.path.insert(0, str(HOST_APP))
 
-import rebot_ik  # noqa: E402
+import b601_ik  # noqa: E402
 import traj  # noqa: E402
 
 
@@ -48,7 +48,7 @@ def build_step_trajectory(
         if q0.size == 6:
             q0 = np.append(q0, 2.0)
 
-    arm_limits = np.asarray(rebot_ik.LIMITS, dtype=float)
+    arm_limits = np.asarray(b601_ik.LIMITS, dtype=float)
     limits = np.vstack([arm_limits, np.array([[0.0, 5.2]])])
     q0 = np.clip(q0, limits[:, 0] + 0.01, limits[:, 1] - 0.01)
 
@@ -60,7 +60,7 @@ def build_step_trajectory(
     def _tau(q_vec):
         if not include_gravity_tau:
             return None
-        g = rebot_ik.gravity_torques(q_vec[:6])
+        g = b601_ik.gravity_torques(q_vec[:6])
         return np.append(g, 0.0)
 
     waypoints = []

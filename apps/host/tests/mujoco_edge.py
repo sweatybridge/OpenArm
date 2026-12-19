@@ -11,7 +11,7 @@ Adapted from Yakamoz-27/rebot-b601-pingpong (`real/drivers.py` -> `MujocoDriver`
     `ARMATURE`, and clips torque to `EFFORT_LIMITS`.
 
 When `mujoco` or `rs_arm.xml` is unavailable (e.g. lightweight CI), falls back
-to a deterministic analytical MIT-PD + `rebot_ik.gravity_torques()` rigid-body
+to a deterministic analytical MIT-PD + `b601_ik.gravity_torques()` rigid-body
 integrator with the same gains, armature, and effort limits so `selftest.py`,
 `physical_eval.py`, and `x_harness` can always exercise realistic joint sag and
 tracking dynamics on CPU.
@@ -38,7 +38,7 @@ HOST_APP = Path(__file__).resolve().parents[1] / "app"
 if str(HOST_APP) not in sys.path:
     sys.path.insert(0, str(HOST_APP))
 
-import rebot_ik  # noqa: E402
+import b601_ik  # noqa: E402
 import traj  # noqa: E402
 
 DEFAULT_KP = np.array([50.0, 150.0, 150.0, 50.0, 50.0, 50.0, 50.0], dtype=float)
@@ -104,7 +104,7 @@ class MujocoEdgeSimulator:
                 # contacts that lock joint 1. Disable contacts for free-space dry runs.
                 self._model.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_CONTACT
                 self._data = mujoco.MjData(self._model)
-                names = list(rebot_ik.JOINT_NAMES)
+                names = list(b601_ik.JOINT_NAMES)
                 self._qadr = np.array([self._model.joint(n).qposadr[0] for n in names])
                 self._vadr = np.array([self._model.joint(n).dofadr[0] for n in names])
                 self._act = np.array([self._model.actuator(f"{n}_motor").id for n in names])
@@ -167,7 +167,7 @@ class MujocoEdgeSimulator:
 
             # Effective diagonal inertia for analytical MIT integrator (reflected rotor + link approx).
             j_eff = np.array([0.08, 0.14, 0.10, 0.025, 0.02, 0.015, 0.01])[:n] + self.armature[:n]
-            limits = np.vstack([rebot_ik.LIMITS, np.array([[0.0, 5.2]])])[:n]
+            limits = np.vstack([b601_ik.LIMITS, np.array([[0.0, 5.2]])])[:n]
 
             samples = []
             max_err_val = 0.0
@@ -203,8 +203,8 @@ class MujocoEdgeSimulator:
                             q[m_arm:] = q_des[m_arm:]
                             dq[m_arm:] = v_des[m_arm:]
                     else:
-                        # Analytical MIT-mode PD + exact URDF gravity torques from rebot_ik.
-                        g_arm = rebot_ik.gravity_torques(q[: min(n, 6)]) if n >= 6 else np.zeros(n)
+                        # Analytical MIT-mode PD + exact URDF gravity torques from b601_ik.
+                        g_arm = b601_ik.gravity_torques(q[: min(n, 6)]) if n >= 6 else np.zeros(n)
                         g_full = np.zeros(n, dtype=float)
                         g_full[: len(g_arm)] = g_arm
                         tau_cmd = kp * (q_des - q) + kd * (v_des - dq) + tau_ff

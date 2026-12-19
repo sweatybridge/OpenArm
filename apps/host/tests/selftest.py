@@ -42,7 +42,7 @@ import calibrate_intrinsics as calib_cli  # noqa: E402
 import extrinsics  # noqa: E402
 import identify  # noqa: E402
 import locate_target as locate  # noqa: E402
-import rebot_ik  # noqa: E402
+import b601_ik  # noqa: E402
 import mediamtx  # noqa: E402
 import oracle  # noqa: E402
 import sweep  # noqa: E402
@@ -495,7 +495,7 @@ async def test_server(workdir: Path, geometry):
         check("serves the video helpers", (await client.get("/video.js")).status == 200)
         check("serves the reach config loader", (await client.get("/reach-config.js")).status == 200)
         check("serves the shared geometry", (await client.get("/geometry.js")).status == 200)
-        check("serves the arm model", (await client.get("/arm-model.js")).status == 200)
+        check("serves the arm model", (await client.get("/b601-model.js")).status == 200)
         check("serves the marker module", (await client.get("/markers.js")).status == 200)
         check("serves the height control", (await client.get("/height.js")).status == 200)
         check("serves the browser locator", (await client.get("/locate.js")).status == 200)
@@ -1795,10 +1795,10 @@ def test_planner_offline(workdir: Path):
     planner.edge_request = fake_edge
     server = None
     try:
-        # /fk is rebot_ik's FK: the tip and seven joint origins, read-only.
+        # /fk is b601_ik's FK: the tip and seven joint origins, read-only.
         q = [0.1, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0]
         answer = planner.fk_one({"q": q})
-        tool, links = rebot_ik.forward(np.asarray(q[:6]), with_links=True)
+        tool, links = b601_ik.forward(np.asarray(q[:6]), with_links=True)
         check("fk returns the tool tip and seven joint points",
               answer["ok"] is True and len(answer["joint_points"]) == 7
               and np.allclose(answer["tip_m"], tool[:3, 3])
@@ -1837,7 +1837,7 @@ def test_planner_offline(workdir: Path):
 
         # execute_one persists the edge's log and relays the same block.
         plan_id = planner.new_id()
-        limits = [[float(lo), float(hi)] for lo, hi in rebot_ik.LIMITS] + [[-0.1, 5.0]]
+        limits = [[float(lo), float(hi)] for lo, hi in b601_ik.LIMITS] + [[-0.1, 5.0]]
         trajectory = traj.joint_move(np.zeros(7), np.append(sweep.POSES[0], 0.0),
                                      3.0, limits=limits)
         (planner.OUT_DIR / ("%s.json" % plan_id)).write_text(
@@ -2040,7 +2040,7 @@ async def test_oracle_server(workdir: Path, geometry):
     # A plan with two 1.0 s holds, and telemetry whose measured joints sag by
     # exactly the model's tau_g/kp: the oracle must attribute that to sag.
     plan_id = capture_server.new_capture_id()
-    limits = [[float(lo), float(hi)] for lo, hi in rebot_ik.LIMITS] + [[-0.1, 5.0]]
+    limits = [[float(lo), float(hi)] for lo, hi in b601_ik.LIMITS] + [[-0.1, 5.0]]
     poses = [np.append(sweep.POSES[3], 0.0), np.append(sweep.POSES[4], 0.0)]
     # 1.5 s legs: the poses are ~3.9 rad apart, and the trapezoid profile's
     # triangle peak (2*travel/T) on a 0.5 s leg would trip the 0.5 rad step gate.
@@ -2066,7 +2066,7 @@ async def test_oracle_server(workdir: Path, geometry):
     for pose in poses:
         q_meas = np.asarray(pose) - np.append(sweep.gravity_sag(
             np.asarray(pose[:6]), kp), 0.0)
-        tool = rebot_ik.forward(q_meas[:6])
+        tool = b601_ik.forward(q_meas[:6])
         wrist = tool[:3, 3]
         tip = wrist + tool[:3, :3] @ np.array([0.0, 0.0, -0.035])
         a = extrinsics.pixel(wrist, geometry["K"], geometry["dist"], T_cam_base)
@@ -2400,7 +2400,7 @@ def _phase3_record(workdir, geometry, sid, extra_rig=False):
             result = session.call(name, tool_args)
             page.append({"type": "tool_call", "name": name, "args": tool_args})
             if name in ("pixel_to_arm", "add_marker"):
-                # Page-only fields the harness cannot compute (web/arm-model.js):
+                # Page-only fields the harness cannot compute (web/b601-model.js):
                 # the replay must list them as uncovered, never diff them.
                 result = dict(result, reach_band_m=[0.15, 0.65], inside_band=True)
             if name == "move_arm":
@@ -2556,7 +2556,7 @@ async def test_trace_bundle(workdir: Path, geometry):
     recorder2 = trace_mod.TraceRecorder(traces2)
     await recorder2.events(sid2, recorded2["merged"])
     q = list(sweep.POSES[0]) + [0.0]
-    tool = rebot_ik.forward(np.asarray(q[:6], dtype=float))
+    tool = b601_ik.forward(np.asarray(q[:6], dtype=float))
     tip = tool[:3, :3] @ np.array([0.0, 0.0, -0.035]) + tool[:3, 3]
     predicted = locate.project(geometry["K"], geometry["T_base_cam"], tip,
                                geometry["dist"])
@@ -2946,8 +2946,8 @@ def synthetic_rig(seed=7, poses=8):
     rng = np.random.default_rng(seed)
     candidates = []
     for _ in range(4000):
-        q = np.array([rng.uniform(lo, hi) for lo, hi in rebot_ik.LIMITS])
-        T = rebot_ik.forward(q)
+        q = np.array([rng.uniform(lo, hi) for lo, hi in b601_ik.LIMITS])
+        T = b601_ik.forward(q)
         point = T[:3, :3] @ tip + T[:3, 3]
         if not (0.10 < math.hypot(point[0], point[1]) < 0.55):
             continue
@@ -3710,7 +3710,7 @@ def test_unpark_peel(workdir: Path):
     check("a pose already off the stops is unchanged",
           np.allclose(sweep.unpark_pose(already), already))
     check("the peel is clamped to j3's upper limit",
-          sweep.unpark_pose(rest)[2] <= rebot_ik.LIMITS[2, 1])
+          sweep.unpark_pose(rest)[2] <= b601_ik.LIMITS[2, 1])
 
     # The sweep matches holds to poses by nearest, so the extra peel hold window
     # (j3 ~ 0.14, nowhere near a sweep pose) goes unclaimed and every pose still
@@ -3745,7 +3745,7 @@ def test_auto_sweep_turned_stream(workdir: Path):
                                   image_size=(1600, 1200), device="synthetic")
     background = cv2.cvtColor(textured_frame(), cv2.COLOR_GRAY2BGR)
     q0 = np.array([0.4, 1.6, 0.9, 0.2, 1.1, 0.3])
-    tap = extrinsics.pixel(rebot_ik.forward(q0)[:3, 3], K, dist, extrinsics.invert(T_true))
+    tap = extrinsics.pixel(b601_ik.forward(q0)[:3, 3], K, dist, extrinsics.invert(T_true))
 
     arm = FakeArm()
     upright = FakeEye(background, arm, T_true, K, dist)
@@ -3800,7 +3800,7 @@ def test_auto_sweep(workdir: Path):
 
     # The one tap: a still taken at a known pose, and the tool tip in it.
     q0 = np.array([0.4, 1.6, 0.9, 0.2, 1.1, 0.3])
-    tap = extrinsics.pixel(rebot_ik.forward(q0)[:3, 3], K, dist, extrinsics.invert(T_true))
+    tap = extrinsics.pixel(b601_ik.forward(q0)[:3, 3], K, dist, extrinsics.invert(T_true))
 
     arm = FakeArm()
     eye = FakeEye(background, arm, T_true, K, dist)
@@ -3905,7 +3905,7 @@ def test_auto_sweep(workdir: Path):
     # tip at the tool axis, no silhouette fuzz. That must verify and write.
     exact = []
     for observation in result.observations:
-        T = rebot_ik.forward(np.asarray(observation.q, dtype=float))
+        T = b601_ik.forward(np.asarray(observation.q, dtype=float))
         point = T[:3, :3] @ np.array([0.0, 0.0, 0.035]) + T[:3, 3]
         exact.append(extrinsics.Observation(q=observation.q,
                                             uv=extrinsics.pixel(point, K, dist,
@@ -4133,7 +4133,7 @@ def test_calibrate_api(workdir: Path):
                          **kwargs):
             found = []
             for index, q in enumerate(poses):
-                T = rebot_ik.forward(np.asarray(q, dtype=float))
+                T = b601_ik.forward(np.asarray(q, dtype=float))
                 point = T[:3, :3] @ np.array([0.0, 0.0, 0.035]) + T[:3, 3]
                 u, v = extrinsics.pixel(point, K_, dist_, extrinsics.invert(T_true))
                 found.append(auto_calibrate.Detection(u=u, v=v, offset_px=0.0, area=0.0,
@@ -4214,7 +4214,7 @@ def test_calibrate_api(workdir: Path):
                 check("the API grabs a still with its pose",
                       answer.status == 200 and shot.get("id")
                       and (shot.get("pose") or {}).get("q"), str(answer.status))
-                u, v = extrinsics.pixel(rebot_ik.forward(tap_pose)[:3, 3], K, dist,
+                u, v = extrinsics.pixel(b601_ik.forward(tap_pose)[:3, 3], K, dist,
                                         extrinsics.invert(T_true))
                 seed = capture_server.click_for(app, shot["id"], u, v)
                 check("a capture resolves into a tap seed for the sweep",
@@ -4845,8 +4845,8 @@ def test_sag_map(workdir: Path):
     # relation sag_holds extracts (it evaluates the model at q_cmd).
     docs = []
     for i in range(40):
-        cmd = np.array([rng.uniform(lo, hi) for lo, hi in rebot_ik.LIMITS])
-        tau = rebot_ik.gravity_torques(cmd)
+        cmd = np.array([rng.uniform(lo, hi) for lo, hi in b601_ik.LIMITS])
+        tau = b601_ik.gravity_torques(cmd)
         residual = np.array([a_true[j] * tau[j] + b_true[j] for j in range(6)])
         meas = cmd - sweep.gravity_sag(cmd, kp) - residual + rng.normal(0.0, 0.0003, 6)
         samples = [{"t": i * 3.0 + k * 0.1,
@@ -5129,7 +5129,7 @@ def test_identify_api(workdir: Path):
             hand = float(self.q[6]) if gripper is None else float(gripper)
             points = [np.append(self.q[:6], hand)] + \
                      [np.append(np.asarray(t, dtype=float), hand) for t in targets]
-            limits = [[float(lo), float(hi)] for lo, hi in rebot_ik.LIMITS] + [[-0.1, 5.0]]
+            limits = [[float(lo), float(hi)] for lo, hi in b601_ik.LIMITS] + [[-0.1, 5.0]]
             trajectory = traj.joint_sequence(points, seconds, hold_s=hold, limits=limits)
             self.out_dir.mkdir(parents=True, exist_ok=True)
             (self.out_dir / ("%s.json" % plan_id)).write_text(
@@ -5232,8 +5232,8 @@ def test_identify_api(workdir: Path):
                 rng = np.random.default_rng(5)
                 kp_vec = sweep.kp_vector()
                 for i in range(40):
-                    cmd = np.array([rng.uniform(lo, hi) for lo, hi in rebot_ik.LIMITS])
-                    tau = rebot_ik.gravity_torques(cmd)
+                    cmd = np.array([rng.uniform(lo, hi) for lo, hi in b601_ik.LIMITS])
+                    tau = b601_ik.gravity_torques(cmd)
                     residual = np.array([0.10 / float(kp_vec[j]) * tau[j] + 0.001
                                          for j in range(6)])
                     meas = cmd - sweep.gravity_sag(cmd, kp_vec) - residual
@@ -6459,7 +6459,7 @@ def test_via_chain(workdir: Path):
     check("pose_safe permits unparked j3=8deg and positive j4",
           sweep.pose_safe([0.0, 0.0, math.radians(8.0), -0.55, 0.0, 0.0])
           and sweep.pose_safe([0.0, 0.8, 0.08, +0.90, 0.0, 0.0]))
-    lo, hi = rebot_ik.LIMITS[:, 0], rebot_ik.LIMITS[:, 1]
+    lo, hi = b601_ik.LIMITS[:, 0], b601_ik.LIMITS[:, 1]
     q_lim = np.array([0.39, 1.98, 0.56, float(hi[3]), 0.0, 0.0])
     q_ret = np.array([0.0, 0.0, math.radians(8.0), 0.0, 0.0, 0.0])
     n_ret = int(round(sweep.seconds_for(q_lim, q_ret) * 50.0))
@@ -6505,15 +6505,15 @@ def test_dynamics_and_safety_gates():
     ]
     worst_lin = worst_ang = 0.0
     for q in poses:
-        j_ana = rebot_ik.jacobian(q)
-        j_num = np.zeros((6, rebot_ik.DOF))
-        for k in range(rebot_ik.DOF):
-            dq = np.zeros(rebot_ik.DOF)
+        j_ana = b601_ik.jacobian(q)
+        j_num = np.zeros((6, b601_ik.DOF))
+        for k in range(b601_ik.DOF):
+            dq = np.zeros(b601_ik.DOF)
             dq[k] = h
-            tp = rebot_ik.forward(q + dq)
-            tm = rebot_ik.forward(q - dq)
+            tp = b601_ik.forward(q + dq)
+            tm = b601_ik.forward(q - dq)
             j_num[:3, k] = (tp[:3, 3] - tm[:3, 3]) / (2.0 * h)
-            j_num[3:, k] = rebot_ik.rotation_error(tm[:3, :3], tp[:3, :3]) / (2.0 * h)
+            j_num[3:, k] = b601_ik.rotation_error(tm[:3, :3], tp[:3, :3]) / (2.0 * h)
         worst_lin = max(worst_lin, float(np.max(np.abs(j_ana[:3, :] - j_num[:3, :]))))
         worst_ang = max(worst_ang, float(np.max(np.abs(j_ana[3:, :] - j_num[3:, :]))))
     check("analytical Jacobian matches central-difference FK (linear)",
@@ -6524,16 +6524,16 @@ def test_dynamics_and_safety_gates():
     # 2. Gravity torques vs dU/dq (with and without neutral gripper fingers).
     worst_g = worst_gf = max_finger_diff = 0.0
     for q in poses:
-        g_ana = rebot_ik.gravity_torques(q, include_fingers=False)
-        gf_ana = rebot_ik.gravity_torques(q, include_fingers=True)
+        g_ana = b601_ik.gravity_torques(q, include_fingers=False)
+        gf_ana = b601_ik.gravity_torques(q, include_fingers=True)
         max_finger_diff = max(max_finger_diff, float(np.max(np.abs(gf_ana - g_ana))))
-        for k in range(rebot_ik.DOF):
-            dq = np.zeros(rebot_ik.DOF)
+        for k in range(b601_ik.DOF):
+            dq = np.zeros(b601_ik.DOF)
             dq[k] = h
-            du = (rebot_ik.potential_energy(q + dq, include_fingers=False)
-                  - rebot_ik.potential_energy(q - dq, include_fingers=False)) / (2.0 * h)
-            duf = (rebot_ik.potential_energy(q + dq, include_fingers=True)
-                   - rebot_ik.potential_energy(q - dq, include_fingers=True)) / (2.0 * h)
+            du = (b601_ik.potential_energy(q + dq, include_fingers=False)
+                  - b601_ik.potential_energy(q - dq, include_fingers=False)) / (2.0 * h)
+            duf = (b601_ik.potential_energy(q + dq, include_fingers=True)
+                   - b601_ik.potential_energy(q - dq, include_fingers=True)) / (2.0 * h)
             worst_g = max(worst_g, abs(float(g_ana[k]) - du))
             worst_gf = max(worst_gf, abs(float(gf_ana[k]) - duf))
     check("gravity_torques matches dU/dq without fingers", worst_g < 1e-6, "worst %.2e Nm" % worst_g)
@@ -6548,11 +6548,11 @@ def test_dynamics_and_safety_gates():
     q_motor = s * q_model
     dq_model = np.array([0.1, -0.2, 0.15, -0.05, 0.08, -0.12])
     dq_motor = s * dq_model
-    tau_m = rebot_ik.motor_gravity_torques(q_motor, tau_scale=alpha, joint_direction=s.astype(int),
+    tau_m = b601_ik.motor_gravity_torques(q_motor, tau_scale=alpha, joint_direction=s.astype(int),
                                            include_fingers=True)
-    tau_expected = s * alpha * rebot_ik.gravity_torques(q_model, include_fingers=True)
+    tau_expected = s * alpha * b601_ik.gravity_torques(q_model, include_fingers=True)
     work_motor = float(tau_m @ dq_motor)
-    work_model = float((alpha * rebot_ik.gravity_torques(q_model, include_fingers=True)) @ dq_model)
+    work_model = float((alpha * b601_ik.gravity_torques(q_model, include_fingers=True)) @ dq_model)
     check("motor_gravity_torques applies s*alpha*g(s*q_motor) and preserves joint work",
           np.allclose(tau_m, tau_expected, atol=1e-12) and abs(work_motor - work_model) < 1e-12,
           "work %.6f vs %.6f" % (work_motor, work_model))
@@ -6583,12 +6583,12 @@ def test_dynamics_and_safety_gates():
     rejects_traj("traj.validate rejects v above j2 RS-06 20 rad/s limit at 100 Hz",
                  lambda p: p["waypoints"][1]["v"].__setitem__(1, 25.0))
 
-    # 5. Strict config validation in rebot_ik.validate_config.
+    # 5. Strict config validation in b601_ik.validate_config.
     def rejects_cfg(label, mutate):
-        doc = rebot_ik.default_config()
+        doc = b601_ik.default_config()
         mutate(doc)
         try:
-            rebot_ik.validate_config(doc)
+            b601_ik.validate_config(doc)
             check(label, False)
         except ValueError:
             check(label, True)

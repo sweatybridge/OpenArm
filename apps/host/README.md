@@ -95,7 +95,7 @@ app/
   sweep_video.py          the sweep's pose log -> the recorded frame for each pose
   plan_to_target.py       plan(): target + pose -> trajectory (CLI and gateway)
   traj.py                 payload assembly + the player's schema checks
-  rebot_ik.py             the URDF transcription, model reference for the docs
+  b601_ik.py             the URDF transcription, model reference for the docs
   base_marker.py          the base ArUco tag: printable sheet, placement spec, PnP pose
   make_cert.py            local CA + leaf certificate for the phone (writes config/tls/)
   healthcheck.py          compose healthcheck for the capture service

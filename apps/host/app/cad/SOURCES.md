@@ -1,6 +1,6 @@
 # CAD & URDF Model Provenance
 
-This directory tracks the upstream origin and integrity hashes for the reBot B601-RS robot description used across kinematics (`rebot_ik.py`), Pinocchio planning (`plan_to_target.py`), Postgres `rebot_kinematics`, and CAD rendering (`identify_cad.py`).
+This directory tracks the upstream origin and integrity hashes for the reBot B601-RS robot description used across kinematics (`b601_ik.py`), Pinocchio planning (`plan_to_target.py`), Postgres `rebot_kinematics`, and CAD rendering (`identify_cad.py`).
 
 ## Upstream Source
 
@@ -23,4 +23,4 @@ This directory tracks the upstream origin and integrity hashes for the reBot B60
 To adopt a newer upstream commit (for example, updated inertials):
 1. Update `COMMIT` and `URDF_SHA256_LF` in `fetch.py`.
 2. Re-run `python apps/host/app/cad/fetch.py` (or `--dynamics-only` after replacing `ReBot_Arm_RS.urdf`).
-3. Update `rebot_ik.py` (`CHAIN`, `LINK_INERTIALS`, `FINGER_INERTIALS`) and `apps/host/substrate/migrations/0004_seed_b601_config.sql`, then run the parity & selftest suites to confirm all three engines (Pinocchio, `rebot_ik`, `rebot_kinematics`) still agree.
+3. Update `b601_ik.py` (`CHAIN`, `LINK_INERTIALS`, `FINGER_INERTIALS`) and `apps/host/substrate/migrations/0004_seed_b601_config.sql`, then run the parity & selftest suites to confirm all three engines (Pinocchio, `b601_ik`, `rebot_kinematics`) still agree.

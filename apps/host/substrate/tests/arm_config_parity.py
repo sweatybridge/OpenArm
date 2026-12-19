@@ -3,16 +3,16 @@
 The Rust cores no longer carry hardcoded tuning constants (option B, config
 REQUIRED): they take the config doc as a jsonb arg passed by the SQL wrapper from
 world.arm_config. So there is no independent Rust source to drift — the guard now
-asserts the table == the Python single source (rebot_ik.default_config) bit-exact,
+asserts the table == the Python single source (b601_ik.default_config) bit-exact,
 that apply_config is a no-op on the seed, and that a core HARD-REFUSES when the
 config is missing/empty (no silent fallback to a baked-in value).
 
-Run in the capture container (psycopg + rebot_ik + substrate access).
+Run in the capture container (psycopg + b601_ik + substrate access).
 """
 import sys, json
 sys.path.insert(0, "/app/app")
 import psycopg
-import rebot_ik
+import b601_ik
 
 DSN = "postgresql://postgres:rebot@substrate:5432/postgres"
 conn = psycopg.connect(DSN)
@@ -20,7 +20,7 @@ conn = psycopg.connect(DSN)
 table = conn.execute("SELECT config_doc FROM world.arm_config WHERE arm_id='b601'").fetchone()[0]
 if isinstance(table, str):
     table = json.loads(table)
-py = rebot_ik.default_config()
+py = b601_ik.default_config()
 
 
 def check(label, a, b):
@@ -40,9 +40,9 @@ for key in table:
     ok &= check("python covers table[%s]" % key, key in py, True)
 
 # apply_config must be a no-op on the seed (defaults already equal the table).
-before = rebot_ik.default_config()
-rebot_ik.apply_config(table)
-ok &= check("apply_config no-op on seed", before, rebot_ik.default_config())
+before = b601_ik.default_config()
+b601_ik.apply_config(table)
+ok &= check("apply_config no-op on seed", before, b601_ik.default_config())
 
 # Required-config guarantee: an empty/missing config must raise, not fall back.
 try:

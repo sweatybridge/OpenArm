@@ -7,7 +7,7 @@
  *
  * The heavy parts are split out:
  *
- *   * `arm-model.js` holds the chain, FK/IK and the reach-band search;
+ *   * `b601-model.js` holds the chain, FK/IK and the reach-band search;
  *   * `geometry.js` holds the pinhole/Brown-Conrady projection and ray math;
  *   * this module loads the config, drives the camera pose, and paints the band.
  *
@@ -35,7 +35,7 @@
   const G = (typeof window !== "undefined" && window.ReachGeometry)
     || (typeof require === "function" ? require("./geometry.js") : null);
   const A = (typeof window !== "undefined" && window.ReachArm)
-    || (typeof require === "function" ? require("./arm-model.js") : null);
+    || (typeof require === "function" ? require("./b601-model.js") : null);
   if (!G || !A) throw new Error("reach geometry/arm modules are not loaded");
   const matMul = G.matMul;
   const matVec = G.matVec;
@@ -1103,7 +1103,7 @@
   }
 
   // Node sees the geometry without a DOM: the same code that runs in the page
-  // can be checked against `rebot_ik.py` in the test harness.
+  // can be checked against `b601_ik.py` in the test harness.
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
       computeReachBand: computeReachBand,

@@ -61,7 +61,7 @@ import base_marker  # noqa: E402
 import calib  # noqa: E402
 import extrinsics as ex  # noqa: E402
 import mediamtx  # noqa: E402
-import rebot_ik  # noqa: E402
+import b601_ik  # noqa: E402
 import witness  # noqa: E402
 
 
@@ -326,7 +326,7 @@ def command_check(args):
     residual_px = []
     print("pose  capture                       residual")
     for index, observation in enumerate(observations, start=1):
-        T = rebot_ik.forward(np.asarray(observation.q, dtype=float))
+        T = b601_ik.forward(np.asarray(observation.q, dtype=float))
         point = T[:3, :3] @ np.asarray(rig.tip_offset, dtype=float) + T[:3, 3]
         seen = ex.pixel(point, K, dist, T_cam_base)
         if seen is None:

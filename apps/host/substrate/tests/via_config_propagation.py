@@ -4,7 +4,7 @@ call-time-resolved defaults, and that Rust refuses a non-integer sample count.""
 import sys, json
 sys.path.insert(0, "/app/app")
 import psycopg
-import rebot_ik
+import b601_ik
 import traj
 
 DSN = "postgresql://postgres:rebot@substrate:5432/postgres"
@@ -18,7 +18,7 @@ cfg["motion"]["default_hz"] = 40.0
 cfg["motion"]["corner_radius_rad"] = 0.07
 cfg["motion"]["chain_line_samples"] = 30.0
 cfg["motion"]["chain_fillet_samples"] = 12.0
-rebot_ik.apply_config(cfg)
+b601_ik.apply_config(cfg)
 assert traj.DEFAULT_HZ == 40.0, traj.DEFAULT_HZ
 assert traj.CORNER_RADIUS_RAD == 0.07, traj.CORNER_RADIUS_RAD
 assert traj.CHAIN_LINE_SAMPLES == 30 and isinstance(traj.CHAIN_LINE_SAMPLES, int)

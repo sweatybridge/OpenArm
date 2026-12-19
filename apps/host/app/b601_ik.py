@@ -471,7 +471,7 @@ def translation_target(current_pose, delta_xyz, keep_orientation=True):
 
 
 # --------------------------------------------------------------------------- #
-# Canonical arm config (world.arm_config). rebot_ik is the single Python source
+# Canonical arm config (world.arm_config). b601_ik is the single Python source
 # for the physical-model constants; the table is the system of record in PG mode.
 # `motion` tuning lives in traj/sweep and is a separate consolidation group.
 # --------------------------------------------------------------------------- #

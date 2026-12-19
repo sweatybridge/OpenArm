@@ -276,7 +276,7 @@ never rushed.
 term, so a loaded joint rests `tau_g / kp` away from what it was told. This arm
 settles as `held = command - sag` -- a sign that comes from j2's axis, not from
 intuition, and was measured rather than assumed: commanding `target - sag` moved
-every pose by another |sag|. `rebot_ik.gravity_torques` -- the URDF model the
+every pose by another |sag|. `b601_ik.gravity_torques` -- the URDF model the
 planner already uses -- predicts the sag to within about 20%, and correctly
 predicts none on j1 (vertical axis: that residual is friction). So `/move` asks
 for `aim()`, the fixed point of `command = target + sag`, and the arm holds the
@@ -752,7 +752,7 @@ move. `--unpark-j3 0` disables it; the leg is mirrored at the end of the plan.
 
 The **Reach** chip paints a translucent band over the preview: the part of the
 table a tap can actually be planned in. Everything except a few numbers is done
-in the page -- `web/arm-model.js` holds the same six-joint chain as `rebot_ik.py`
+in the page -- `web/b601-model.js` holds the same six-joint chain as `b601_ik.py`
 and runs a damped-least-squares IK to find the inner and outer radial limits of a
 tool-down pose; `web/geometry.js` projects the annulus through the pinhole camera,
 and `web/reach.js` orchestrates the overlay.
@@ -1196,7 +1196,7 @@ browser harness), streaming, and the arm actually moving. Those stay in
 | `height.js` | tap-and-drag height gesture and the camera-row badge |
 | `ekf.js` | optional 15-state camera pose/bias EKF, enabled with `?filter=ekf`; default is tag-only |
 | `geometry.js` | shared matrices, camera model, projection, undistortion, ray/plane, quarter-turn mapping |
-| `arm-model.js` | the six-joint chain, FK/IK, and the reach-band search |
+| `b601-model.js` | the six-joint chain, FK/IK, and the reach-band search |
 | `api.js` | token-aware GET/POST helpers with JSON/plain-text error parsing |
 | `stream.js` | SSE frame parser for the agent's streamed reasoning/content/tool turn |
 | `video.js` | letterboxed client <-> camera pixels and frame capture |

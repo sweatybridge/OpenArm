@@ -2,7 +2,7 @@
 by the capture server and the isolated workflow activity.
 
 All functions here are pure functions of frames, joints, and camera/rig
-calibration (OpenCV + numpy + rebot_ik), so they run identically in capture,
+calibration (OpenCV + numpy + b601_ik), so they run identically in capture,
 workflow activities, and offline tests without importing aiohttp or Pinocchio.
 """
 from __future__ import annotations
@@ -11,7 +11,7 @@ import numpy as np
 
 import auto_calibrate
 import calib as calib_mod
-import rebot_ik
+import b601_ik
 
 
 # The B601 green gripper housing sits along the link6 -> gripper_end segment
@@ -41,7 +41,7 @@ def _project_point(p3, K, dist, T_base_cam):
 
 def _arm_joint_pixels(q6, K, dist, T_base_cam):
     """Projected pixels for joints j1..j6, collar center, and gripper_end."""
-    tool_T, frames = rebot_ik.forward(np.asarray(q6, dtype=float).reshape(6), with_frames=True)
+    tool_T, frames = b601_ik.forward(np.asarray(q6, dtype=float).reshape(6), with_frames=True)
     pts3d = [p for p, _z in frames]  # j1..j6 origins in base frame
     ee3d = tool_T[:3, 3]
     j6_3d = pts3d[5]
@@ -911,8 +911,8 @@ def measure_object(
                 if elongated else radial_yaw_deg
             )
             max_jaw_mm = (
-                (rebot_ik.GRIPPER["motor7_open"] - rebot_ik.GRIPPER["motor7_closed"])
-                / rebot_ik.GRIPPER["rad_per_mm"]
+                (b601_ik.GRIPPER["motor7_open"] - b601_ik.GRIPPER["motor7_closed"])
+                / b601_ik.GRIPPER["rad_per_mm"]
             )
             exceeds = False if parallax_corrected else bool(minor_mm > max_jaw_mm)
             # Target slightly tighter than measured minor width so compliance grips firmly;
@@ -1292,8 +1292,8 @@ def measure_object_height_dual(
     grasp_tip = [round(cx3, 4), round(cy3, 4), round(float(plane_z) + grasp_h_m, 4)]
 
     max_jaw_mm = (
-        (rebot_ik.GRIPPER["motor7_open"] - rebot_ik.GRIPPER["motor7_closed"])
-        / rebot_ik.GRIPPER["rad_per_mm"]
+        (b601_ik.GRIPPER["motor7_open"] - b601_ik.GRIPPER["motor7_closed"])
+        / b601_ik.GRIPPER["rad_per_mm"]
     )
     suggested_close = round(max(0.0, min(max_jaw_mm, minor_mm - 8.0)), 1)
     centroid_3d = [round(cx3, 4), round(cy3, 4), round(cz3, 4)]

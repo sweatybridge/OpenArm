@@ -1,5 +1,5 @@
 -- Gravity dynamics + collision checking, validated against the pure-numpy
--- reference (rebot_ik.gravity_torques / sweep.path_safe) at q=[0.2,0.3,0.4,0.2,0.1,0].
+-- reference (b601_ik.gravity_torques / sweep.path_safe) at q=[0.2,0.3,0.4,0.2,0.1,0].
 -- Prereq: /tmp/rebot.urdf present (see kinematics_tests.sql).
 DO $$
 DECLARE

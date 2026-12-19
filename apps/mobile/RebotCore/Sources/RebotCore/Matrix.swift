@@ -60,7 +60,7 @@ public enum M3 {
         ]
     }
 
-    /// Axis-angle of `target @ current^T`, the same residual rebot_ik uses.
+    /// Axis-angle of `target @ current^T`, the same residual b601_ik uses.
     public static func rotationError(current: Mat3, target: Mat3) -> Vec3 {
         let error = mul(target, transpose(current))
         let cosine = max(-1, min(1, (error[0][0] + error[1][1] + error[2][2] - 1) / 2))

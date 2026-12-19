@@ -4,7 +4,7 @@
 
 The tip-only fit asks one point of the arm where it is. This module asks the
 whole arm: the CAD visual meshes (Seeed's RS URDF, `cad/visuals.json`) are
-posed by `rebot_ik.forward` at the *predicted held* joints, rendered through
+posed by `b601_ik.forward` at the *predicted held* joints, rendered through
 the camera rig, and compared against the arm's lime covers segmented from the
 recorded frames (`auto_calibrate.green_mask`). The cover set is the meshes
 that empirically carry the arm's lime colour on this bench (COVER_MESHES,
@@ -82,7 +82,7 @@ import camera as camera_mod  # noqa: E402
 import extrinsics as ex  # noqa: E402
 import locate_target as locator  # noqa: E402
 import mediamtx  # noqa: E402
-import rebot_ik  # noqa: E402
+import b601_ik  # noqa: E402
 import sweep  # noqa: E402
 import sweep_video  # noqa: E402
 
@@ -98,7 +98,7 @@ class IdentifyError(Exception):
 # CAD: the visual meshes, posed by the same chain the planner uses
 # --------------------------------------------------------------------------- #
 
-# rebot_ik.forward(with_links=True) returns link1..link6 then gripper_end.
+# b601_ik.forward(with_links=True) returns link1..link6 then gripper_end.
 LINK_FRAME = {"link1": 0, "link2": 1, "link3": 2, "link4": 3,
               "link5": 4, "link6": 5, "gripper_end": 6}
 
@@ -164,7 +164,7 @@ class CadModel:
         self.cover_tris = sum(len(p.verts) for p in self.cover_parts)
 
     def link_frames(self, q):
-        _tool, links = rebot_ik.forward(np.asarray(q, float).reshape(6), with_links=True)
+        _tool, links = b601_ik.forward(np.asarray(q, float).reshape(6), with_links=True)
         return links
 
 
@@ -343,7 +343,7 @@ def rig_from_theta(theta, T_prior):
 
 def sag_from_theta(theta, q, kp):
     """The climbed sag: g * tau_g/kp + b, clipped exactly like sweep.gravity_sag."""
-    tau = rebot_ik.gravity_torques(np.asarray(q, float).reshape(6))
+    tau = b601_ik.gravity_torques(np.asarray(q, float).reshape(6))
     sag = theta[6:12] * tau / np.asarray(kp, float) + theta[12:18]
     return np.clip(sag, -sweep.SAG_LIMIT_RAD, sweep.SAG_LIMIT_RAD)
 
@@ -466,7 +466,7 @@ class Objective:
 
 def identifiability(holds, kp):
     """Which sag directions this corpus can teach: torque span per joint."""
-    taus = np.array([rebot_ik.gravity_torques(h.q_cmd) for h in holds])
+    taus = np.array([b601_ik.gravity_torques(h.q_cmd) for h in holds])
     span = taus.max(axis=0) - taus.min(axis=0) if len(taus) else np.zeros(6)
     frozen = []
     for j in range(6):
@@ -491,7 +491,7 @@ def telemetry_sag_gains(holds, kp):
     for j in range(6):
         samples = []
         for h in holds:
-            model_sag = rebot_ik.gravity_torques(h.q_cmd)[j] / kp[j]
+            model_sag = b601_ik.gravity_torques(h.q_cmd)[j] / kp[j]
             if abs(model_sag) < 0.005:
                 continue
             measured = float(h.q_cmd[j] - h.q_meas[j])

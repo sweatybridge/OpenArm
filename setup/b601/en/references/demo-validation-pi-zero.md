@@ -156,10 +156,10 @@ The Pi cannot do IK in a control loop: one damped-least-squares solve costs ~1.3
 | Stage | Where | Tool | Job |
 |---|---|---|---|
 | 1. Snapshot | edge | `rebot-edge dump` | Read `0x7019` from every motor, print JSON. Read-only, no torque. |
-| 2. Plan | host | `host/app/plan_with_pinocchio.py` + `host/app/rebot_ik.py` | FK at the current pose, build the cartesian path, solve IK per waypoint, write a joint-space trajectory with gravity feedforward |
+| 2. Plan | host | `host/app/plan_with_pinocchio.py` + `host/app/b601_ik.py` | FK at the current pose, build the cartesian path, solve IK per waypoint, write a joint-space trajectory with gravity feedforward |
 | 3. Play | edge | `rebot-edge` | Stream the waypoints at `control_hz`. No IK, no numpy needed. |
 
-Kinematics come from Seeed's URDF (`ReBot_Arm_RS.urdf`), transcribed into `host/app/rebot_ik.py`. Six revolute joints with a **non-spherical wrist** — the last three axes are 104 mm and 60 mm apart — so there is no closed form; it is numeric.
+Kinematics come from Seeed's URDF (`ReBot_Arm_RS.urdf`), transcribed into `host/app/b601_ik.py`. Six revolute joints with a **non-spherical wrist** — the last three axes are 104 mm and 60 mm apart — so there is no closed form; it is numeric.
 
 ### Control-loop budget on this board
 
@@ -188,7 +188,7 @@ A second run at **20 cm** (same profile, 180.9 mm measured of 199.5 mm planned) 
 
 So the shortfall sits around 18-25 mm for 10-25 cm moves and grows only slowly as the arm extends, i.e. it is dominated by wrist compliance rather than a scale error. Accuracy therefore improves in percentage terms with amplitude: 21 % short at 10 cm, 9 % at 20 cm, 10 % at 25 cm (with the extra reach offsetting the gain).
 
-Gravity feedforward was modelled (`gravity_torques` in `host/app/rebot_ik.py`, validated against `dU/dq` to 3.5e-9 Nm). Comparing the model against the droop the arm shows at the top of the lift, with the kp that was actually in effect:
+Gravity feedforward was modelled (`gravity_torques` in `host/app/b601_ik.py`, validated against `dU/dq` to 3.5e-9 Nm). Comparing the model against the droop the arm shows at the top of the lift, with the kp that was actually in effect:
 
 | joint | kp in effect | droop | implied load | URDF model | ratio |
 |---|---|---|---|---|---|
@@ -240,6 +240,6 @@ The tool moves by pure translation (orientation is held constant), so **any sing
 
 ## Known limits
 
-- **Cartesian motion is planned offline.** `apps/host/app/plan_with_pinocchio.py` (with `app/rebot_ik.py`) runs on a workstation; the Pi only replays joint waypoints. Accuracy at the tool is limited by joint compliance (21 mm of a 100 mm lift at kp 30-45), not by the planner.
-- **Gravity compensation is offline feedforward, not a vendor feature.** The model is numerically validated (`gravity_torques` in `host/app/rebot_ik.py`) and the planner bakes it into every waypoint; measured, it removes ~65 % of the static droop with the per-joint motor models (RS-06 on joints 1-3, RS-00 on 4-6) and a scale fitted from measured droop at the pose in question. The remainder is joint friction. The vendor `reBotArm_control_py` path has its own compensation but needs motorbridge, which does not run on this board.
+- **Cartesian motion is planned offline.** `apps/host/app/plan_with_pinocchio.py` (with `app/b601_ik.py`) runs on a workstation; the Pi only replays joint waypoints. Accuracy at the tool is limited by joint compliance (21 mm of a 100 mm lift at kp 30-45), not by the planner.
+- **Gravity compensation is offline feedforward, not a vendor feature.** The model is numerically validated (`gravity_torques` in `host/app/b601_ik.py`) and the planner bakes it into every waypoint; measured, it removes ~65 % of the static droop with the per-joint motor models (RS-06 on joints 1-3, RS-00 on 4-6) and a scale fitted from measured droop at the pose in question. The remainder is joint friction. The vendor `reBotArm_control_py` path has its own compensation but needs motorbridge, which does not run on this board.
 - **`write_id()` in Seeed's `RobStride_Control` SDK is broken**: it calls `CommunicationType.SET_CAN_ID`, which does not exist (the constant is `SET_DEVICE_ID = 7`). Irrelevant once IDs are set, but do not trust that method.

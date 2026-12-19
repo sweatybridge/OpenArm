@@ -24,13 +24,13 @@ import os
 
 import numpy as np
 
-import rebot_ik  # single source for the motion tuning (world.arm_config)
+import b601_ik  # single source for the motion tuning (world.arm_config)
 
 FORMAT = "rebot-joint-trajectory"
 VERSION = 1
 IDS = [1, 2, 3, 4, 5, 6, 7]
-MAX_JOINT_STEP = rebot_ik.MOTION["max_joint_step"]   # rad, between consecutive waypoints
-LIMIT_TOL = rebot_ik.MOTION["limit_tol"]             # rad, encoders read a few mrad past a stop at rest
+MAX_JOINT_STEP = b601_ik.MOTION["max_joint_step"]   # rad, between consecutive waypoints
+LIMIT_TOL = b601_ik.MOTION["limit_tol"]             # rad, encoders read a few mrad past a stop at rest
 MIT_POSITION_LIMIT = 4.0 * math.pi
 MIN_HZ, MAX_HZ = 5.0, 200.0
 # Per-motor feedforward torque and velocity ceilings: tighter of ReBot_Arm_RS.urdf
@@ -66,8 +66,8 @@ def friction_ff(v, scale=0.0):
 # 0.0048 rad (edge-b601 README's rate table) -- finer ticks than 30 Hz at no
 # timing cost. The player is timestamp-driven and accepts 5..200 Hz, so a file
 # planned at another rate still plays; this is only the default.
-# Single source: rebot_ik.MOTION (world.arm_config motion group).
-DEFAULT_HZ = rebot_ik.MOTION["default_hz"]
+# Single source: b601_ik.MOTION (world.arm_config motion group).
+DEFAULT_HZ = b601_ik.MOTION["default_hz"]
 
 # Velocity ramp at each end of a leg, seconds. The profile is an S-ramp
 # trapezoid: velocity rises as a smoothstep into a constant-velocity cruise,
@@ -81,8 +81,8 @@ DEFAULT_HZ = rebot_ik.MOTION["default_hz"]
 # stick-slip segments. The S-ramp leaves rest quadratically (a hair slower
 # than linear at the very start) but crosses the breakaway band in well under
 # the 0.2 s stall budget; 0.15 s keeps the whole ramp short.
-# Single source: rebot_ik.MOTION (world.arm_config motion group).
-RAMP_S = rebot_ik.MOTION["ramp_s"]
+# Single source: b601_ik.MOTION (world.arm_config motion group).
+RAMP_S = b601_ik.MOTION["ramp_s"]
 
 
 def _ramp_ratio(duration, ramp):
@@ -309,11 +309,11 @@ def joint_sequence(poses, seconds, hold_s=0.4, control_hz=None, limits=None, lab
 # stays within radius/2 of the knot -- a few mm at the tip for typical turns,
 # below the arm's ~23 mm repeatability -- and at the 0.5 rad/s cruise cap the
 # centripetal budget s^2/r is a few rad/s^2 spread over ticks, not a spike.
-# Single source: rebot_ik.MOTION (world.arm_config motion group); the sample
+# Single source: b601_ik.MOTION (world.arm_config motion group); the sample
 # counts are ints here (range densities), floats in the config doc.
-CORNER_RADIUS_RAD = rebot_ik.MOTION["corner_radius_rad"]
-CHAIN_LINE_SAMPLES = int(rebot_ik.MOTION["chain_line_samples"])    # per straight portion: the path_safe gate's density
-CHAIN_FILLET_SAMPLES = int(rebot_ik.MOTION["chain_fillet_samples"])
+CORNER_RADIUS_RAD = b601_ik.MOTION["corner_radius_rad"]
+CHAIN_LINE_SAMPLES = int(b601_ik.MOTION["chain_line_samples"])    # per straight portion: the path_safe gate's density
+CHAIN_FILLET_SAMPLES = int(b601_ik.MOTION["chain_fillet_samples"])
 
 
 def _chain_knots(poses):

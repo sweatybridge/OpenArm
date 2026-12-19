@@ -1,11 +1,11 @@
-"""FK parity: rebot_ik.forward (numpy) vs rebot_fk_tip + rebot_joint_points (Rust).
+"""FK parity: b601_ik.forward (numpy) vs rebot_fk_tip + rebot_joint_points (Rust).
 The /fk gateway endpoint switches to the substrate in PG mode; both must agree.
-Run in the planner container (has rebot_ik + psycopg)."""
+Run in the planner container (has b601_ik + psycopg)."""
 import sys, json
 sys.path.insert(0, "/app/app")
 import numpy as np
 import psycopg
-import rebot_ik
+import b601_ik
 
 URDF = open("/app/app/cad/ReBot_Arm_RS.urdf").read()
 DSN = "postgresql://postgres:rebot@substrate:5432/postgres"
@@ -16,7 +16,7 @@ qs = [[0.0, 0.5, 0.8, 0.0, 0.3, 0.0], [0.3, 0.6, 0.8, 0.2, 0.5, 0.3],
       [-0.5, 0.7, 0.6, -0.3, 0.5, -0.5], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]
 worst_tip = worst_pts = 0.0
 for q in qs:
-    tool, links = rebot_ik.forward(np.asarray(q, dtype=float), with_links=True)
+    tool, links = b601_ik.forward(np.asarray(q, dtype=float), with_links=True)
     tip_py = np.asarray(tool[:3, 3], dtype=float)
     pts_py = np.asarray([f[:3, 3] for f in links], dtype=float)
     tip_rs = np.asarray(conn.execute("SELECT rebot_fk_tip(%s,%s)", (URDF, q)).fetchone()[0])

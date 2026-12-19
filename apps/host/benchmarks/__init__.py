@@ -3,7 +3,7 @@
 """X-Harness benchmark adoption package for reBot B601-RS.
 
 Provides:
-  - Stage 1: CPU `mock` suite + `maniskill` 3D motion-primitive contract & `rebot_ik` planner
+  - Stage 1: CPU `mock` suite + `maniskill` 3D motion-primitive contract & `b601_ik` planner
   - Stage 2: `simpler` (WidowX 6-DOF) & `robocasa` (37 fixed-base kitchen) preflight/adapters
   - Stage 3: `rebot_b601` 15 kitchen mess scenarios, `.npz` offline replay, and gated live client
 
@@ -54,7 +54,7 @@ def register_with_xharness() -> bool:
         name="rebot_b601",
         display_name="reBot B601-RS Kitchen (15 messes)",
         robot="reBot B601-RS (6+1 DOF fixed base)",
-        engine="rebot_ik (numpy)",
+        engine="b601_ik (numpy)",
         cameras=("hood", "under_cabinet", "wrist"),
         depth="none",
         controls=("move", "pick", "place", "push", "wipe", "pick_tool", "return_tool", "gripper", "hold", "done", "abort"),

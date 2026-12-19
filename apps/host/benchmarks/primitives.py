@@ -4,7 +4,7 @@
 
 Bridges X-Harness's ManiSkill3 / SimplerEnv / RoboCasa365 / Kitchen primitive
 actions (`move`, `pick`, `place`, `push`, `wipe`, `gripper`) onto the pure-numpy
-reBot B601-RS kinematic model (`apps/host/app/rebot_ik.py`) and produces
+reBot B601-RS kinematic model (`apps/host/app/b601_ik.py`) and produces
 `rebot-joint-trajectory` JSON waypoints with Pinocchio/URDF gravity feedforward
 torques (`tau`), validated against `rebot-edge` safety limits.
 """
@@ -29,12 +29,12 @@ from .contract import (
 )
 from .safety import validate_joint_chunk
 
-# Ensure apps/host/app is importable for rebot_ik
+# Ensure apps/host/app is importable for b601_ik
 _APP_DIR = Path(__file__).resolve().parent.parent / "app"
 if str(_APP_DIR) not in sys.path:
     sys.path.insert(0, str(_APP_DIR))
 
-import rebot_ik  # noqa: E402
+import b601_ik  # noqa: E402
 
 # Comfortable mid-workspace seed pose within URDF limits (motors 1..6)
 DEFAULT_HOME_Q = np.array([0.0, 0.9, 1.35, 0.0, -0.6, 0.0], dtype=float)
@@ -72,15 +72,15 @@ def _interpolate_waypoints(
 
 
 class B601PrimitivePlanner:
-    """Pure-numpy 3D primitive planner for reBot B601-RS using `rebot_ik`."""
+    """Pure-numpy 3D primitive planner for reBot B601-RS using `b601_ik`."""
 
     def __init__(self, *, rate_hz: float = 30.0, inverted: bool = False) -> None:
         self.rate_hz = float(rate_hz)
         self.inverted = bool(inverted)
-        self.limits = np.asarray(rebot_ik.LIMITS, dtype=float)
+        self.limits = np.asarray(b601_ik.LIMITS, dtype=float)
 
     def forward_xyz(self, q_arm: Sequence[float]) -> Tuple[float, float, float]:
-        T = rebot_ik.forward(np.asarray(q_arm, dtype=float))
+        T = b601_ik.forward(np.asarray(q_arm, dtype=float))
         pos = T[:3, 3]
         return (float(pos[0]), float(pos[1]), float(pos[2]))
 
@@ -92,15 +92,15 @@ class B601PrimitivePlanner:
         rot: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, float]:
         """Solve 6-DOF IK for target xyz; returns (q_arm[6], position_error_m)."""
-        target = rebot_ik.pose(np.asarray(xyz, dtype=float), rot)
+        target = b601_ik.pose(np.asarray(xyz, dtype=float), rot)
         q_seed = np.asarray(seed_q, dtype=float)
         # Try from current seed first, then fallback to home seed for better convergence
         best_q = None
         best_err = float("inf")
         for candidate_seed in (q_seed, DEFAULT_HOME_Q):
-            res = rebot_ik.ik(target, candidate_seed, rot_weight=0.0 if rot is None else 0.5)
+            res = b601_ik.ik(target, candidate_seed, rot_weight=0.0 if rot is None else 0.5)
             q_sol = np.asarray(res[0] if isinstance(res, tuple) else res, dtype=float)
-            pos = np.asarray(rebot_ik.forward(q_sol)[:3, 3], dtype=float)
+            pos = np.asarray(b601_ik.forward(q_sol)[:3, 3], dtype=float)
             err = float(np.linalg.norm(pos - np.asarray(xyz, dtype=float)))
             if err < best_err:
                 best_err = err
@@ -158,7 +158,7 @@ class B601PrimitivePlanner:
         dt = 1.0 / self.rate_hz
         for i in range(arr.shape[0]):
             q_arm = arr[i, :6]
-            tau_arm = rebot_ik.gravity_torques(q_arm, gravity=g_scalar, include_fingers=True)
+            tau_arm = b601_ik.gravity_torques(q_arm, gravity=g_scalar, include_fingers=True)
             tau7 = [round(float(x), 4) for x in tau_arm] + [0.0]
             frames.append({
                 "t": round(i * dt, 4),

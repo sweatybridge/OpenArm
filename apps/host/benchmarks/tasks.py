@@ -383,7 +383,7 @@ ADOPTION_SUITES: Dict[str, Dict[str, object]] = {
         "stage": 3,
         "display_name": "reBot B601 Kitchen (15 messes + replay)",
         "robot": "reBot B601-RS (6+1 DOF)",
-        "engine": "rebot_ik (numpy) / .npz replay / live HTTP",
+        "engine": "b601_ik (numpy) / .npz replay / live HTTP",
         "tasks": len(KITCHEN_TASKS),
         "needs_vla": False,
         "status": "Verified (CPU + Replay + Gated Live)",

@@ -33,7 +33,7 @@ class InfrastructureError(Exception):
     """
 
 
-# B601-RS shared operating envelope (from manuals/README.md and rebot_ik.py)
+# B601-RS shared operating envelope (from manuals/README.md and b601_ik.py)
 WORKING_RADIUS_M = 0.600
 MAX_REACH_M = 0.750          # host planner default gate (--max-reach 0.75)
 HARD_REACH_M = 0.7547        # Seeed spec max kinematic reach

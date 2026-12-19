@@ -63,7 +63,7 @@ sys.path.insert(0, str(HERE))
 
 import numpy as np  # noqa: E402
 
-import rebot_ik  # noqa: E402
+import b601_ik  # noqa: E402
 import multi_arm  # noqa: E402
 import so101_ik  # noqa: E402
 import sweep  # noqa: E402
@@ -90,7 +90,7 @@ class _GatewayOptions:
     slide_s: float = 1.5
     grasp_q: float = 2.0
     close_width_mm: float | None = None
-    open_q: float = field(default_factory=lambda: rebot_ik.GRIPPER["motor7_open"])
+    open_q: float = field(default_factory=lambda: b601_ik.GRIPPER["motor7_open"])
     grasp_s: float = 1.2
     hold_s: float = 0.6
     lift: float = 0.10
@@ -167,7 +167,7 @@ def pg_mirror():
         from pg_evidence import PgEvidenceMirror
         _pg_mirror = PgEvidenceMirror(SubstrateStore(PG_DSN), workspace_id=PG_WORKSPACE)
         # The table is the system of record for the physical-model constants: load
-        # world.arm_config and apply it to rebot_ik (single Python source). The seed
+        # world.arm_config and apply it to b601_ik (single Python source). The seed
         # is bit-identical to the defaults, so this is a no-op until the table changes.
         import arm_config
         arm_config.load_config(dsn=PG_DSN, arm_id=PG_ARM)
@@ -457,7 +457,7 @@ def fk_one(body):
                 return res
         except Exception:  # noqa: BLE001
             pass  # substrate unavailable -> the numpy FK below
-    tool, links = rebot_ik.forward(np.asarray(values[:6], dtype=float), with_links=True)
+    tool, links = b601_ik.forward(np.asarray(values[:6], dtype=float), with_links=True)
     return {
         "ok": True,
         "tip_m": [float(v) for v in tool[:3, 3]],
@@ -801,7 +801,7 @@ def move_one(body):
     # clamped -- a large excursion is a fault symptom, and validate must refuse it
     # rather than silently ramp the arm back from an abnormal pose. The task path
     # clamps its start the same way (plan_to_target).
-    lower, upper = rebot_ik.LIMITS[:, 0], rebot_ik.LIMITS[:, 1]
+    lower, upper = b601_ik.LIMITS[:, 0], b601_ik.LIMITS[:, 1]
     excursion = float(np.max(np.maximum(lower - q_from[:6], q_from[:6] - upper)))
     if 0.0 < excursion <= 0.02:
         logging.info("start pose sagged %.1f mrad past a limit: clamped to the envelope",
@@ -895,7 +895,7 @@ def move_one(body):
         # active rig and these gains; zeros otherwise. aim() clips the total.
         extra = sweep.active_sag_extra(target, kp_spec, calib_dir)
         command = sweep.aim(target, kp, extra_sag=extra)
-        clipped = np.clip(command, rebot_ik.LIMITS[:, 0], rebot_ik.LIMITS[:, 1])
+        clipped = np.clip(command, b601_ik.LIMITS[:, 0], b601_ik.LIMITS[:, 1])
         if not np.allclose(clipped, command, atol=1e-9):
             logging.warning("pose %d is at a joint limit: %.0f mrad of sag cannot be "
                             "compensated", index + 1,
@@ -926,7 +926,7 @@ def move_one(body):
     # pose is the only window in which that pose physically exists -- the
     # calibration sweep picks its frames out of exactly those windows.
     hold = max(0.0, min(30.0, float(body.get("hold") or 0.0)))
-    limits = [[float(lo), float(hi)] for lo, hi in rebot_ik.LIMITS] + [[-0.1, 5.0]]
+    limits = [[float(lo), float(hi)] for lo, hi in b601_ik.LIMITS] + [[-0.1, 5.0]]
     points = [np.append(pose, gripper) for pose in chain]
     try:
         if len(targets) == 1:

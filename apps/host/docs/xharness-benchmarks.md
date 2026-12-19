@@ -9,7 +9,7 @@ for the fixed-base 6+1 DOF **reBot B601-RS** arm in three stages.
 | Stage | Suite | Tasks | VLA required? | Status | Purpose |
 |---|---|---|---|---|---|
 | **1** | `mock` | 3 | No | Verified (CPU) | Pure-NumPy smoke test (`pick_cube`, `push_to_goal`, `button_unmask_swap`) for Offline and Semi-online loops |
-| **1** | `maniskill` | 14 | No | Adapter ready (external sim) | 3D motion primitives only (`move`, `pick`, `place`, `push`, `gripper`) bridged to `rebot_ik` |
+| **1** | `maniskill` | 14 | No | Adapter ready (external sim) | 3D motion primitives only (`move`, `pick`, `place`, `push`, `gripper`) bridged to `b601_ik` |
 | **2** | `simpler` | 4 (Bridge/WidowX) | Yes | Adapter ready (external sim + policy) | Fixed-base 6-DOF WidowX sink/tabletop visual-matching tasks |
 | **2** | `robocasa` | 37 (fixed-base) | Yes | Adapter ready (external sim + policy) | Kitchen manipulation tasks matching `manuals/` |
 | **3** | `rebot_b601` | 15 kitchen messes | No | Verified (CPU + Replay + Gated Live) | All 15 mess-cleaning scenarios from `manuals/` (Layouts A, B, C; tools T1–T8), `.npz` offline replay, and gated live HTTP client |
@@ -50,7 +50,7 @@ python3 -m unittest apps/host/tests/test_xharness_benchmarks.py -v
 
 - **Dry run by default:** `RebotLiveEpisode` plans and validates trajectories without sending hardware motion unless `execute_motion=True` **and** the operator types `START` or `EXECUTE`.
 - **Localhost-only bridge:** `assert_localhost_url` refuses any non-loopback hardware bridge endpoint.
-- **Whole-chunk validation:** `validate_joint_chunk` checks every waypoint against `rebot_ik.LIMITS`, gripper `[0, 5]` rad, and the `0.5 rad` step cap before sending the first target; arm joints are never clipped.
+- **Whole-chunk validation:** `validate_joint_chunk` checks every waypoint against `b601_ik.LIMITS`, gripper `[0, 5]` rad, and the `0.5 rad` step cap before sending the first target; arm joints are never clipped.
 - **Workspace & Layout B heat lockout:** Enforces the 600 mm working / 750 mm reach gate, 40° rear dead wedge, force caps (5 N / 3 N glass), and Layout B's 300 mm hob exclusion ring unless `< 40 °C` and gas is locked out.
 - **Split discipline & AST audit:** Held-out `TEST_SEEDS` (`0..19`) require `--allow-test`, block `diagnostics()`, and append to a JSONL audit log. Policy code is statically audited against `AUDIT_LIMITS` (no unsafe imports or memorized literal tables).
 

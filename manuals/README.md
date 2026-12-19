@@ -179,7 +179,7 @@ footer, and the annotations give the size window and the limiting condition.
   <https://wiki.seeedstudio.com/robotics/rebot_physical_ai_course_chapter_2/>
 - Payload, repeatability, reach and power: Seeed's B601-RS specification table.
 - Chain, joint limits, gripper stroke, compliance and trajectory measurements:
-  this repository, [`apps/host/app/rebot_ik.py`](../apps/host/app/rebot_ik.py),
+  this repository, [`apps/host/app/b601_ik.py`](../apps/host/app/b601_ik.py),
   [`apps/README.md`](../apps/README.md) and
   [`setup/b601/en/references/demo-validation-pi-zero.md`](../setup/b601/en/references/demo-validation-pi-zero.md).
 - Working-envelope sampling: `manuals/_build/workspace_probe.py` and

@@ -1,8 +1,8 @@
 """Loader for `world.arm_config` — the canonical per-arm physical-model config.
 
 In PG mode (`REBOT_PG_DSN` set) the table is the system of record: `load_config()`
-reads it and applies it to `rebot_ik` (the single Python source for the physical
-model). In file mode it returns `rebot_ik.default_config()` unchanged. The seed is
+reads it and applies it to `b601_ik` (the single Python source for the physical
+model). In file mode it returns `b601_ik.default_config()` unchanged. The seed is
 bit-identical to the former hardcoded constants, so loading is a no-op until the
 table is edited; `tests/arm_config_parity.py` guards table == Python == Rust against
 drift. The `motion` tuning group (traj/sweep) is a separate consolidation phase.
@@ -12,15 +12,15 @@ from __future__ import annotations
 import json
 import os
 
-import rebot_ik
+import b601_ik
 
 
 def load_config(dsn=None, arm_id=None, apply=True):
     """Return the arm config doc; in PG mode read it from world.arm_config and
-    (by default) apply it to rebot_ik. Falls back to the defaults if no row exists."""
+    (by default) apply it to b601_ik. Falls back to the defaults if no row exists."""
     dsn = dsn if dsn is not None else os.environ.get("REBOT_PG_DSN", "")
     arm_id = arm_id or os.environ.get("REBOT_PG_ARM", "b601")
-    cfg = rebot_ik.default_config()
+    cfg = b601_ik.default_config()
     if dsn:
         import psycopg
         with psycopg.connect(dsn) as c:
@@ -32,5 +32,5 @@ def load_config(dsn=None, arm_id=None, apply=True):
                 doc = json.loads(doc)
             cfg = doc
     if apply:
-        rebot_ik.apply_config(cfg)
+        b601_ik.apply_config(cfg)
     return cfg

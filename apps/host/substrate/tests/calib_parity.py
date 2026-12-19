@@ -7,7 +7,7 @@ sys.path.insert(0, "/app/app")
 import numpy as np
 import psycopg
 import extrinsics as ex
-import rebot_ik
+import b601_ik
 
 # Force the Python solver for the reference fits (the capture env sets the DSN,
 # which would otherwise route ex.fit through the PG dispatch being tested).
@@ -33,7 +33,7 @@ qs = [[0.0, 0.4, 0.6, 0.0, 0.3, 0.0], [0.3, 0.6, 0.8, 0.2, 0.5, 0.3],
       [0.1, 1.2, 0.9, -0.2, 0.8, 0.1], [-0.4, 1.1, 1.0, 0.2, 0.7, -0.4]]
 obs = []
 for q in qs:
-    T = rebot_ik.forward(np.array(q))
+    T = b601_ik.forward(np.array(q))
     point = T[:3, :3] @ tip_true + T[:3, 3]
     uv = ex.pixel(point, K, dist, T_cam_base_true)
     assert uv is not None, "pose behind camera"

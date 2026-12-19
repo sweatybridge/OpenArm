@@ -42,7 +42,7 @@ import numpy as np  # noqa: E402
 import extrinsics  # noqa: E402
 import locate_target  # noqa: E402
 import oracle as oracle_mod  # noqa: E402
-import rebot_ik  # noqa: E402
+import b601_ik  # noqa: E402
 import trace_triage  # noqa: E402
 
 SESSION_ID = trace_triage.SESSION_ID
@@ -296,7 +296,7 @@ def geometry_problems(K, dist, T_base_cam, tip_m, rig_tip_offset, oracle_docs) -
             detected = hold.get("detected_tip_px")
             if not q or not detected:
                 continue
-            tool = rebot_ik.forward(np.asarray(q[:6], dtype=float))
+            tool = b601_ik.forward(np.asarray(q[:6], dtype=float))
             tip = tool[:3, :3] @ offset + tool[:3, 3]
             predicted = locate_target.project(K, T, tip, dist)
             if predicted is None:

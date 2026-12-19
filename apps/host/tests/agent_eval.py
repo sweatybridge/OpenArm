@@ -77,7 +77,7 @@ import base_marker  # noqa: E402
 import calib as calib_mod  # noqa: E402
 import extrinsics  # noqa: E402
 import locate_target  # noqa: E402
-import rebot_ik  # noqa: E402
+import b601_ik  # noqa: E402
 
 # --------------------------------------------------------------------------- #
 # The page's contract, repeated here
@@ -414,7 +414,7 @@ def round3(value: float) -> float:
 
 
 # --------------------------------------------------------------------------- #
-# Reach band & annotated stills (mirrors web/arm-model.js and web/live.html)
+# Reach band & annotated stills (mirrors web/b601-model.js and web/live.html)
 # --------------------------------------------------------------------------- #
 
 _REACH_SEEDS = (
@@ -431,20 +431,20 @@ _REACH_BAND_CACHE: dict[tuple[float, float, float], dict | None] = {}
 
 
 def _solve_reach_at(radius: float, flange_z: float, seed: np.ndarray):
-    target = rebot_ik.pose([radius, 0.0, flange_z], np.eye(3))
-    q, info = rebot_ik.ik(target, seed, tol_pos=1e-3, tol_rot=2e-3,
+    target = b601_ik.pose([radius, 0.0, flange_z], np.eye(3))
+    q, info = b601_ik.ik(target, seed, tol_pos=1e-3, tol_rot=2e-3,
                           max_iters=160, damping=0.02, max_step=0.15,
                           rot_weight=0.5, margin=0.0)
-    if not info.get("ok") or not rebot_ik.within_limits(q, margin=0.0):
+    if not info.get("ok") or not b601_ik.within_limits(q, margin=0.0):
         return None
-    actual = rebot_ik.forward(q)[:3, 3]
+    actual = b601_ik.forward(q)[:3, 3]
     if math.hypot(actual[0] - radius, actual[1], actual[2] - flange_z) > 0.003:
         return None
     return q
 
 
 def compute_reach_band(plane_z: float, hover_m: float, tip_m: float) -> dict | None:
-    """Tool-down reach annulus at (plane_z, hover_m, tip_m), matching arm-model.js."""
+    """Tool-down reach annulus at (plane_z, hover_m, tip_m), matching b601-model.js."""
     key = (round(float(plane_z), 4), round(float(hover_m), 4), round(float(tip_m), 4))
     if key in _REACH_BAND_CACHE:
         return _REACH_BAND_CACHE[key]
@@ -491,7 +491,7 @@ def compute_reach_band(plane_z: float, hover_m: float, tip_m: float) -> dict | N
         inner, inner_seed = r, q
         r -= step
 
-    sector = min(abs(float(rebot_ik.LIMITS[0, 0])), abs(float(rebot_ik.LIMITS[0, 1])))
+    sector = min(abs(float(b601_ik.LIMITS[0, 0])), abs(float(b601_ik.LIMITS[0, 1])))
     band = {
         "inner_m": round3(max(0.0, inner)),
         "outer_m": round3(min(outer, _MAX_REACH_M)),
@@ -1257,7 +1257,7 @@ def judge(args, case: dict, run: dict) -> list[str]:
 # Prose differs by construction between the page and the harness; the numbers
 # are the contract. `error` text is prose too -- only the ok flag is compared.
 PROSE_FIELDS = {"note", "error"}
-# Reach-band diagnostics are computed in web/arm-model.js and omitted during
+# Reach-band diagnostics are computed in web/b601-model.js and omitted during
 # deterministic trace replay so legacy bundles diff geometry only; they are
 # listed as uncovered, never diffed.
 PAGE_ONLY_FIELDS = {

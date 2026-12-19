@@ -31,12 +31,12 @@ import cv2
 import numpy as np
 
 import calib as calib_mod
-import rebot_ik
+import b601_ik
 
 # The same capsule radii the manuals' collision probe uses
 # (manuals/_build/under_cabinet_probe.py). Only used to mask the arm out of the
 # feature selection, so 5-10 mm of slack is harmless.
-LINK_RADII = rebot_ik.LINK_RADII
+LINK_RADII = b601_ik.LINK_RADII
 
 
 class WitnessError(Exception):
@@ -71,7 +71,7 @@ def arm_mask(image_size, rig, q, K, dist, padding=10):
     if rig is None or q is None:
         return mask
     try:
-        _tool_pose, frames, links = rebot_ik.forward(np.asarray(q, dtype=float).reshape(6),
+        _tool_pose, frames, links = b601_ik.forward(np.asarray(q, dtype=float).reshape(6),
                                                     with_frames=True, with_links=True)
     except (ValueError, TypeError):
         return mask
@@ -325,7 +325,7 @@ def _project_arm_outline(rig, K, dist, q=None):
     import extrinsics as ex
 
     q_vec = np.zeros(6, dtype=float) if q is None else np.asarray(q, dtype=float).reshape(-1)[:6]
-    _tool_pose, frames, links = rebot_ik.forward(q_vec, with_frames=True, with_links=True)
+    _tool_pose, frames, links = b601_ik.forward(q_vec, with_frames=True, with_links=True)
     T_cam_base = ex.invert(np.asarray(rig.T_base_cam, dtype=float))
     pts_3d = [np.asarray(p, dtype=float) for p, _z in frames]
     pts_3d.append(links[-1][:3, 3])

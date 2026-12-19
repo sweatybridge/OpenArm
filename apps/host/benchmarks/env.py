@@ -4,7 +4,7 @@
 
 Stage 1: `MockB601Episode` (pure-CPU smoke suite) + `ExternalSuiteBridge` (`maniskill`)
 Stage 2: `ExternalSuiteBridge` (`simpler` WidowX 6-DOF, `robocasa` 37 fixed-base kitchen)
-Stage 3: `RebotKitchenEpisode` (15 kitchen messes via `rebot_ik`), `RebotReplayEpisode`
+Stage 3: `RebotKitchenEpisode` (15 kitchen messes via `b601_ik`), `RebotReplayEpisode`
          (offline `.npz` replay mirroring `real_yam`), and `RebotLiveEpisode` (gated HTTP).
 """
 
@@ -245,7 +245,7 @@ class MockB601Episode(BaseEpisode):
 
 
 # ---------------------------------------------------------------------------
-# Stage 3A: reBot B601 15 Kitchen Mess Scenarios (kinematic + rebot_ik)
+# Stage 3A: reBot B601 15 Kitchen Mess Scenarios (kinematic + b601_ik)
 # ---------------------------------------------------------------------------
 class RebotKitchenEpisode(BaseEpisode):
     """Kinematic B601-RS kitchen benchmark covering all 15 manual scenarios."""

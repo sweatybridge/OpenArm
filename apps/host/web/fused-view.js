@@ -17,7 +17,7 @@
   const G = (typeof window !== "undefined" && window.ReachGeometry)
     || (typeof require === "function" ? require("./geometry.js") : null);
   const A = (typeof window !== "undefined" && window.ReachArm)
-    || (typeof require === "function" ? require("./arm-model.js") : null);
+    || (typeof require === "function" ? require("./b601-model.js") : null);
   if (!G || !A) throw new Error("reach geometry/arm modules are not loaded");
 
   // Default workbench extents in robot base frame (metres).

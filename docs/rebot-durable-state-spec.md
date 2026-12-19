@@ -86,11 +86,11 @@ one invariant this design will not trade away.
   need `df.grant_usage()`.
 - **Kinematics:** [`openrr/k`](https://github.com/openrr/k) 0.32 (Apache-2.0),
   pure-Rust FK/IK/URDF on nalgebra 0.30, wrapped as the `rebot_kinematics` pgrx
-  extension (`rebot_fk`, `rebot_ik`, `rebot_dof`). Memory-safe: bad input → SQL
+  extension (`rebot_fk`, `b601_ik`, `rebot_dof`). Memory-safe: bad input → SQL
   ERROR (pgrx catches the panic), never a backend crash. `k` itself provides FK/IK
   only; the remaining numerics are **Rust ports** in the same extension —
   `rebot_path_safe` / `rebot_joint_points` (port of `sweep.path_safe`),
-  `rebot_gravity_torques` (port of `rebot_ik.gravity_torques`), capsule self-collision
+  `rebot_gravity_torques` (port of `b601_ik.gravity_torques`), capsule self-collision
   (`rebot_self_collision_free` / `rebot_min_self_clearance` / `rebot_seg_seg_distance`),
   the traj time law (`rebot_ease_fraction` / `rebot_ease_velocity`),
   `rebot_seconds_for` / `rebot_within_limits`, projection (`rebot_project` /
@@ -162,7 +162,7 @@ only I/O shells and unsafe-native workers as processes. Of the 24 current `app/`
 | `oracle.py` | SQL/PLpgSQL — already pure (no I/O); `attribute` over `oracle_hold`, `hold_windows`/`downsample` as window functions |
 | `trace.py` | dissolves — recorder → INSERTs; `_redact` → recursive jsonb SQL function |
 | `calib.py` | SQL (fingerprint/data) |
-| `rebot_ik.py` | Rust pgrx — IK/FK/`gravity_torques` |
+| `b601_ik.py` | Rust pgrx — IK/FK/`gravity_torques` |
 | `plan_to_target.py` | Rust pgrx — the planner; largest rewrite, prototype first |
 | `plan_with_pinocchio.py` | Rust pgrx — merges into the planner |
 | `traj.py` | Rust pgrx — `build`/`validate`/`ease_fraction`/velocity |
@@ -184,7 +184,7 @@ shells; state and logic move to PG, the shell stays a thin client.
 Several scripts **split**: the geometry/math half becomes a PG function, the
 vision-detection half stays an isolated activity (`extrinsics`, `base_marker`,
 `locate_target`, `witness`, `identify`, `calibrate_extrinsics`). The pure-core modules
-(`oracle`, `traj`, `sweep`, `rebot_ik`) were already written as functions of their
+(`oracle`, `traj`, `sweep`, `b601_ik`) were already written as functions of their
 arguments, which is what makes them portable into the worker.
 
 ## 4. Schema design
@@ -1016,7 +1016,7 @@ transaction; self-checking assertions pass):
 - Joint limits are enforced (an out-of-limit seed raises a SQL ERROR, not a crash).
 
 **Gravity + collision (Rust ports of the numpy reference):**
-- `rebot_gravity_torques` matches `rebot_ik.gravity_torques` to ~1e-6 Nm at
+- `rebot_gravity_torques` matches `b601_ik.gravity_torques` to ~1e-6 Nm at
   `q=[0.2,0.3,0.4,0.2,0.1,0]` (ref `[0, 1.845377, 5.741341, 1.520166, -0.019008,
   -0.000782]`); uses the same 7-link inertial table and `g=9.80665`.
 - `rebot_joint_points` reproduces the 7 joint/tool points (tool within 1e-3 m).
@@ -1060,7 +1060,7 @@ transaction; self-checking assertions pass):
   Parity exact 1.9e-15 / noisy 1.9e-12, identical rms; `tests/calib_parity.py` incl. dispatch.
 - `/fk` display: `planner_server.fk_one` → `rebot_fk_tip` + `rebot_joint_points`. Parity
   2.2e-16 (7 points), `tests/fk_parity.py`.
-- The Pinocchio `solve_ik` path is retired from the live motion path; residual `rebot_ik`
+- The Pinocchio `solve_ik` path is retired from the live motion path; residual `b601_ik`
   (pure-numpy) calls are perception rendering, the oracle predicted-tip overlay, fit
   diagnostics, joint-limit constants, and file-mode fallbacks. Each switch keeps a Python
   fallback that re-validates (a substrate refusal still propagates). Full offline selftest
@@ -1068,12 +1068,12 @@ transaction; self-checking assertions pass):
   `/move` + oracle live executions need a powered arm + bench go-ahead (dry plans only here).
 
 **Canonical arm config (`world.arm_config`, `0014`, validated):** the per-arm physical-model
-constants formerly hardcoded and duplicated 2–3× across `rebot_ik`/`sweep`/`witness`/
+constants formerly hardcoded and duplicated 2–3× across `b601_ik`/`sweep`/`witness`/
 `plan_to_target`/`plan_with_pinocchio` and the Rust cores now have one table-backed source
 (`arm_id` + `config_doc` jsonb: gravity/limits/link_inertials/link_radii/tool/gripper/
 collision/motion). The seed is bit-identical to the former constants (compute unchanged);
 `link_inertials` is the simplified gravity model, deliberately not URDF-derived (~2e-3 Nm
-vs raw RNEA). Python: `rebot_ik` is the single source (`sweep.RADII`/`witness.LINK_RADII`/planner
+vs raw RNEA). Python: `b601_ik` is the single source (`sweep.RADII`/`witness.LINK_RADII`/planner
 `MOTOR7_*` and the `traj`/`sweep` motion tuning alias it; default-arg functions resolve
 at call time so table edits propagate); `arm_config.load_config()` reads the table in PG
 mode at startup, defaults in file mode. Rust (option B, config REQUIRED): the cores stay
@@ -1090,7 +1090,7 @@ gravity/collision SQL test + SQL suites pass. The remaining gate groups are now 
 too (same required-config pattern): calibration fit gates (`0016`, `rebot_calibrate_fit`),
 oracle attribution thresholds (`0017`, `oracle_attribute(doc, config)` fed `cfg->'oracle'` by
 `oracle_compute`), and learning thresholds (`0018`, `rebot_fit_sag_map` + `accuracy_cell_update`
-+ `identify`; `store.update_accuracy_cells` reads the learning group). `rebot_ik` is the Python
++ `identify`; `store.update_accuracy_cells` reads the learning group). `b601_ik` is the Python
 single source for all groups (CALIBRATION/ORACLE/LEARNING dicts; `apply_config` re-syncs the
 aliasing modules). The via-chain + stream-rate tuning (`traj.DEFAULT_HZ`/`CORNER_RADIUS_RAD`/
 `CHAIN_LINE_SAMPLES`/`CHAIN_FILLET_SAMPLES`, added by the S-ramp/via re-port) is consolidated
@@ -1281,7 +1281,7 @@ substrate/
   rebot_kinematics/          # pgrx wrapper over openrr/k
     Cargo.toml               # pgrx =0.16.1, k =0.32, nalgebra =0.30, urdf-rs =0.9
     rebot_kinematics.control
-    src/lib.rs               # rebot_fk / rebot_ik / rebot_dof
+    src/lib.rs               # rebot_fk / b601_ik / rebot_dof
     src/bin/pgrx_embed_rebot_kinematics.rs   # REQUIRED for cargo pgrx schema gen
   migrations/0001_substrate.sql   # the §4+§5 DDL in dependency order
   migrations/0002_learning_functions.sql # oracle_attribute, trace_redact, accuracy_cell_update

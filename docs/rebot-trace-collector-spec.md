@@ -176,7 +176,7 @@ Changes:
 - `execute_one` (:375–404): write the full telemetry to `state/telemetry/<plan_id>.json` (trajectory ref, kp/kd, samples, abort/stall/tick), relay the downsampled block in the response next to `executed` and `log`. The 4000-char stdout tail stays for humans.
 - `move_one` (:242–372): same, keyed by a generated move id; this tapes calibration moves too.
 - New `GET /telemetry/{id}` (token-gated like other routes) so the capture server can fetch full samples after execution.
-- New `POST /fk` `{q: [7 floats]}` → `{ok, tip_m: [x,y,z], joint_points: [[x,y,z]×7]}` via `rebot_ik` (Pinocchio lives in this image; the capture server has no FK). This is the only new compute route; it is read-only and offline-safe.
+- New `POST /fk` `{q: [7 floats]}` → `{ok, tip_m: [x,y,z], joint_points: [[x,y,z]×7]}` via `b601_ik` (Pinocchio lives in this image; the capture server has no FK). This is the only new compute route; it is read-only and offline-safe.
 
 ### 5.3 Capture server: verification during and after execution (`capture_server.py`)
 
@@ -261,7 +261,7 @@ Reconstruct `Session` from the bundle manifest (its `--calibration/--extrinsics/
 
 - rounded fields (`round3`) exact; other floats `atol=1e-3`; plan summaries exact (they come from the tape);
 - compare the **shared numeric fields** of page and harness results — prose fields (`note`) differ by construction and are ignored;
-- the comparator diffs only fields the harness reproduces; page-only fields (the reach band, computed in `web/arm-model.js`) are excluded and listed as `uncovered` in the report, so they cannot raise false diffs;
+- the comparator diffs only fields the harness reproduces; page-only fields (the reach band, computed in `web/b601-model.js`) are excluded and listed as `uncovered` in the report, so they cannot raise false diffs;
 - mismatch classes: `geometry-diff` (host code computes different numbers — the bug, or the fix), `tape-miss` (environment not fully recorded), `order-diff`.
 
 Output `replay-report.json`. This mode proves the environment reconstructs, and after a code change it shows *exactly which numbers moved*. It is the reproduction command for geometry bugs and needs no model endpoint at all.

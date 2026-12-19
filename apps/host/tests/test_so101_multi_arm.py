@@ -26,7 +26,7 @@ sys.path.insert(0, str(APP_DIR))
 
 import multi_arm  # noqa: E402
 import planner_server  # noqa: E402
-import rebot_ik  # noqa: E402
+import b601_ik  # noqa: E402
 import so101_ik  # noqa: E402
 
 

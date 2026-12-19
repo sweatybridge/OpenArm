@@ -68,7 +68,7 @@ camera.
 | Checkerboard intrinsics per phone/zoom | `ARCamera.intrinsics` (pinhole); calibration mode kept as an option |
 | Pinned geometry + quarter turns + `/orientation` | `displayTransform`; orientation still published for the host |
 | `locate.js` ray ∩ (plane_z + height) tip solve | `RebotCore.Locate.tipTarget` with ARKit intrinsics, per-marker frozen height |
-| `arm-model.js` FK / DLS IK / reach band | `RebotCore.ArmModel`, same chain, seeds, gates, horizontal + top-down pitched bands |
+| `b601-model.js` FK / DLS IK / reach band | `RebotCore.ArmModel`, same chain, seeds, gates, horizontal + top-down pitched bands |
 | `reach.js` two-zone band overlay | SwiftUI Canvas overlay (green nominal + yellow pitched fallback) following ARKit pose |
 | `markers.js` numbered pins, vias, live reprojection | Amber odd / green even pins, dashed blue via pins (`1a`, `1b`, …, 5/marker), red >0.75 m & cyan adjusted outlines, 10 max |
 | `height.js` tap-vs-drag, 5 mm steps, per-mode floor | Same slop (10 px), gain (1.5 mm/px), 4 cm horizontal / 0 cm top-down defaults & per-mode `/health` floors |
@@ -138,7 +138,7 @@ RebotCore/            pure-Swift port of the page's math (no UIKit), unit-tested
     CameraGeometry.swift  geometry.js: K scaling, Brown-Conrady, ray/plane, turns
     ArucoDetector.swift   aruco.js: threshold → components → hull → decode → subpixel
     ArucoPose.swift       aruco.js: homography/physical seeds, Gauss-Newton, mirror gate
-    ArmModel.swift        arm-model.js: URDF chain, FK, DLS IK, reach band scan
+    ArmModel.swift        b601-model.js: URDF chain, FK, DLS IK, reach band scan
     ArmDepthFit.swift     LiDAR base anchor: capsules, segmentation, robust 4-DoF fit
     Locate.swift          locate.js: tipTarget / solveTag
     APIModels.swift       /health, /reach.json, /sequence, /execute wire types
@@ -211,7 +211,7 @@ install via the TestFlight app and auto-update on each new build.
 
 The vision/geometry core was cross-validated against the **actual JavaScript**
 the page runs: `tools/gen_fixtures.js` renders synthetic tag scenes, runs the
-real `aruco.js` detector and pose solve, `geometry.js`, `arm-model.js` and
+real `aruco.js` detector and pose solve, `geometry.js`, `b601-model.js` and
 `locate.js` in Node, and writes fixtures. The Swift tests then require the port
 to agree:
 

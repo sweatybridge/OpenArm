@@ -156,10 +156,10 @@ docker run --rm -v "$PWD:/work" rebot-pino \
 | 阶段 | 在哪 | 工具 | 做什么 |
 |---|---|---|---|
 | 1. 快照 | edge | `rebot-edge dump` | 读取每颗电机的 `0x7019`，输出 JSON。只读，不上力矩。 |
-| 2. 规划 | host | `host/app/plan_with_pinocchio.py` + `host/app/rebot_ik.py` | 在当前位姿做 FK，构建笛卡尔路径，逐路点求解 IK，写出带重力前馈的关节空间轨迹 |
+| 2. 规划 | host | `host/app/plan_with_pinocchio.py` + `host/app/b601_ik.py` | 在当前位姿做 FK，构建笛卡尔路径，逐路点求解 IK，写出带重力前馈的关节空间轨迹 |
 | 3. 回放 | edge | `rebot-edge` | 按 `control_hz` 逐帧下发路点。不做 IK，不需要 numpy。 |
 
-运动学来自 Seeed 的 URDF（`ReBot_Arm_RS.urdf`），转录进 `host/app/rebot_ik.py`。六个旋转关节，**腕部不是球形腕**——最后三根轴相距 104 mm 和 60 mm——因此没有闭式解，只能用数值方法。
+运动学来自 Seeed 的 URDF（`ReBot_Arm_RS.urdf`），转录进 `host/app/b601_ik.py`。六个旋转关节，**腕部不是球形腕**——最后三根轴相距 104 mm 和 60 mm——因此没有闭式解，只能用数值方法。
 
 ### 本板的控制回路预算
 
@@ -188,7 +188,7 @@ docker run --rm -v "$PWD:/work" rebot-pino \
 
 也就是说，10–25 cm 的动作上，差值稳定在 18–25 mm 区间，并且随着机械臂伸展只缓慢变大，说明它由腕部柔度主导，而不是比例误差。因此幅度越大，百分比精度越好：10 cm 时短 21 %、20 cm 时短 9 %、25 cm 时短 10 %（伸展增加抵消了一部分收益）。
 
-重力前馈做过建模（`host/app/rebot_ik.py` 的 `gravity_torques`，与 `dU/dq` 的数值梯度比对误差 3.5e-9 Nm）。把模型与机械臂在抬升顶点实际表现出的下垂对比，kp 取**实际生效值**：
+重力前馈做过建模（`host/app/b601_ik.py` 的 `gravity_torques`，与 `dU/dq` 的数值梯度比对误差 3.5e-9 Nm）。把模型与机械臂在抬升顶点实际表现出的下垂对比，kp 取**实际生效值**：
 
 | 关节 | 实际 kp | 下垂 | 推算负载 | URDF 模型 | 比值 |
 |---|---|---|---|---|---|
@@ -240,6 +240,6 @@ rad 到厘米的换算是小齿轮几何，URDF 并没有建模（它把手指�
 
 ## 已知限制
 
-- **笛卡尔运动是离线规划的。** `apps/host/app/plan_with_pinocchio.py`（配合 `app/rebot_ik.py`）在工作站上运行；树莓派只回放关节路点。末端的精度受关节柔度限制（kp 30–45 时 100 mm 的抬升差 21 mm），而不是受规划器限制。
-- **重力补偿是离线前馈，不是厂商功能。** 模型已数值验证（`host/app/rebot_ik.py` 的 `gravity_torques`），规划器把它烘焙进每个路点；实测在用对每关节的电机型号（1–3 号 RS-06、4–6 号 RS-00）、并按该位姿的实测下垂拟合系数后，能消除约 65 % 的静态下垂，余下的是关节摩擦。厂商的 `reBotArm_control_py` 通路有自己的补偿，但依赖 motorbridge，无法在这块板上运行。
+- **笛卡尔运动是离线规划的。** `apps/host/app/plan_with_pinocchio.py`（配合 `app/b601_ik.py`）在工作站上运行；树莓派只回放关节路点。末端的精度受关节柔度限制（kp 30–45 时 100 mm 的抬升差 21 mm），而不是受规划器限制。
+- **重力补偿是离线前馈，不是厂商功能。** 模型已数值验证（`host/app/b601_ik.py` 的 `gravity_torques`），规划器把它烘焙进每个路点；实测在用对每关节的电机型号（1–3 号 RS-06、4–6 号 RS-00）、并按该位姿的实测下垂拟合系数后，能消除约 65 % 的静态下垂，余下的是关节摩擦。厂商的 `reBotArm_control_py` 通路有自己的补偿，但依赖 motorbridge，无法在这块板上运行。
 - **Seeed 的 `RobStride_Control` SDK 里的 `write_id()` 是坏的**：它调用了不存在的 `CommunicationType.SET_CAN_ID`（正确常量是 `SET_DEVICE_ID = 7`）。ID 设好之后无关紧要，但不要相信那个方法。

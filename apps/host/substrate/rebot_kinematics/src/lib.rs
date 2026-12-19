@@ -61,7 +61,7 @@ fn rebot_fk(urdf: &str, q: Vec<f64>, end_joint: &str) -> Vec<f64> {
 /// Inverse kinematics: joint positions reaching `target` = `[x, y, z, qw, qx, qy, qz]`
 /// from seed `q0` along serial chain ending at `end_joint`.
 #[pg_extern(immutable, parallel_safe)]
-fn rebot_ik(urdf: &str, end_joint: &str, target: Vec<f64>, q0: Vec<f64>) -> Vec<f64> {
+fn b601_ik(urdf: &str, end_joint: &str, target: Vec<f64>, q0: Vec<f64>) -> Vec<f64> {
     if target.len() != 7 || !target.iter().all(|v| v.is_finite()) {
         panic!("target must be finite [x, y, z, qw, qx, qy, qz]");
     }
@@ -260,7 +260,7 @@ fn tool_mm_per_rad(arm: &ArmModel, q6: &[f64]) -> [f64; 6] {
     out
 }
 
-/// Canonical dynamics provenance key matching Python `rebot_ik.dynamics_key()`.
+/// Canonical dynamics provenance key matching Python `b601_ik.dynamics_key()`.
 #[pg_extern(immutable, parallel_safe)]
 fn rebot_dynamics_key(config: pgrx::JsonB) -> String {
     Config::from_json(&config.0).dynamics_key()

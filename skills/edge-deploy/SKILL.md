@@ -1,5 +1,5 @@
 ---
-name: rebot-edge-deploy
+name: edge-deploy
 description: >-
   Cross-compile, unit-test, and safely deploy the rebot-edge (B601-RS, :8081) and so101-edge
   (SO-101, :8082) static Rust binaries to the Raspberry Pi Zero W on the local network
@@ -8,7 +8,7 @@ description: >-
 version: 1.1.0
 ---
 
-# Edge Binary Build & Pi Deploy (`rebot-edge-deploy`)
+# Edge Binary Build & Pi Deploy (`edge-deploy`)
 
 Delegate testing, cross-compiling, SHA-256 diffing, idle gating, on-board `--help` smoke tests,
 backup/install/restart, verification, and rollback to

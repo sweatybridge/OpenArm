@@ -1,5 +1,5 @@
-/* Arm kinematics and the reach band, ported 1:1 from web/arm-model.js
- * (which is itself transcribed from app/rebot_ik.py / the Seeed URDF).
+/* Arm kinematics and the reach band, ported 1:1 from web/b601-model.js
+ * (which is itself transcribed from app/b601_ik.py / the Seeed URDF).
  */
 import Foundation
 
@@ -135,7 +135,7 @@ public enum ArmModel {
         public var rotErr: Double
     }
 
-    /// The same damped least squares as `rebot_ik.ik()`.
+    /// The same damped least squares as `b601_ik.ik()`.
     public static func inverseKinematics(targetPosition: Vec3, targetRotation: Mat3,
                                          seed: [Double]) -> (q: [Double], info: IKInfo) {
         let tolPosition = 1e-3

@@ -187,7 +187,7 @@ impl ArmModel {
         self.joint_points_current()
     }
 
-    /// Simplified gravity torques using `cfg.link_inertials` (matches `rebot_ik.gravity_torques`),
+    /// Simplified gravity torques using `cfg.link_inertials` (matches `b601_ik.gravity_torques`),
     /// applying work-preserving per-joint direction `s` and torque scale `alpha`:
     /// `q_model = s * q_motor`, `tau_ff = s * alpha * g(q_model)`.
     pub fn gravity(&self, q6: &[f64], cfg: &Config) -> [f64; 6] {

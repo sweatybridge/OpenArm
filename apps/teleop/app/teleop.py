@@ -7,7 +7,7 @@ Supports two target follower kinds from one SO-101 5+1 DOF leader stream:
   pose-match safety gate (or relative joint clutch), One-Euro smoothing, joint-limit
   clamping, and per-tick slew-rate limiting.
 - `b601` (heterogeneous, 5+1 DOF -> 6+1 DOF): clutch-gated relative Cartesian
-  retargeting (`so101_ik.forward` -> workspace-scaled delta -> `rebot_ik.ik` seeded
+  retargeting (`so101_ik.forward` -> workspace-scaled delta -> `b601_ik.ik` seeded
   from the previous command), linear gripper mapping (`[0.0, 1.5]` rad -> `[0.0, 4.90]`
   rad), gravity feedforward, table `min_z` guard, and `multi_arm` inter-arm clearance
   check.
@@ -33,7 +33,7 @@ if _HOST_APP.is_dir() and str(_HOST_APP) not in sys.path:
     sys.path.append(str(_HOST_APP))
 
 import multi_arm
-import rebot_ik
+import b601_ik
 import so101_ik
 
 SO101_LEADER_DOF = 6  # 5 arm joints + motor 6 gripper
@@ -121,8 +121,8 @@ def map_so101_gripper_to_b601(q_leader_grip: float) -> float:
     hi_s = float(so101_ik.GRIPPER["motor6_open"])
     frac = (float(q_leader_grip) - lo_s) / max(hi_s - lo_s, 1e-6)
     frac = max(0.0, min(1.0, frac))
-    lo_b = max(0.0, float(rebot_ik.GRIPPER["motor7_closed"]))
-    hi_b = float(rebot_ik.GRIPPER["motor7_open"])
+    lo_b = max(0.0, float(b601_ik.GRIPPER["motor7_closed"]))
+    hi_b = float(b601_ik.GRIPPER["motor7_open"])
     return lo_b + frac * (hi_b - lo_b)
 
 
@@ -210,7 +210,7 @@ class TeleopSession:
         self._last_edge_send_monotonic: float | None = None
         self._consecutive_edge_errors: int = 0
         self._last_tau_ff: list[float] | None = (
-            [round(float(v), 4) for v in rebot_ik.motor_gravity_torques(self.q_cmd[:6])] + [0.0]
+            [round(float(v), 4) for v in b601_ik.motor_gravity_torques(self.q_cmd[:6])] + [0.0]
             if self.config.arm_kind == "b601"
             else None
         )
@@ -231,17 +231,17 @@ class TeleopSession:
 
     def _clamp_b601(self, q7: np.ndarray) -> np.ndarray:
         out = np.asarray(q7, dtype=float).copy()
-        out[:6] = np.clip(out[:6], rebot_ik.LIMITS[:, 0], rebot_ik.LIMITS[:, 1])
-        out[6] = float(np.clip(out[6], 0.0, rebot_ik.GRIPPER["motor7_open"]))
+        out[:6] = np.clip(out[:6], b601_ik.LIMITS[:, 0], b601_ik.LIMITS[:, 1])
+        out[6] = float(np.clip(out[6], 0.0, b601_ik.GRIPPER["motor7_open"]))
         return out
 
     @staticmethod
     def _b601_z_margins(q6: np.ndarray) -> tuple[float, float]:
-        tool, links = rebot_ik.forward(q6[:6], with_links=True)
+        tool, links = b601_ik.forward(q6[:6], with_links=True)
         tip_z = float(tool[2, 3])
         # Intermediate elbow/wrist link bottom clearance above table (skip base collars & tip).
         min_link_z = min(
-            float(links[i][2, 3]) - float(rebot_ik.LINK_RADII[i])
+            float(links[i][2, 3]) - float(b601_ik.LINK_RADII[i])
             for i in range(2, len(links) - 1)
         )
         return tip_z, min_link_z
@@ -265,9 +265,9 @@ class TeleopSession:
 
     def _self_collision_clearance(self, q: np.ndarray) -> float:
         if self.config.arm_kind == "b601":
-            _tool, links = rebot_ik.forward(q[:6], with_links=True)
+            _tool, links = b601_ik.forward(q[:6], with_links=True)
             pts = [np.zeros(3, dtype=float)] + [np.asarray(m[:3, 3], dtype=float) for m in links]
-            return self._capsule_self_clearance(pts, rebot_ik.LINK_RADII)
+            return self._capsule_self_clearance(pts, b601_ik.LINK_RADII)
         _tool, links = so101_ik.forward(q[:5], with_links=True)
         pts = [np.asarray(p, dtype=float) for p in links]
         return self._capsule_self_clearance(pts, so101_ik.SO101_LINK_RADII)
@@ -471,7 +471,7 @@ class TeleopSession:
         if not self.clutch_active or self._leader_ref_T is None or self._follower_ref_T is None:
             self.clutch_active = True
             self._leader_ref_T = T_leader.copy()
-            self._follower_ref_T = rebot_ik.forward(self.q_cmd[:6]).copy()
+            self._follower_ref_T = b601_ik.forward(self.q_cmd[:6]).copy()
 
         dp = self.config.pos_scale * (T_leader[:3, 3] - self._leader_ref_T[:3, 3])
         dR = T_leader[:3, :3] @ self._leader_ref_T[:3, :3].T
@@ -480,8 +480,8 @@ class TeleopSession:
             p_target[2] = self.config.min_z
         R_target = dR @ self._follower_ref_T[:3, :3]
 
-        T_target = rebot_ik.pose(p_target, R_target)
-        q_sol, info = rebot_ik.ik(
+        T_target = b601_ik.pose(p_target, R_target)
+        q_sol, info = b601_ik.ik(
             T_target,
             seed=self.q_cmd[:6],
             tol_pos=1e-3,
@@ -536,7 +536,7 @@ class TeleopSession:
                 self_clearance_m=round(self_clr, 4),
             )
 
-        tau = rebot_ik.motor_gravity_torques(candidate[:6])
+        tau = b601_ik.motor_gravity_torques(candidate[:6])
         tau_ff = [round(float(v), 4) for v in tau] + [0.0]
 
         safe, clearance = self._check_inter_arm(candidate, partner_q)

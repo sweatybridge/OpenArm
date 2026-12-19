@@ -61,7 +61,7 @@ import media_safety
 import mediamtx
 import oracle as oracle_mod
 import oracle_vision
-import rebot_ik
+import b601_ik
 import sweep
 import trace as trace_mod
 import vlm_boundary
@@ -343,7 +343,7 @@ async def handle_live(request: web.Request) -> web.StreamResponse:
 
 WEB_JS_ASSETS = frozenset({
     "viewer.js", "api.js", "video.js", "reach-config.js", "geometry.js",
-    "arm-model.js", "so101-model.js", "reach.js", "aruco.js", "markers.js",
+    "b601-model.js", "so101-model.js", "reach.js", "aruco.js", "markers.js",
     "height.js", "locate.js", "ekf.js", "stream.js", "chat-context.js",
     "trace.js", "fused-view.js", "cad-renderer.js",
 })
@@ -449,9 +449,9 @@ def _build_cad_manifest() -> dict:
         "robot": root.get("name", "ReBot_Arm_RS"),
         "materials": materials,
         "gripper": {
-            "motor7_closed": float(rebot_ik.GRIPPER.get("motor7_closed", 0.0)),
-            "motor7_open": float(rebot_ik.GRIPPER.get("motor7_open", 2.0)),
-            "rad_per_mm": float(rebot_ik.GRIPPER.get("rad_per_mm", 0.0412)),
+            "motor7_closed": float(b601_ik.GRIPPER.get("motor7_closed", 0.0)),
+            "motor7_open": float(b601_ik.GRIPPER.get("motor7_open", 2.0)),
+            "rad_per_mm": float(b601_ik.GRIPPER.get("rad_per_mm", 0.0412)),
         },
         "joints": joints,
         "visuals": visuals,
@@ -3819,7 +3819,7 @@ async def oracle_finish(app, prep, sid):
                     hold["grid_scale"] = round(float(calibration.scale), 4)
                     # The point the detector looks for: FK tip plus the tool
                     # offset, in the base frame (locate_target.project).
-                    rotation = rebot_ik.forward(np.asarray(hold["q_meas"][:6]))[:3, :3]
+                    rotation = b601_ik.forward(np.asarray(hold["q_meas"][:6]))[:3, :3]
                     point = np.asarray(tip_meas, dtype=float) + rotation @ t_tip
                     predicted = locator.project(K, rig.T_base_cam, point, dist)
                     hold["predicted_tip_px"] = (list(predicted) if predicted else None)
@@ -6361,7 +6361,7 @@ def build_app(args) -> web.Application:
         app["pg_mirror"] = PgEvidenceMirror(pg_store, workspace_id=pg_workspace)
         boot = pg_store.app_bootstrap(pg_workspace, app["arm_id"]) or {}
         if boot.get("arm_config"):
-            rebot_ik.apply_config(boot["arm_config"])
+            b601_ik.apply_config(boot["arm_config"])
         try:
             crow = boot.get("calibration")
             if crow and crow.get("calib_doc"):
@@ -6444,7 +6444,7 @@ def build_app(args) -> web.Application:
             snapshot=lambda sid: trace_manifest(app, sid))
 
     # Compute hover_m and min_z AFTER world.arm_config has been applied to
-    # rebot_ik/sweep so custom min_z_m takes effect on startup.
+    # b601_ik/sweep so custom min_z_m takes effect on startup.
     hover_arg = getattr(args, "hover_m", None)
     app["hover_m"] = float(hover_arg if hover_arg not in (None, 0, 0.0)
                            else os.environ.get("REBOT_HOVER_M", str(sweep.DEFAULT_MIN_Z)))

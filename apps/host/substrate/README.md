@@ -22,11 +22,11 @@ capture/planner path reads and writes PG-only and `state/` is flattened away
 
 `k` provides FK/IK/URDF. Collision checking and gravity dynamics are added as Rust
 ports in the same extension: `rebot_path_safe` / `rebot_joint_points` (from
-`sweep.path_safe`) and `rebot_gravity_torques` (from `rebot_ik.gravity_torques`),
+`sweep.path_safe`) and `rebot_gravity_torques` (from `b601_ik.gravity_torques`),
 validated against the pure-numpy reference. `rebot_path_safe` is the worktop
 table-clearance gate, not full two-arm self-collision (a later phase).
 
-SQL functions: `rebot_fk`, `rebot_ik`, `rebot_dof`, `rebot_gravity_torques`,
+SQL functions: `rebot_fk`, `b601_ik`, `rebot_dof`, `rebot_gravity_torques`,
 `rebot_joint_points`, `rebot_path_safe`, `rebot_fit_sag_map` (extension);
 `oracle_attribute`, `trace_redact`, `accuracy_cell_update` (migration `0002`).
 
@@ -468,7 +468,7 @@ unavailability (the fallback re-validates, so a refusal still propagates):
 
 `extrinsics.fit` dispatches transparently, so all calibration callers (`auto_calibrate`
 coarse/final fits, `calibrate_extrinsics`) use the substrate without per-call wiring.
-The residual `rebot_ik` (pure-numpy) calls are perception rendering (identify/identify_cad/
+The residual `b601_ik` (pure-numpy) calls are perception rendering (identify/identify_cad/
 witness/sweep), the oracle predicted-tip overlay, fit diagnostics, joint-limit constants,
 and file-mode fallbacks — not the motion/oracle/calibration solve.
 
@@ -490,7 +490,7 @@ docker exec rebot-capture-capture-1 python /app/substrate/tests/calib_parity.py
 ## Canonical arm config (`world.arm_config`)
 
 The per-arm **physical-model constants** that were hardcoded — and duplicated 2–3×
-across `rebot_ik.py` / `sweep.py` / `witness.py` / `plan_to_target.py`
+across `b601_ik.py` / `sweep.py` / `witness.py` / `plan_to_target.py`
 and the Rust cores — now have one table-backed source of
 truth: `world.arm_config` (seeded by `0004_seed_b601_config.sql`, `arm_id` text PK + `config_doc` jsonb).
 The seed is **bit-identical** to the former constants, so the compute path is
@@ -508,7 +508,7 @@ max_camera_m/max_tip_m fit gates, `0016`), `oracle` (12 attribution thresholds, 
 `learning` (21 identify thresholds — sag-fit gates, accuracy edges/min_n/sectors,
 marker/coverage/rig-age tuning, `0018`).
 
-- **Python single source + table-driven.** `rebot_ik` owns the constants
+- **Python single source + table-driven.** `b601_ik` owns the constants
   (`LINK_RADII`, `GRIPPER`, `CLEARANCE`, `LINK_RADIUS_MAX`, `MOTION` added);
   `sweep.RADII` / `witness.LINK_RADII`, the planners' `MOTOR7_*`, and the motion
   tuning (`traj.MAX_JOINT_STEP`/`LIMIT_TOL`/`RAMP_S`/`DEFAULT_HZ`/`CORNER_RADIUS_RAD`/
@@ -520,7 +520,7 @@ marker/coverage/rig-age tuning, `0018`).
   `gripper_seconds`/`gravity_sag`, `plan_to_target.Options.hz`) resolve them at
   call time, so a table edit propagates. The chain sample counts are floats in the
   doc (motion-group convention) and ints at the use sites; the Rust parser refuses
-  a non-integer count. `rebot_ik.default_config()` / `apply_config(cfg)` build/apply the doc;
+  a non-integer count. `b601_ik.default_config()` / `apply_config(cfg)` build/apply the doc;
   `arm_config.load_config()` reads the table in PG mode (called at capture/planner
   startup) and falls back to the defaults in file mode.
 - **Rust cores: config REQUIRED, no hardcoded constants (option B).** The cores stay
@@ -539,7 +539,7 @@ marker/coverage/rig-age tuning, `0018`).
   Because a required param cannot follow a defaulted one in PG, `config` sits before
   the first optional arg in the signatures that have defaults.
 - **Drift guard.** With no independent Rust constants left, `tests/arm_config_parity.py`
-  asserts table == Python (`rebot_ik.default_config`) bit-exact across the whole doc,
+  asserts table == Python (`b601_ik.default_config`) bit-exact across the whole doc,
   that `apply_config` is a no-op on the seed, and that a core **hard-refuses an empty
   config** (the required-config guarantee).
 

@@ -28,7 +28,7 @@ import oracle_vision  # noqa: E402
 import planner_server  # noqa: E402
 import capture_server  # noqa: E402
 import workflow_service  # noqa: E402
-import rebot_ik  # noqa: E402
+import b601_ik  # noqa: E402
 
 try:
     import plan_to_target  # noqa: E402
@@ -336,16 +336,16 @@ class TestMeasureObject(unittest.TestCase):
 
     def test_x_plus_marker_orientation_uses_pure_j6_wrist_roll(self):
         # Verify marker_orientation for x+ tilts in the radial plane first and rolls j6
-        # around tool +X, matching rebot_ik.forward with j5 = 0 at 80 deg pitch (e23598 M1).
+        # around tool +X, matching b601_ik.forward with j5 = 0 at 80 deg pitch (e23598 M1).
         q_base = np.array([0.198, 2.229, 1.873, -1.04, 0.0, 0.0])
-        R0 = rebot_ik.forward(np.array([0.0, math.radians(25.0), math.radians(25.0), 0.0, 0.0, 0.0]))[:3, :3]
+        R0 = b601_ik.forward(np.array([0.0, math.radians(25.0), math.radians(25.0), 0.0, 0.0, 0.0]))[:3, :3]
         radial = -11.365
         if HAS_PINOCCHIO:
             for yaw_delta in (-45.0, 0.0, 30.0, 90.0):
                 R_tgt = plan_to_target.marker_orientation(R0, "x+", radial, radial + yaw_delta, -10.0)
                 q_roll = q_base.copy()
                 q_roll[5] = math.radians(yaw_delta)
-                R_fk = rebot_ik.forward(q_roll)[:3, :3]
+                R_fk = b601_ik.forward(q_roll)[:3, :3]
                 self.assertLess(float(np.max(np.abs(R_tgt - R_fk))), 0.01)
 
     def test_local_contrast_multimodal_surface_and_oblique_parallax(self):

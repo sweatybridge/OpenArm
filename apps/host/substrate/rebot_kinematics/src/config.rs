@@ -74,7 +74,7 @@ impl Config {
         (self.motor7_open - self.motor7_closed) / self.gripper_rad_per_mm
     }
 
-    /// Canonical dynamics provenance key matching Python `rebot_ik.dynamics_key()`.
+    /// Canonical dynamics provenance key matching Python `b601_ik.dynamics_key()`.
     pub fn dynamics_key(&self) -> String {
         let mass_sum: f64 = self.link_inertials.iter().map(|(_, m, _)| *m).sum();
         let ts = self

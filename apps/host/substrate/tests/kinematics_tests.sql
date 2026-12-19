@@ -23,8 +23,8 @@ BEGIN
   pose := rebot_fk(u, ARRAY[0.2,0.3,0.4,0.2,0.1,0.0,0.0,0.0]::float8[], 'joint6');
 
   -- IK round-trip: target is the exact FK pose (quaternion); seed the 6-DOF arm
-  -- sub-chain at zero. rebot_ik returns the solved arm joints.
-  q := rebot_ik(u, 'joint6', pose, ARRAY[0,0,0,0,0,0]::float8[]);
+  -- sub-chain at zero. b601_ik returns the solved arm joints.
+  q := b601_ik(u, 'joint6', pose, ARRAY[0,0,0,0,0,0]::float8[]);
   RAISE NOTICE 'IK solved arm q: %', q;
   IF array_length(q,1) <> 6 THEN
     RAISE EXCEPTION 'IK must return 6 arm joints, got %', array_length(q,1);

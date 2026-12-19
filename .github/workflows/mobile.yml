@@ -2,7 +2,7 @@
 #
 # 1. core-tests — the Swift port of the page's math, cross-validated against
 #    fixtures generated from the REAL web JS of this repo (Node runs
-#    aruco.js / geometry.js / arm-model.js / locate.js to produce expected
+#    aruco.js / geometry.js / b601-model.js / locate.js to produce expected
 #    outputs). Pure Foundation + XCTest in a swift:6.0 container, so it runs
 #    on Linux with no iOS SDK.
 #

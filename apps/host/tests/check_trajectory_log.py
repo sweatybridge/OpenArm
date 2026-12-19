@@ -24,12 +24,12 @@ HOST_APP = Path(__file__).resolve().parents[1] / "app"
 if str(HOST_APP) not in sys.path:
     sys.path.insert(0, str(HOST_APP))
 
-import rebot_ik  # noqa: E402
+import b601_ik  # noqa: E402
 import traj  # noqa: E402
 
 
 def _default_limits(n_joints: int) -> np.ndarray:
-    base = np.asarray(rebot_ik.LIMITS, dtype=float)
+    base = np.asarray(b601_ik.LIMITS, dtype=float)
     if n_joints <= len(base):
         return base[:n_joints]
     # Append motor 7 (gripper) nominal range [0.0, 5.2] rad.

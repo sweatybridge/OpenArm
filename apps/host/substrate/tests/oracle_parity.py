@@ -7,7 +7,7 @@ sys.path.insert(0, "/app/app")
 sys.path.insert(0, "/opt/reBotArm_control_py")
 import numpy as np
 import psycopg
-import oracle, traj, sweep, rebot_ik, locate_target, witness
+import oracle, traj, sweep, b601_ik, locate_target, witness
 
 URDF = open("/app/app/cad/ReBot_Arm_RS.urdf").read()
 DSN = "postgresql://postgres:rebot@substrate:5432/postgres"
@@ -29,7 +29,7 @@ kp = sweep.kp_vector(kp_spec)
 # synthetic trajectory with a hold
 q_from = [0.0, 0.2, 0.3, 0.0, 0.1, 0.0, 4.9]
 q_to = [0.2, 0.4, 0.5, 0.1, 0.2, 0.1, 4.9]
-limits = [list(l) for l in rebot_ik.LIMITS] + [[-0.1, 5.0]]
+limits = [list(l) for l in b601_ik.LIMITS] + [[-0.1, 5.0]]
 payload = traj.joint_move(np.array(q_from), np.array(q_to), 2.0, hold_s=1.0, limits=limits)
 wps = payload["waypoints"]
 
@@ -63,7 +63,7 @@ detections = {}
 for w in w_py:
     inside = [s for s in samples if w["t_start"] - 1e-6 <= s["t"] <= w["t_end"] + 1e-6]
     qm = np.mean([s["meas"] for s in inside], axis=0)
-    tool = rebot_ik.forward(qm)
+    tool = b601_ik.forward(qm)
     tip_meas = tool[:3, 3]; R = tool[:3, :3]
     tip_point = tip_meas + R @ np.array(tip_offset)
     pred = locate_target.project(np.array(K), T, tip_point, np.array(dist))
@@ -83,9 +83,9 @@ for w, h_sql in zip(w_py, holds_sql):
     qc = np.mean([s["cmd"] for s in inside], axis=0)
     qm = np.mean([s["meas"] for s in inside], axis=0)
     sag = sweep.gravity_sag(qc, kp)
-    tip_cmd = rebot_ik.forward(qc)[:3, 3]; tip_meas = rebot_ik.forward(qm)[:3, 3]
+    tip_cmd = b601_ik.forward(qc)[:3, 3]; tip_meas = b601_ik.forward(qm)[:3, 3]
     tip_err = 1000.0 * np.linalg.norm(tip_meas - tip_cmd)
-    R = rebot_ik.forward(qm)[:3, :3]
+    R = b601_ik.forward(qm)[:3, :3]
     tip_point = tip_meas + R @ np.array(tip_offset)
     pred = locate_target.project(np.array(K), T, tip_point, np.array(dist))
     px_err = math.hypot(1.0, 1.0)

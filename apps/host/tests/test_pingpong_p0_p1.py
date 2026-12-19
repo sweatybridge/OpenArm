@@ -33,7 +33,7 @@ for p in (str(TESTS_DIR), str(HOST_APP)):
 import check_trajectory_log  # noqa: E402
 import mujoco_edge  # noqa: E402
 import planner_server  # noqa: E402
-import rebot_ik  # noqa: E402
+import b601_ik  # noqa: E402
 import replay_sim2real  # noqa: E402
 import servo_report  # noqa: E402
 import sysid  # noqa: E402
@@ -51,9 +51,9 @@ def _make_sample_trajectory(friction_scale: float = 0.0) -> dict:
         t = i / hz
         f = traj.ease_fraction(i / n, n / hz)
         q = q0 + (q1 - q0) * f
-        g = np.append(rebot_ik.gravity_torques(q[:6]), 0.0)
+        g = np.append(b601_ik.gravity_torques(q[:6]), 0.0)
         wps.append(traj.waypoint(t, q, g))
-    limits = np.vstack([rebot_ik.LIMITS, np.array([[0.0, 5.2]])])
+    limits = np.vstack([b601_ik.LIMITS, np.array([[0.0, 5.2]])])
     return traj.build(wps, hz, limits, "unit-test move", friction_scale=friction_scale)
 
 

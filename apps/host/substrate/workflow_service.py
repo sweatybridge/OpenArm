@@ -252,7 +252,7 @@ def _plan_grasp_check_spec(plan_id: str, workspace: str) -> dict | None:
         chosen_wp = None
         best_clear = None  # (d_px, d_xy, wp)
         if pick_uv_cal is not None and t_hi > t_lo:
-            import rebot_ik
+            import b601_ik
             # Stride at ~10 Hz (every 5th 50 Hz waypoint) to keep planning lookup fast.
             transit_wps = [w for w in wps if t_lo <= float(w.get("t", -1.0)) <= t_hi]
             step = max(1, len(transit_wps) // 60)
@@ -261,7 +261,7 @@ def _plan_grasp_check_spec(plan_id: str, workspace: str) -> dict | None:
                 if not isinstance(q_wp, list) or len(q_wp) < 6:
                     continue
                 try:
-                    ee3d = rebot_ik.forward(np.asarray(q_wp[:6], dtype=float))[:3, 3]
+                    ee3d = b601_ik.forward(np.asarray(q_wp[:6], dtype=float))[:3, 3]
                     ee_uv = oracle_vision._project_point(ee3d, K, dist, T_base_cam)
                 except Exception:  # noqa: BLE001
                     continue

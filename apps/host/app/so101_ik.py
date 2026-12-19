@@ -375,19 +375,19 @@ def inter_arm_capsule_clearance(
 
     Used when Postgres `rebot_kinematics` (`parry3d-f64`) is unavailable (file/offline mode).
     """
-    import rebot_ik
+    import b601_ik
 
     T_b = base_pose_matrix(b601_base_pose)
     T_s = base_pose_matrix(so101_base_pose)
 
-    _, b_links = rebot_ik.forward(np.asarray(b601_q6[:6], dtype=float), with_links=True)
+    _, b_links = b601_ik.forward(np.asarray(b601_q6[:6], dtype=float), with_links=True)
     _, s_links = forward(np.asarray(so101_q5[:5], dtype=float), with_links=True)
 
     b_origins = [np.zeros(3, dtype=float)] + [np.asarray(m[:3, 3], dtype=float) for m in b_links]
     b_pts = [T_b[:3, :3] @ p + T_b[:3, 3] for p in b_origins]
     s_pts = [T_s[:3, :3] @ np.asarray(p, dtype=float) + T_s[:3, 3] for p in s_links]
 
-    b_radii = rebot_ik.LINK_RADII
+    b_radii = b601_ik.LINK_RADII
     s_radii = SO101_LINK_RADII
 
     min_clr = float("inf")

@@ -28,7 +28,7 @@ for p in (str(TESTS_DIR), str(HOST_APP)):
         sys.path.insert(0, p)
 
 import mujoco_edge  # noqa: E402
-import rebot_ik  # noqa: E402
+import b601_ik  # noqa: E402
 import sysid  # noqa: E402
 import traj  # noqa: E402
 
@@ -40,7 +40,7 @@ def trajectory_from_log(real_log: dict, include_gravity_tau: bool = True) -> dic
         raise ValueError("log needs at least 2 samples to replay")
     hz = float(real_log.get("control_hz") or traj.DEFAULT_HZ)
     t0 = float(samples[0]["t"])
-    arm_limits = np.asarray(rebot_ik.LIMITS, dtype=float)
+    arm_limits = np.asarray(b601_ik.LIMITS, dtype=float)
     limits = np.vstack([arm_limits, np.array([[0.0, 5.2]])])
 
     waypoints = []
@@ -48,7 +48,7 @@ def trajectory_from_log(real_log: dict, include_gravity_tau: bool = True) -> dic
         q = np.asarray(s["cmd"], dtype=float)
         tau = None
         if include_gravity_tau and q.size >= 6:
-            g = rebot_ik.gravity_torques(q[:6])
+            g = b601_ik.gravity_torques(q[:6])
             tau = np.append(g, np.zeros(q.size - 6))
         waypoints.append(traj.waypoint(float(s["t"]) - t0, q, tau))
 

@@ -45,7 +45,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app"))
 
-import rebot_ik  # noqa: E402  - pure numpy FK, the same chain the gateway uses
+import b601_ik  # noqa: E402  - pure numpy FK, the same chain the gateway uses
 
 # The gateway's own floor. A refused plan says something an operator could act on.
 IK_REFUSAL = ("IK failed at target 1: the tool tip cannot reach "
@@ -209,7 +209,7 @@ def execute_payload(body: dict, state: State):
 
 
 def fk_payload(body: dict):
-    """The gateway's /fk shape: rebot_ik is pure numpy, so the mock can answer."""
+    """The gateway's /fk shape: b601_ik is pure numpy, so the mock can answer."""
     q = body.get("q")
     if not isinstance(q, (list, tuple)) or len(q) != 7:
         return 400, {"ok": False, "error": "'q' must be seven joint angles"}
@@ -219,7 +219,7 @@ def fk_payload(body: dict):
         return 400, {"ok": False, "error": "'q' must be numeric"}
     if not all(math.isfinite(value) for value in values):
         return 400, {"ok": False, "error": "'q' must be finite"}
-    tool, links = rebot_ik.forward(np.asarray(values[:6], dtype=float), with_links=True)
+    tool, links = b601_ik.forward(np.asarray(values[:6], dtype=float), with_links=True)
     return 200, {"ok": True, "tip_m": [float(v) for v in tool[:3, 3]],
                  "joint_points": [[float(v) for v in frame[:3, 3]] for frame in links]}
 

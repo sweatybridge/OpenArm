@@ -1,6 +1,6 @@
 /* Arm kinematics and the reach band for the phone overlay.
  *
- * The chain is transcribed from `rebot_ik.py`; everything here is DOM-free so
+ * The chain is transcribed from `b601_ik.py`; everything here is DOM-free so
  * it can be checked against the Python model in Node.
  */
 (function () {
@@ -18,7 +18,7 @@
 
   /* ------------------------------------------------------------- arm model
    *
-   * Transcribed from `app/rebot_ik.py`, which is itself the Seeed URDF:
+   * Transcribed from `app/b601_ik.py`, which is itself the Seeed URDF:
    * (origin xyz, origin rpy, joint axis, lower, upper). Keep the two in sync;
    * the reach band is only as good as this chain.
    */
@@ -135,7 +135,7 @@
 
   /* ------------------------------------------------------------------- IK
    *
-   * The same damped least squares as `rebot_ik.ik()`: position plus the last
+   * The same damped least squares as `b601_ik.ik()`: position plus the last
    * three orientation rows, weighted so radians and metres are comparable. It
    * only has to answer "is a tool-down pose at (r, 0, z) inside the limits?",
    * and it is seeded from the previous radius, so a few iterations are enough.

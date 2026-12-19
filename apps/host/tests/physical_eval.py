@@ -65,7 +65,7 @@ import calib as calib_mod  # noqa: E402
 import camera as camera_mod  # noqa: E402
 import extrinsics  # noqa: E402
 import locate_target  # noqa: E402
-import rebot_ik  # noqa: E402
+import b601_ik  # noqa: E402
 
 
 class PhysicalEvalError(Exception):
@@ -1114,7 +1114,7 @@ class LiveBenchSession:
 # 6-stage automatic physical grader
 # --------------------------------------------------------------------------- #
 
-MOTOR7_CLOSED = float(rebot_ik.GRIPPER["motor7_closed"])
+MOTOR7_CLOSED = float(b601_ik.GRIPPER["motor7_closed"])
 
 
 def _fetch_telemetry(planner_url: str, planner_token: str, plan_id: str) -> dict | None:
