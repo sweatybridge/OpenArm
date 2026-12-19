@@ -48,6 +48,10 @@ docker run --rm -v "$PWD:/work" rebot-pino python \
 # from the repository root; ARMv6 static binary for a Pi Zero W
 docker build --target bin --output examples/edge-rust/dist examples/edge-rust
 scp examples/edge-rust/dist/rebot-edge pi@raspberrypi.local:~
+
+# or test, cross-compile, and selectively deploy only changed edge binaries (rebot-edge / so101-edge)
+bash scripts/deploy_edge.sh --dry-run
+bash scripts/deploy_edge.sh
 ```
 
 Other targets (armv7, aarch64, x86_64) and every option are in
