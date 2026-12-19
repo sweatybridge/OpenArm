@@ -7,11 +7,11 @@ set -euo pipefail
 # Compatible with Linux, macOS (bash 3.2+), WSL, and Git Bash on Windows.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ENV_FILE="${REPO_ROOT}/examples/host/.env"
 
 PI_HOST=""
-PI_USER="qh812"
+PI_USER="${REBOT_PI_USER:-${PI_USER:-}}"
 RUST_TARGET="arm-unknown-linux-musleabihf"
 SKIP_TESTS=0
 SKIP_BUILD=0
@@ -27,10 +27,10 @@ Build, test, and deploy only edge binaries whose SHA-256 differs from the Pi.
 
 Options:
   --targets <list>      Comma-separated binaries: rebot-edge,so101-edge (default: both)
-  --host <host>         Override Pi hostname/IP (default: from examples/host/.env, fallback 192.168.50.142)
-  --user <user>         SSH user on the Pi (default: qh812)
+  --host <host>         Override Pi hostname/IP (default: from examples/host/.env, fallback raspberrypi.local)
+  --user <user>         SSH user on the Pi (default: REBOT_PI_USER env/.env, fallback pi)
   --rust-target <t>     Rust musl target triple (default: arm-unknown-linux-musleabihf)
-  --env-file <path>     Path to .env with REBOT_EDGE_URL/SO101_EDGE_URL (tokens are never read)
+  --env-file <path>     Path to .env with REBOT_EDGE_URL/SO101_EDGE_URL/REBOT_PI_USER (tokens are never read)
   --skip-tests          Skip `docker build --target test`
   --skip-build          Skip `docker build --target bin` and use existing dist/ binaries
   --force               Upload and restart even when SHA-256 already matches the Pi
@@ -202,8 +202,8 @@ expected_arch_label() {
   esac
 }
 
-# Read only REBOT_EDGE_URL / SO101_EDGE_URL from .env (never reads tokens)
-read_env_url() {
+# Read only allowlisted non-secret keys from .env (never reads tokens)
+read_env_var() {
   local key="$1"
   [ -f "$ENV_FILE" ] || return 0
   local line val
@@ -221,16 +221,23 @@ read_env_url() {
   done < "$ENV_FILE"
 }
 
+if [ -z "$PI_USER" ]; then
+  PI_USER="$(read_env_var "REBOT_PI_USER")"
+fi
+if [ -z "$PI_USER" ]; then
+  PI_USER="pi"
+fi
+
 resolve_host_port() {
   local name="$1"
-  local host="192.168.50.142"
+  local host="raspberrypi.local"
   local port
   port="$(default_port "$name")"
   if [ -n "$PI_HOST" ]; then
     host="$PI_HOST"
   else
     local url
-    url="$(read_env_url "$(env_url_key "$name")")"
+    url="$(read_env_var "$(env_url_key "$name")")"
     if [ -n "$url" ]; then
       local stripped="${url#*://}"
       stripped="${stripped%%/*}"

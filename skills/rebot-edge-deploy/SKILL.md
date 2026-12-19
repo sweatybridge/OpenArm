@@ -16,25 +16,29 @@ verification, and clean rollback.
 
 ## Quick Start (Script — Updates Changed Binaries Only)
 
-Use [deploy_edge.sh](scripts/deploy_edge.sh) (Linux, macOS, WSL, or Git Bash on Windows) to test,
-cross-compile, compare SHA-256 hashes against the Pi, and upload/restart **only** the binaries
-that actually changed:
+Use [scripts/deploy_edge.sh](../../scripts/deploy_edge.sh) (Linux, macOS, WSL, or Git Bash on Windows)
+to test, cross-compile, compare SHA-256 hashes against the Pi, and upload/restart **only** the
+binaries that actually changed:
 
 ```bash
 # Check & deploy both (unchanged binaries are skipped without restarting their service)
-bash skills/rebot-edge-deploy/scripts/deploy_edge.sh
+bash scripts/deploy_edge.sh --user qh812
 
 # Preview what would update without touching the Pi
-bash skills/rebot-edge-deploy/scripts/deploy_edge.sh --dry-run
+bash scripts/deploy_edge.sh --user qh812 --dry-run
 
 # Single binary, or force redeploy even when hash matches
-bash skills/rebot-edge-deploy/scripts/deploy_edge.sh rebot-edge
-bash skills/rebot-edge-deploy/scripts/deploy_edge.sh --targets so101-edge --force
+bash scripts/deploy_edge.sh --user qh812 rebot-edge
+bash scripts/deploy_edge.sh --user qh812 --targets so101-edge --force
 ```
 
+(You can also export `REBOT_PI_USER=qh812` or add `REBOT_PI_USER=qh812` to `examples/host/.env`
+to omit `--user`.)
+
 The script automatically:
-- Resolves each target's Pi host/port from `REBOT_EDGE_URL` / `SO101_EDGE_URL` in
-  `examples/host/.env` (never reading token values; override with `--host` / `--user`).
+- Resolves each target's Pi host/port and optional SSH user from `REBOT_EDGE_URL`,
+  `SO101_EDGE_URL`, and `REBOT_PI_USER` in `examples/host/.env` (never reading token values;
+  override with `--host` / `--user`, fallbacks `raspberrypi.local` and `pi`).
 - Verifies `uname -m` matches `--rust-target` (`arm-unknown-linux-musleabihf` by default) and
   `sudo -n`.
 - Runs `docker build --target test` and `--target bin` (skip with `--skip-tests` / `--skip-build`).
