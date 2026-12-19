@@ -7,6 +7,7 @@ examples/edge-rust/target/
 examples/edge-rust/dist/
 examples/edge-rust/.bench/
 examples/so101-edge/target/
+examples/so101-edge/dist/
 
 # Host local state (examples/host): captures, certs, per-phone calibration,
 # printable tags and generated plans are machine-specific
