@@ -14,6 +14,36 @@ Build, test, and safely roll out updated static Rust edge binaries for both arms
 bench Raspberry Pi Zero W, with pre-deploy idle gates, on-board smoke testing, checksum
 verification, and clean rollback.
 
+## Quick Start (Script — Updates Changed Binaries Only)
+
+Use [deploy_edge.sh](scripts/deploy_edge.sh) (Linux, macOS, WSL, or Git Bash on Windows) to test,
+cross-compile, compare SHA-256 hashes against the Pi, and upload/restart **only** the binaries
+that actually changed:
+
+```bash
+# Check & deploy both (unchanged binaries are skipped without restarting their service)
+bash skills/rebot-edge-deploy/scripts/deploy_edge.sh
+
+# Preview what would update without touching the Pi
+bash skills/rebot-edge-deploy/scripts/deploy_edge.sh --dry-run
+
+# Single binary, or force redeploy even when hash matches
+bash skills/rebot-edge-deploy/scripts/deploy_edge.sh rebot-edge
+bash skills/rebot-edge-deploy/scripts/deploy_edge.sh --targets so101-edge --force
+```
+
+The script automatically:
+- Resolves each target's Pi host/port from `REBOT_EDGE_URL` / `SO101_EDGE_URL` in
+  `examples/host/.env` (never reading token values; override with `--host` / `--user`).
+- Verifies `uname -m` matches `--rust-target` (`arm-unknown-linux-musleabihf` by default) and
+  `sudo -n`.
+- Runs `docker build --target test` and `--target bin` (skip with `--skip-tests` / `--skip-build`).
+- Compares local vs. remote SHA-256 and skips upload/stop/restart for any unchanged binary.
+- Gates only the changed targets on `playing=false` / `teleop_active=false`, runs `--help` on the
+  Pi before stopping the service, backs up to `/tmp/<bin>.bak`, installs `0755 root:root`,
+  verifies post-restart SHA-256 + `/health` `ok:true` (rolling back automatically on failure), and
+  removes `.bak` only after verification succeeds.
+
 ## Targets & Bench Layout
 
 | Crate | Binary | Default Target | Pi Install Path | Systemd Unit | Port | Host `.env` Key |
