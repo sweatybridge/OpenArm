@@ -21,11 +21,13 @@
   const INST_WRITE = 0x03;
   const INST_SYNC_READ = 0x82;
   const ADDR_MIN_POSITION_LIMIT = 9; // 4 bytes: min_position_limit (u16 LE) + max_position_limit (u16 LE)
+  const ADDR_HOMING_OFFSET = 31; // 2 bytes: sign-magnitude u16 LE (bit 11 = sign, bits 0..10 = magnitude)
   const ADDR_TORQUE_ENABLE = 40;
   const ADDR_PRESENT_POSITION = 56;
   const STS_RESOLUTION = 4096;
   const STS_MIDPOINT = 2047;
   const MIN_CALIBRATED_SPAN = 100; // matches so101-edge MIN_SWEEP_STEPS
+  const FULL_TURN_IDS = new Set([5]); // wrist_roll: LeRobot calibrates full-turn with 0..4095 limits + non-zero Homing_Offset
   const DEFAULT_IDS = [1, 2, 3, 4, 5, 6];
   const JOINT_NAMES = [
     "shoulder_pan",
@@ -351,12 +353,22 @@
         const p = paramsById[id];
         const rMin = p[0] | (p[1] << 8);
         const rMax = p[2] | (p[3] << 8);
-        const ok =
+        const isFullRange = rMin === 0 && rMax === STS_RESOLUTION - 1;
+        let ok =
           rMin >= 0 &&
           rMax < STS_RESOLUTION &&
           rMax > rMin &&
           (rMax - rMin) >= MIN_CALIBRATED_SPAN &&
-          !(rMin === 0 && rMax === STS_RESOLUTION - 1);
+          !isFullRange;
+        if (!ok && isFullRange && FULL_TURN_IDS.has(id)) {
+          await this._write(buildReadPacket(id, ADDR_HOMING_OFFSET, 2));
+          const replies = await this._readPackets(1, 30);
+          const reply = replies.find((pkt) => pkt.id === id && pkt.error === 0 && pkt.params && pkt.params.length === 2);
+          if (reply) {
+            const rawOffset = reply.params[0] | (reply.params[1] << 8);
+            ok = (rawOffset & 0x07ff) !== 0;
+          }
+        }
         if (!ok) {
           uncalibrated.push(id);
           continue;
@@ -814,6 +826,7 @@
     STS_MIDPOINT,
     STS_RESOLUTION,
     ADDR_MIN_POSITION_LIMIT,
+    ADDR_HOMING_OFFSET,
     ADDR_TORQUE_ENABLE,
     ADDR_PRESENT_POSITION,
     feetechChecksum,

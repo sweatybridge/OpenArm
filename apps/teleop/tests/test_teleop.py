@@ -62,6 +62,10 @@ class TestSo101ToSo101Teleop(unittest.TestCase):
         self.assertEqual(r1["state"], "waiting_match")
         self.assertFalse(r1["send_to_edge"])
         self.assertGreater(r1["match_err_rad"], 0.15)
+        self.assertEqual(r1["match_joint"], "shoulder_pan")
+        self.assertEqual(r1["match_joint_idx"], 1)
+        self.assertAlmostEqual(r1["match_delta_rad"], 0.8, places=3)
+        self.assertEqual(len(r1["q_leader"]), 6)
 
         # Bring leader within tolerance -> unlocks tracking
         r2 = sess.process_frame({"seq": 2, "q": [0.05, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": True}, now_s=1.02)
@@ -114,6 +118,75 @@ class TestSo101ToSo101Teleop(unittest.TestCase):
         # Must not jump by more than max_step_rad in one tick
         self.assertLessEqual(abs(r["q_cmd"][0] - 0.0), 0.05 + 1e-6)
         self.assertLessEqual(r["q_cmd"][5], so101_ik.GRIPPER["upper"] + 1e-6)
+
+    def test_initial_follower_q_past_urdf_stop_clamped_for_keepalives(self):
+        cfg = teleop.TeleopConfig(arm_id="so101", arm_kind="so101")
+        sess = teleop.TeleopSession(
+            "s_clamp",
+            cfg,
+            initial_follower_q=np.array([0.05, -1.804, 1.68, 1.35, -1.59, 2.05]),
+        )
+        self.assertAlmostEqual(sess.q_cmd[1], float(so101_ik.LIMITS[1, 0]), places=5)
+        self.assertAlmostEqual(sess.q_cmd[5], float(so101_ik.GRIPPER["upper"]), places=5)
+
+        r1 = sess.process_frame({"seq": 1, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.5], "clutch": False}, now_s=1.00)
+        self.assertFalse(r1["send_to_edge"])
+        r2 = sess.process_frame({"seq": 2, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.5], "clutch": False}, now_s=1.20)
+        self.assertTrue(r2["send_to_edge"])
+        self.assertTrue(r2["keepalive"])
+        for i in range(5):
+            self.assertGreaterEqual(r2["q_cmd"][i], float(so101_ik.LIMITS[i, 0]) - 1e-5)
+            self.assertLessEqual(r2["q_cmd"][i], float(so101_ik.LIMITS[i, 1]) + 1e-5)
+        self.assertGreaterEqual(r2["q_cmd"][5], float(so101_ik.GRIPPER["lower"]) - 1e-5)
+        self.assertLessEqual(r2["q_cmd"][5], float(so101_ik.GRIPPER["upper"]) + 1e-5)
+
+    def test_smooth_align_gradually_slews_to_leader_and_halts_on_clutch_release(self):
+        cfg = teleop.TeleopConfig(
+            arm_id="so101",
+            arm_kind="so101",
+            hz=50,
+            smooth_align=True,
+            align_vel_rad_s=0.6,
+            max_step_rad=0.08,
+        )
+        q_init = np.array([0.05, -1.74533, 1.68, 1.35, -1.59, 0.015])
+        sess = teleop.TeleopSession("s_align", cfg, initial_follower_q=q_init)
+        max_align_step = 0.6 / 50.0  # 0.012 rad/tick
+
+        r1 = sess.process_frame({"seq": 1, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.5], "clutch": True}, now_s=1.00)
+        self.assertEqual(r1["state"], "aligning")
+        self.assertTrue(r1["send_to_edge"])
+        self.assertEqual(r1["match_joint"], "shoulder_lift")
+        self.assertLessEqual(float(np.max(np.abs(np.asarray(r1["q_cmd"]) - q_init))), max_align_step + 1e-5)
+
+        q_mid = np.asarray(r1["q_cmd"], dtype=float)
+        r_rel = sess.process_frame({"seq": 2, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.5], "clutch": False}, now_s=1.02)
+        self.assertEqual(r_rel["state"], "disengaged")
+        self.assertTrue(r_rel["send_to_edge"])
+        self.assertTrue(r_rel.get("clutch_release_hold"))
+        np.testing.assert_allclose(r_rel["q_cmd"], q_mid, atol=1e-5)
+
+        # Re-engage clutch toward a pose where j2 is past the URDF soft stop (-1.95 < -1.74533).
+        # Clamped target ensures alignment still converges cleanly into tracking.
+        prev_q = q_mid.copy()
+        target_q = [0.0, -1.95, 0.0, 0.0, 0.0, 0.5]
+        last = r_rel
+        for seq in range(3, 185):
+            last = sess.process_frame(
+                {"seq": seq, "q": target_q, "clutch": True},
+                now_s=1.0 + seq * 0.02,
+            )
+            cur_q = np.asarray(last["q_cmd"], dtype=float)
+            if last["state"] == "aligning":
+                self.assertLessEqual(float(np.max(np.abs(cur_q - prev_q))), max_align_step + 1e-5)
+            prev_q = cur_q
+
+        self.assertEqual(last["state"], "tracking")
+        for i in range(5):
+            self.assertGreaterEqual(last["q_cmd"][i], float(so101_ik.LIMITS[i, 0]) - 1e-5)
+            self.assertLessEqual(last["q_cmd"][i], float(so101_ik.LIMITS[i, 1]) + 1e-5)
+        self.assertGreaterEqual(last["q_cmd"][5], float(so101_ik.GRIPPER["lower"]) - 1e-5)
+        self.assertLessEqual(last["q_cmd"][5], float(so101_ik.GRIPPER["upper"]) + 1e-5)
 
 
 class TestSo101ToB601CartesianTeleop(unittest.TestCase):
@@ -604,7 +677,7 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
           return merged;
         }}
 
-        function makeFakePort(limitsById, gripTick) {{
+        function makeFakePort(limitsById, gripTick, homingOffsetsById = {{}}) {{
           const queue = [];
           let waiter = null;
           const state = {{ closed: false }};
@@ -647,6 +720,9 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
                         lim[1] & 0xff, (lim[1] >> 8) & 0xff,
                       ]));
                     }}
+                  }} else if (inst === 0x02 && pkt[5] === T.ADDR_HOMING_OFFSET && pkt[6] === 2) {{
+                    const off = homingOffsetsById[id] || 0;
+                    push(makeReply(id, [off & 0xff, (off >> 8) & 0xff]));
                   }} else if (inst === 0x82 && pkt[5] === T.ADDR_PRESENT_POSITION) {{
                     const replies = [];
                     for (let sid = 1; sid <= 6; sid += 1) {{
@@ -704,6 +780,30 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
           }}
           assert.ok(errMsg.includes('uncalibrated') && errMsg.includes('2') && errMsg.includes('6'), 'unexpected error: ' + errMsg);
           assert.strictEqual(badPort.state.closed, true, 'serial port must be closed on rejection');
+
+          // 3. LeRobot calibrated full-turn ID 5 (0..4095 + non-zero Homing_Offset) -> accepted
+          const fullTurnLimits = {{
+            1: [800, 3300], 2: [900, 3200], 3: [950, 3150],
+            4: [900, 3200], 5: [0, 4095], 6: [2000, 3000],
+          }};
+          const busFullTurn = new T.WebSerialFeetechBus(makeFakePort(fullTurnLimits, 2500, {{ 5: 0x0962 }}));
+          await busFullTurn.open();
+          assert.deepStrictEqual(busFullTurn.calibration.wrist_roll, {{ id: 5, range_min: 0, range_max: 4095 }});
+          await busFullTurn.close();
+
+          // 4. Factory uncalibrated full-turn ID 5 (0..4095 + zero or -0 Homing_Offset) -> rejected
+          for (const zeroOff of [0, 0x0800]) {{
+            const uncalPort5 = makeFakePort(fullTurnLimits, 2047, {{ 5: zeroOff }});
+            const busUncal5 = new T.WebSerialFeetechBus(uncalPort5);
+            let err5 = '';
+            try {{
+              await busUncal5.open();
+            }} catch (err) {{
+              err5 = String(err.message || err);
+            }}
+            assert.ok(err5.includes('uncalibrated') && err5.includes('5'), 'expected uncalibrated ID 5 for offset ' + zeroOff + ', got: ' + err5);
+            assert.strictEqual(uncalPort5.state.closed, true, 'serial port must be closed on ID 5 rejection');
+          }}
 
           console.log('EEPROM_AUTO_CAL_OK');
         }})().catch((err) => {{ console.error(err); process.exit(1); }});
@@ -1307,6 +1407,13 @@ const T = require({json.dumps(str(js_path))});
         sess_s = teleop.TeleopSession("s_self_s", cfg_s, initial_follower_q=np.array([0.0, 0.3, -0.3, 0.2, 0.0, 0.6]))
         self.assertGreater(sess_s._self_collision_clearance(sess_s.q_cmd), 0.05)
 
+        # Normal low-in-front-of-base poses must not false-trigger collision_hold when dipping downward.
+        for q_low in (
+            np.array([0.19, -1.00, 1.22, 1.20, -1.57, 0.0]),
+            np.array([0.0, -0.7, 1.2, 1.1, 0.0, 0.0]),
+        ):
+            self.assertGreater(sess_s._self_collision_clearance(q_low), 0.01)
+
         # Folding SO-101 wrist tightly back into the shoulder must yield negative clearance and block deepening.
         folded = np.array([0.0, -1.5, 1.6, 1.4, 0.0, 0.6])
         self.assertLess(sess_s._self_collision_clearance(folded), 0.0)
@@ -1315,6 +1422,25 @@ const T = require({json.dumps(str(js_path))});
         r_hold = sess_fold.process_frame({"seq": 2, "q": [0.0, 0.0, 0.0, 0.15, 0.0, 0.6], "clutch": True}, now_s=1.02)
         self.assertEqual(r_hold["state"], "collision_hold")
         self.assertLess(r_hold["self_clearance_m"], 0.0)
+
+        # In 1:1 matched SO-101 tracking, skip self-collision hold once aligned.
+        cfg_direct = teleop.TeleopConfig(arm_id="so101", arm_kind="so101", relative_clutch=False, smooth_align=False, max_step_rad=0.08)
+        sess_direct = teleop.TeleopSession("s_direct", cfg_direct, initial_follower_q=folded)
+        r_trk = sess_direct.process_frame(
+            {"seq": 1, "q": [0.0, -1.5, 1.6, 1.45, 0.0, 0.6], "clutch": True},
+            now_s=1.0,
+        )
+        self.assertEqual(r_trk["state"], "tracking")
+
+        # During smooth_align catch-up (before matched), self-collision must still block deepening a fold.
+        cfg_align = teleop.TeleopConfig(arm_id="so101", arm_kind="so101", relative_clutch=False, smooth_align=True, max_step_rad=0.08)
+        sess_align = teleop.TeleopSession("s_align_col", cfg_align, initial_follower_q=folded)
+        r_align_hold = sess_align.process_frame(
+            {"seq": 1, "q": [0.0, -1.5, 1.6, 1.65, 0.0, 0.6], "clutch": True},
+            now_s=1.0,
+        )
+        self.assertEqual(r_align_hold["state"], "collision_hold")
+        self.assertLess(r_align_hold["self_clearance_m"], 0.0)
 
     def test_p1_clutch_release_sends_immediate_hold_and_retries_on_transient_503(self):
         fail_next = {"status": None}

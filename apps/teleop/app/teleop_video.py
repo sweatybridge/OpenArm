@@ -90,6 +90,26 @@ def single_frame_vbv_kbps(bitrate_kbps: int, fps: int) -> int:
     return max(16, int(round(max(100, bitrate_kbps) / max(1, fps))))
 
 
+_ROTATE_VF = {
+    0: None,
+    90: "transpose=1",
+    180: "hflip,vflip",
+    270: "transpose=2",
+}
+
+
+def normalize_rotate_deg(raw: int | str | None) -> int:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return 0
+    try:
+        deg = int(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"REBOT_USB_ROTATE must be 0, 90, 180, or 270 (got {raw!r})") from exc
+    if deg not in _ROTATE_VF:
+        raise ValueError(f"REBOT_USB_ROTATE must be 0, 90, 180, or 270 (got {deg})")
+    return deg
+
+
 @dataclass(frozen=True)
 class AccessUnit:
     data: bytes
@@ -111,6 +131,7 @@ class VideoSourceSpec:
     bitrate_kbps: int = 2500
     input_format: str = "mjpeg"
     encoder: str = "libx264"
+    rotate_deg: int = 0
 
     def resolved_backend(self) -> str:
         return resolve_capture_backend(self.backend)
@@ -128,9 +149,10 @@ class VideoSourceSpec:
             path = parsed.path or ""
             return {"mode": "rtsp", "detail": f"{host}{path}"}
         backend = self.resolved_backend()
+        rot = f" rot={self.rotate_deg}" if self.rotate_deg else ""
         return {
             "mode": "usb",
-            "detail": f"{backend}:{self.resolved_device()} {self.width}x{self.height}@{self.fps}",
+            "detail": f"{backend}:{self.resolved_device()} {self.width}x{self.height}@{self.fps}{rot}",
         }
 
 
@@ -172,6 +194,7 @@ def _usb_spec_from_env() -> VideoSourceSpec:
         bitrate_kbps=_env_int("REBOT_USB_BITRATE_KBPS", 2500, 100),
         input_format=os.environ.get("REBOT_USB_FORMAT", "mjpeg").strip() or "mjpeg",
         encoder=os.environ.get("REBOT_USB_ENCODER", "libx264").strip() or "libx264",
+        rotate_deg=normalize_rotate_deg(os.environ.get("REBOT_USB_ROTATE", "0")),
     )
 
 
@@ -408,11 +431,13 @@ def build_usb_annexb_cmd(
     bitrate_kbps: int = 2500,
     input_format: str = "mjpeg",
     encoder: str = "libx264",
+    rotate_deg: int = 0,
 ) -> list[str]:
     """Build an FFmpeg command capturing a USB camera straight to raw H.264 Annex-B stdout."""
     resolved_backend = resolve_capture_backend(backend)
     resolved_device = (device or "").strip() or default_capture_device(resolved_backend)
     vbv_buf = single_frame_vbv_kbps(bitrate_kbps, fps)
+    vf = _ROTATE_VF[normalize_rotate_deg(rotate_deg)]
 
     cmd = [
         "ffmpeg",
@@ -450,6 +475,8 @@ def build_usb_annexb_cmd(
         ])
 
     cmd.extend(["-an", "-pix_fmt", "yuv420p"])
+    if vf:
+        cmd.extend(["-vf", vf])
     if encoder.lower().strip() == "h264_nvenc":
         cmd.extend([
             "-c:v", "h264_nvenc",
@@ -472,7 +499,7 @@ def build_usb_annexb_cmd(
         )
         cmd.extend([
             "-c:v", "libx264",
-            "-profile:v", "constrained_baseline",
+            "-profile:v", "baseline",
             "-preset", "ultrafast",
             "-tune", "zerolatency",
             "-bf", "0",
@@ -519,6 +546,7 @@ def build_annexb_cmd(source: VideoSourceSpec) -> list[str]:
             bitrate_kbps=source.bitrate_kbps,
             input_format=source.input_format,
             encoder=source.encoder,
+            rotate_deg=source.rotate_deg,
         )
     if source.mode == "rtsp":
         return build_rtsp_annexb_cmd(source.rtsp_url)

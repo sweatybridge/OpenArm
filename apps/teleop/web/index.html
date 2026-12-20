@@ -263,14 +263,20 @@
       if (msg.reason === "emergency_stop") {
         setStatus("E-Stop triggered", "bad");
       } else if (msg.reason === "fault") {
-        setStatus("arm fault — control released", "bad");
+        setStatus(msg.detail ? `arm fault: ${msg.detail}` : "arm fault — control released", "bad");
       } else {
         setStatus(activePeer ? "watching video" : "idle");
       }
     } else if (isHeldByOther() && !activeControl) {
       setStatus(`watching · controlled (${remoteActiveArm})`, "warn");
     } else if (!msg.active && activePeer && !activeControl) {
-      setStatus("watching video", "ok");
+      if (msg.reason === "fault") {
+        setStatus(msg.detail ? `arm fault: ${msg.detail}` : "arm fault — control released", "bad");
+      } else if (msg.reason === "emergency_stop") {
+        setStatus("E-Stop triggered", "bad");
+      } else {
+        setStatus("watching video", "ok");
+      }
     }
     renderControls();
   }
@@ -343,12 +349,28 @@
             hudState.className = "pill mono warn";
           } else {
             const st = t.state || (t.ok ? "ok" : (t.error || "err"));
-            hudState.textContent = `state: ${st}`;
+            let stateLabel = `state: ${st}`;
+            if ((st === "waiting_match" || st === "aligning") && t.match_joint && typeof t.match_delta_rad === "number") {
+              const sign = t.match_delta_rad >= 0 ? "+" : "";
+              const tol = typeof t.match_tol_rad === "number" ? ` / ±${t.match_tol_rad.toFixed(2)}` : "";
+              stateLabel = `state: ${st} · j${t.match_joint_idx} ${t.match_joint} ${sign}${t.match_delta_rad.toFixed(2)} rad${tol}`;
+            } else if (st === "collision_hold") {
+              if (typeof t.self_clearance_m === "number") {
+                stateLabel = `state: collision_hold (self ${(t.self_clearance_m * 100).toFixed(1)} cm)`;
+              } else if (typeof t.clearance_m === "number") {
+                stateLabel = `state: collision_hold (inter-arm ${(t.clearance_m * 100).toFixed(1)} cm)`;
+              }
+            }
+            hudState.textContent = stateLabel;
             hudState.className = "pill mono " + (st === "tracking" ? "ok" : (t.ok ? "warn" : "bad"));
           }
           if (typeof t.seq === "number") hudSeq.textContent = `seq: ${t.seq}`;
           if (Array.isArray(t.q_cmd)) {
-            footerJoints.textContent = "q_cmd: [" + t.q_cmd.map((v) => Number(v).toFixed(3)).join(", ") + "]";
+            let txt = "q_cmd: [" + t.q_cmd.map((v) => Number(v).toFixed(3)).join(", ") + "]";
+            if (Array.isArray(t.q_leader)) {
+              txt += " · q_leader: [" + t.q_leader.map((v) => Number(v).toFixed(3)).join(", ") + "]";
+            }
+            footerJoints.textContent = txt;
           }
         },
         onClose: () => {

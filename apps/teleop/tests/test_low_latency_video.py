@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -69,7 +70,7 @@ class TestUsbCameraStream(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-f") + 1], "v4l2")
         self.assertEqual(cmd[cmd.index("-i") + 1], "/dev/video2")
         self.assertIn("libx264", cmd)
-        self.assertIn("constrained_baseline", cmd)
+        self.assertIn("baseline", cmd)
         self.assertIn("zerolatency", cmd)
         self.assertEqual(cmd[cmd.index("-bf") + 1], "0")
         self.assertEqual(cmd[cmd.index("-bufsize") + 1], "42k")
@@ -133,6 +134,30 @@ class TestUsbCameraStream(unittest.TestCase):
         spec_cmd = teleop_video.build_annexb_cmd(spec)
         self.assertEqual(spec_cmd[spec_cmd.index("-f") + 1], "dshow")
         self.assertEqual(spec_cmd[spec_cmd.index("-i") + 1], "video=USB Video Device")
+
+    def test_build_usb_annexb_cmd_rotation(self) -> None:
+        cmd0 = teleop_video.build_usb_annexb_cmd(backend="dshow", device="Cam", rotate_deg=0)
+        self.assertNotIn("-vf", cmd0)
+
+        cmd180 = teleop_video.build_usb_annexb_cmd(backend="dshow", device="Cam", rotate_deg=180)
+        self.assertEqual(cmd180[cmd180.index("-vf") + 1], "hflip,vflip")
+
+        cmd90 = teleop_video.build_usb_annexb_cmd(backend="dshow", device="Cam", rotate_deg=90)
+        self.assertEqual(cmd90[cmd90.index("-vf") + 1], "transpose=1")
+
+        cmd270 = teleop_video.build_usb_annexb_cmd(backend="dshow", device="Cam", rotate_deg=270)
+        self.assertEqual(cmd270[cmd270.index("-vf") + 1], "transpose=2")
+
+        for bad in (45, "180;id"):
+            with self.assertRaises(ValueError):
+                teleop_video.build_usb_annexb_cmd(backend="dshow", device="Cam", rotate_deg=bad)  # type: ignore[arg-type]
+
+        with mock.patch.dict(os.environ, {"REBOT_USB_ROTATE": "180", "REBOT_USB_BACKEND": "dshow", "REBOT_USB_DEVICE": "Cam"}):
+            spec = teleop_video._usb_spec_from_env()
+        self.assertEqual(spec.rotate_deg, 180)
+        self.assertIn("rot=180", spec.public_summary()["detail"])
+        env_cmd = teleop_video.build_annexb_cmd(spec)
+        self.assertEqual(env_cmd[env_cmd.index("-vf") + 1], "hflip,vflip")
 
 
 class TestAnnexBSplitterAndChunking(unittest.TestCase):

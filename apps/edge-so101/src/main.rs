@@ -149,6 +149,16 @@ fn default_feetech_settings(port: &str, min_voltage: f64, max_voltage: f64) -> F
     }
 }
 
+/// Compute the gripper `offset_radians` that anchors calibrated `range_min` (physically closed)
+/// at `0.0 rad`, matching the SO-101 URDF / `so101_ik` / Web Serial leader convention
+/// (`closed = 0.0 rad`, `open = 1.5..1.745 rad`) regardless of whether calibration centered the
+/// gripper midpoint (`range_min ~ 1361`) or the closed stop (`range_min ~ 2047`) at 2047 ticks.
+fn gripper_offset_from_calibration(cal: &MotorCalibration) -> f64 {
+    const ENCODER_MIDPOINT: f64 = 2047.0;
+    const STS3215_STEPS: f64 = 4096.0;
+    -((cal.range_min as f64) - ENCODER_MIDPOINT) * std::f64::consts::TAU / STS3215_STEPS
+}
+
 /// Build a validated `FeetechConfig` either from a real LeRobot calibration JSON
 /// or from a neutral zero-centered mock calibration for offline validation.
 fn build_feetech_config(hw: &HardwareArgs) -> anyhow::Result<FeetechConfig> {
@@ -230,8 +240,12 @@ fn build_feetech_config(hw: &HardwareArgs) -> anyhow::Result<FeetechConfig> {
         .get(&6)
         .cloned()
         .context("missing calibration for gripper motor 6")?;
+    let mut gripper_motor = make_motor(So101Joint::Gripper, 6, gripper_cal.clone());
+    if hw.calibration.is_some() {
+        gripper_motor.offset_radians = gripper_offset_from_calibration(&gripper_cal);
+    }
     let gripper = Some(FeetechGripper {
-        motor: make_motor(So101Joint::Gripper, 6, gripper_cal),
+        motor: gripper_motor,
         force_fraction: hw.gripper_force.clamp(0.05, 1.0),
     });
 
@@ -1931,6 +1945,57 @@ mod tests {
         servos
             .preflight()
             .expect("preflight must pass after calibrate EEPROM + JSON commit");
+    }
+
+    #[test]
+    fn gripper_calibration_anchors_closed_at_zero_rad() {
+        let cal_json = serde_json::json!({
+            "shoulder_pan":  { "id": 1, "drive_mode": 0, "homing_offset": 2039, "range_min": 788,  "range_max": 3306 },
+            "shoulder_lift": { "id": 2, "drive_mode": 0, "homing_offset": 1817, "range_min": 866,  "range_max": 3228 },
+            "elbow_flex":    { "id": 3, "drive_mode": 0, "homing_offset": 1859, "range_min": 952,  "range_max": 3143 },
+            "wrist_flex":    { "id": 4, "drive_mode": 0, "homing_offset": -1203, "range_min": 882, "range_max": 3213 },
+            "wrist_roll":    { "id": 5, "drive_mode": 0, "homing_offset": 679,  "range_min": 133,  "range_max": 3962 },
+            "gripper":       { "id": 6, "drive_mode": 0, "homing_offset": 1674, "range_min": 1361, "range_max": 2734 }
+        });
+        let tmp = std::env::temp_dir().join(format!("so101-grip-cal-{}.json", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_string(&cal_json).unwrap()).unwrap();
+        let hw = HardwareArgs {
+            mock: false,
+            calibration: Some(tmp.clone()),
+            ..HardwareArgs::default()
+        };
+        let cfg = build_feetech_config(&hw).expect("build_feetech_config with real calibration");
+        let _ = std::fs::remove_file(&tmp);
+
+        let grip_offset = cfg.gripper.as_ref().unwrap().motor.offset_radians;
+        assert!((grip_offset - 1.05231).abs() < 1e-4, "unexpected grip_offset: {grip_offset}");
+
+        let bus = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let mut servos = Servos::new(bus, cfg).unwrap();
+        let fb0 = servos.read_feedback().unwrap();
+        assert!(
+            fb0.gripper_angle.unwrap().abs() < 0.005,
+            "closed gripper must read ~0.0 rad, got {:?}",
+            fb0.gripper_angle
+        );
+
+        servos.enable().unwrap();
+        servos.command_gripper(0.0).unwrap();
+        servos.command_gripper(1.5).unwrap();
+        let fb_open = servos.read_feedback().unwrap();
+        assert!(
+            (fb_open.gripper_angle.unwrap() - 1.5).abs() < 0.005,
+            "open gripper must read ~1.5 rad, got {:?}",
+            fb_open.gripper_angle
+        );
+
+        let closed_near_mid = MotorCalibration {
+            homing_offset: 0,
+            range_min: 2035,
+            range_max: 3507,
+        };
+        let off_mid = gripper_offset_from_calibration(&closed_near_mid);
+        assert!((off_mid - 0.01841).abs() < 1e-4, "unexpected closed-near-mid offset: {off_mid}");
     }
 
     #[test]

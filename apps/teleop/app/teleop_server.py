@@ -90,7 +90,7 @@ def _check_auth(request: web.Request) -> web.Response | None:
     return None
 
 
-def _broadcast_control_status(app: web.Application, *, reason: str = "") -> None:
+def _broadcast_control_status(app: web.Application, *, reason: str = "", detail: str = "") -> None:
     manager: teleop.TeleopManager = app[APP_MANAGER]
     peers: dict[str, teleop_webrtc.WebRTCTeleopPeer] = app[APP_PEERS]
     st = manager.status()
@@ -105,6 +105,8 @@ def _broadcast_control_status(app: web.Application, *, reason: str = "") -> None
     }
     if reason:
         event["reason"] = reason
+    if detail:
+        event["detail"] = detail
     for peer in list(peers.values()):
         peer.send_event(event)
 
@@ -200,12 +202,14 @@ async def handle_teleop_start(request: web.Request) -> web.Response:
     start_body: dict[str, Any] = {
         "arm": body.get("arm") or request.app[APP_DEFAULT_ARM],
         "relative_clutch": _env_truthy("REBOT_TELEOP_RELATIVE_CLUTCH", "0"),
+        "smooth_align": _env_truthy("REBOT_TELEOP_SMOOTH_ALIGN", "0"),
         "allow_unverified_partner": _env_truthy("REBOT_TELEOP_ALLOW_NO_PARTNER", "0"),
     }
     for env_name, key in (
         ("REBOT_TELEOP_HZ", "hz"),
         ("REBOT_TELEOP_WATCHDOG_MS", "watchdog_ms"),
         ("REBOT_TELEOP_MAX_STEP_RAD", "max_step_rad"),
+        ("REBOT_TELEOP_ALIGN_VEL_RAD_S", "align_vel_rad_s"),
         ("REBOT_TELEOP_POS_SCALE", "pos_scale"),
         ("REBOT_TELEOP_MIN_Z", "min_z"),
     ):
@@ -317,8 +321,15 @@ async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
             reply = await asyncio.to_thread(manager.frame, frame_payload, peer_id=peer_id)
             if reply.get("session_released") or reply.get("fault") or reply.get("edge_ok") is False:
                 # Edge fault/abort released control; notify viewers while keeping video alive.
+                detail = str(reply.get("fault") or reply.get("edge_error") or "")
+                logging.warning(
+                    "teleop edge error (released=%s, edge_ok=%s): %s",
+                    bool(reply.get("session_released")),
+                    reply.get("edge_ok"),
+                    detail or "unknown",
+                )
                 if manager.active_arm_id() is None:
-                    _broadcast_control_status(request.app, reason="fault")
+                    _broadcast_control_status(request.app, reason="fault", detail=detail)
             return 200, reply
         except RuntimeError as exc:
             return 409, {"ok": False, "error": str(exc)}
@@ -329,8 +340,9 @@ async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
         except ValueError as exc:
             return 400, {"ok": False, "error": str(exc)}
         except ConnectionError as exc:
+            logging.warning("teleop edge connection error: %s", exc)
             if manager.active_arm_id() is None:
-                _broadcast_control_status(request.app, reason="fault")
+                _broadcast_control_status(request.app, reason="fault", detail=str(exc))
             return 502, {"ok": False, "error": str(exc), "session_released": True}
 
     async def _on_stop_control(pid: str, is_estop: bool) -> None:
