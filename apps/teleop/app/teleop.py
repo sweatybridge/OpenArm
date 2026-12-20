@@ -46,9 +46,8 @@ DEFAULT_MAX_STEP_RAD = 0.08  # 4.0 rad/s at 50 Hz
 MAX_STEP_RAD = 0.12
 MAX_VEL_RAD_S = 6.0  # angular velocity ceiling independent of hz
 DEFAULT_POSE_MATCH_TOL_RAD = 0.15
-DEFAULT_SO101_GRIP_MATCH_TOL_RAD = 0.20
 DEFAULT_B601_GRIP_MATCH_TOL_RAD = 0.50
-DEFAULT_ALIGN_VEL_RAD_S = 0.6  # gentle catch-up rate during smooth_align (~34 deg/s)
+DEFAULT_ALIGN_VEL_RAD_S = 0.6  # gentle catch-up rate during smooth alignment (~34 deg/s)
 MIN_ALIGN_VEL_RAD_S = 0.1
 MAX_ALIGN_VEL_RAD_S = 1.2
 SO101_JOINT_LABELS = (
@@ -164,8 +163,6 @@ class TeleopConfig:
     watchdog_ms: int = DEFAULT_WATCHDOG_MS
     max_step_rad: float = DEFAULT_MAX_STEP_RAD
     pose_match_tol_rad: float = DEFAULT_POSE_MATCH_TOL_RAD
-    relative_clutch: bool = False  # if True in joint mode, clutch uses delta joints instead of pose match
-    smooth_align: bool = False  # if True in SO-101 joint mode, ease toward leader while clutch is held
     align_vel_rad_s: float = DEFAULT_ALIGN_VEL_RAD_S
     pos_scale: float = DEFAULT_POS_SCALE
     rot_weight: float = DEFAULT_ROT_WEIGHT
@@ -240,11 +237,9 @@ class TeleopSession:
         self.matched: bool = False
         self.clutch_active: bool = False
         self._gripper_matched: bool = False
-        self._leader_ref_q: np.ndarray | None = None
-        self._follower_ref_q: np.ndarray | None = None
         self._leader_ref_T: np.ndarray | None = None
         self._follower_ref_T: np.ndarray | None = None
-        self.state: str = "waiting_match" if (self.config.mode == "joint" and not self.config.relative_clutch) else "disengaged"
+        self.state: str = "disengaged"
 
     def _clamp_so101(self, q6: np.ndarray) -> np.ndarray:
         out = np.asarray(q6, dtype=float).copy()
@@ -393,8 +388,6 @@ class TeleopSession:
             self.clutch_active = False
             self.matched = False
             self._gripper_matched = False
-            self._leader_ref_q = None
-            self._follower_ref_q = None
             self._leader_ref_T = None
             self._follower_ref_T = None
             self.state = "disengaged"
@@ -418,84 +411,45 @@ class TeleopSession:
         t_now: float,
         partner_q: list[float] | None,
     ) -> dict[str, Any]:
-        gripper_waiting = False
         aligning = False
         align_extra: dict[str, Any] = {}
         step_limit = self.config.max_step_rad
-        if self.config.relative_clutch:
-            if not self.clutch_active:
-                self.clutch_active = True
-                self._leader_ref_q = q_filt.copy()
-                self._follower_ref_q = self.q_cmd.copy()
-                self._gripper_matched = (
-                    abs(float(q_filt[5]) - float(self.q_cmd[5])) <= DEFAULT_SO101_GRIP_MATCH_TOL_RAD
+        target_clamped = self._clamp_so101(q_filt)
+        if not self.matched:
+            # Compare against clamped target so a leader past a soft stop still finishes aligning.
+            diffs = target_clamped[:6] - self.q_cmd[:6]
+            abs_diffs = np.abs(diffs)
+            worst_idx = int(np.argmax(abs_diffs))
+            err = float(abs_diffs[worst_idx])
+            if err > self.config.pose_match_tol_rad:
+                aligning = True
+                align_step = min(
+                    self.config.max_step_rad,
+                    self.config.align_vel_rad_s / float(self.config.hz),
                 )
-            target = self._follower_ref_q + (q_filt - self._leader_ref_q)
-            if not self._gripper_matched:
-                if abs(float(q_filt[5]) - float(self.q_cmd[5])) <= DEFAULT_SO101_GRIP_MATCH_TOL_RAD:
-                    self._gripper_matched = True
-            if self._gripper_matched:
-                target[5] = q_filt[5]
+                alpha = min(1.0, align_step / err)
+                target = self.q_cmd + diffs * alpha
+                step_limit = align_step
+                align_extra = {
+                    "match_err_rad": round(err, 4),
+                    "match_tol_rad": self.config.pose_match_tol_rad,
+                    "match_joint": SO101_JOINT_LABELS[worst_idx],
+                    "match_joint_idx": worst_idx + 1,
+                    "match_delta_rad": round(float(diffs[worst_idx]), 4),
+                }
             else:
-                target[5] = self.q_cmd[5]
-                gripper_waiting = True
-        else:
-            target_clamped = self._clamp_so101(q_filt)
-            if not self.matched:
-                if self.config.smooth_align:
-                    # Compare against clamped target so a leader past a soft stop still finishes aligning.
-                    diffs = target_clamped[:6] - self.q_cmd[:6]
-                    abs_diffs = np.abs(diffs)
-                    worst_idx = int(np.argmax(abs_diffs))
-                    err = float(abs_diffs[worst_idx])
-                    if err > self.config.pose_match_tol_rad:
-                        aligning = True
-                        align_step = min(
-                            self.config.max_step_rad,
-                            self.config.align_vel_rad_s / float(self.config.hz),
-                        )
-                        alpha = min(1.0, align_step / err)
-                        target = self.q_cmd + diffs * alpha
-                        step_limit = align_step
-                        align_extra = {
-                            "match_err_rad": round(err, 4),
-                            "match_tol_rad": self.config.pose_match_tol_rad,
-                            "match_joint": SO101_JOINT_LABELS[worst_idx],
-                            "match_joint_idx": worst_idx + 1,
-                            "match_delta_rad": round(float(diffs[worst_idx]), 4),
-                        }
-                    else:
-                        self.matched = True
-                        target = q_filt
-                else:
-                    # Check all 6 joints including gripper so re-engaging clutch never drops/crushes payloads.
-                    diffs = q_filt[:6] - self.q_cmd[:6]
-                    abs_diffs = np.abs(diffs)
-                    worst_idx = int(np.argmax(abs_diffs))
-                    err = float(abs_diffs[worst_idx])
-                    if err > self.config.pose_match_tol_rad:
-                        self.state = "waiting_match"
-                        return self._hold_reply(
-                            seq,
-                            t_now,
-                            match_err_rad=round(err, 4),
-                            match_tol_rad=self.config.pose_match_tol_rad,
-                            match_joint=SO101_JOINT_LABELS[worst_idx],
-                            match_joint_idx=worst_idx + 1,
-                            match_delta_rad=round(float(diffs[worst_idx]), 4),
-                        )
-                    self.matched = True
-                    target = q_filt
-            else:
+                self.matched = True
                 target = q_filt
-            self.clutch_active = True
+        else:
+            target = q_filt
+        self.clutch_active = True
 
         candidate = self._clamp_so101(clamp_slew(self.q_cmd, target, step_limit))
         # For 1:1 matched SO-101 leader->follower tracking, both arms share identical linkage
         # geometry and mechanical stops, so skip the coarse capsule self-collision hold once
-        # aligned. Keep self-collision active during relative_clutch offsets and smooth_align
-        # catch-up (where the follower moves through poses the leader is not physically in).
-        if self.config.relative_clutch or aligning:
+        # aligned. Keep self-collision active during smooth alignment catch-up (where the
+        # follower moves through intermediate poses the leader is not physically in).
+        if aligning:
             self_clr = self._self_collision_clearance(candidate)
             if self_clr < DEFAULT_SELF_CLEARANCE_M and self_clr < self._self_collision_clearance(self.q_cmd) - 1e-6:
                 self.state = "collision_hold"
@@ -528,8 +482,6 @@ class TeleopSession:
         }
         if self.last_leader_q is not None:
             out["q_leader"] = [round(float(v), 5) for v in self.last_leader_q]
-        if gripper_waiting:
-            out["gripper_waiting_match"] = True
         return out
 
     def _step_b601_cartesian(
@@ -734,8 +686,6 @@ class TeleopManager:
                 watchdog_ms=int(body["watchdog_ms"]) if body.get("watchdog_ms") is not None else DEFAULT_WATCHDOG_MS,
                 max_step_rad=float(body["max_step_rad"]) if body.get("max_step_rad") is not None else DEFAULT_MAX_STEP_RAD,
                 pose_match_tol_rad=float(body["pose_match_tol_rad"]) if body.get("pose_match_tol_rad") is not None else DEFAULT_POSE_MATCH_TOL_RAD,
-                relative_clutch=bool(body.get("relative_clutch", False)),
-                smooth_align=bool(body.get("smooth_align", False)),
                 align_vel_rad_s=float(body["align_vel_rad_s"]) if body.get("align_vel_rad_s") is not None else DEFAULT_ALIGN_VEL_RAD_S,
                 pos_scale=float(body["pos_scale"]) if body.get("pos_scale") is not None else DEFAULT_POS_SCALE,
                 rot_weight=float(body["rot_weight"]) if body.get("rot_weight") is not None else DEFAULT_ROT_WEIGHT,

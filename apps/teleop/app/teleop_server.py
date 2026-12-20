@@ -197,19 +197,16 @@ async def handle_teleop_start(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "unknown or disconnected peer_id"}, status=404)
 
     # Safety-critical motion parameters (hz, watchdog_ms, max_step_rad, pos_scale, min_z,
-    # relative_clutch, allow_unverified_partner) are owned by server configuration/env,
-    # never loosened by untrusted client requests.
+    # allow_unverified_partner) are owned by server configuration/env, never loosened by
+    # untrusted client requests.
     start_body: dict[str, Any] = {
         "arm": body.get("arm") or request.app[APP_DEFAULT_ARM],
-        "relative_clutch": _env_truthy("REBOT_TELEOP_RELATIVE_CLUTCH", "0"),
-        "smooth_align": _env_truthy("REBOT_TELEOP_SMOOTH_ALIGN", "0"),
         "allow_unverified_partner": _env_truthy("REBOT_TELEOP_ALLOW_NO_PARTNER", "0"),
     }
     for env_name, key in (
         ("REBOT_TELEOP_HZ", "hz"),
         ("REBOT_TELEOP_WATCHDOG_MS", "watchdog_ms"),
         ("REBOT_TELEOP_MAX_STEP_RAD", "max_step_rad"),
-        ("REBOT_TELEOP_ALIGN_VEL_RAD_S", "align_vel_rad_s"),
         ("REBOT_TELEOP_POS_SCALE", "pos_scale"),
         ("REBOT_TELEOP_MIN_Z", "min_z"),
     ):

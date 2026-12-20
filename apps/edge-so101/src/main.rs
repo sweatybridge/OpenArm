@@ -55,8 +55,73 @@ fn parse_voltage_preset(raw: &str) -> anyhow::Result<(f64, f64)> {
 }
 const GRIPPER_STALL_ERROR_RAD: f64 = 0.08;
 const GRIPPER_STALL_MIN_S: f64 = 0.15;
+const GRIPPER_STALL_PROGRESS_RAD: f64 = 0.025;
 const MAX_START_AHEAD_MS: u64 = 30_000;
 const MAX_START_STALE_MS: u64 = 5_000;
+
+/// Motion-progress-aware closing-stall latch for the SO-101 gripper (motor 6).
+/// Resets the stall dwell timer while the jaw is still actively closing so slow
+/// moves never false-latch mid-open; releases once commanded open past `latched + 0.04`.
+#[derive(Debug, Default)]
+struct GripperStallTracker {
+    anchor: Option<(Instant, f64)>,
+    stalled_ticks: u32,
+    latched_angle: Option<f64>,
+}
+
+impl GripperStallTracker {
+    fn effective_command(&mut self, raw_grip: f64) -> f64 {
+        if let Some(latched) = self.latched_angle
+            && raw_grip > latched + 0.04
+        {
+            self.latched_angle = None;
+            self.anchor = None;
+            self.stalled_ticks = 0;
+        }
+        self.latched_angle.unwrap_or(raw_grip)
+    }
+
+    fn observe_feedback(
+        &mut self,
+        raw_grip: f64,
+        meas_g: f64,
+        stall_s: f64,
+        now: Instant,
+        fast_test_mode: bool,
+    ) -> Option<f64> {
+        if stall_s <= 0.0 || self.latched_angle.is_some() {
+            return None;
+        }
+        if meas_g - raw_grip > GRIPPER_STALL_ERROR_RAD {
+            match self.anchor {
+                None => {
+                    self.anchor = Some((now, meas_g));
+                    self.stalled_ticks = 1;
+                }
+                Some((since, anchor_g)) => {
+                    if meas_g < anchor_g - GRIPPER_STALL_PROGRESS_RAD {
+                        // Jaw is still actively closing — reset stall timer.
+                        self.anchor = Some((now, meas_g));
+                        self.stalled_ticks = 1;
+                    } else {
+                        self.stalled_ticks = self.stalled_ticks.saturating_add(1);
+                        let dwell = Duration::from_secs_f64(stall_s.max(GRIPPER_STALL_MIN_S));
+                        if (fast_test_mode && self.stalled_ticks >= 2)
+                            || now.saturating_duration_since(since) >= dwell
+                        {
+                            self.latched_angle = Some(meas_g);
+                            return Some(meas_g);
+                        }
+                    }
+                }
+            }
+        } else {
+            self.anchor = None;
+            self.stalled_ticks = 0;
+        }
+        None
+    }
+}
 
 fn unix_now_ms() -> u64 {
     SystemTime::now()
@@ -326,8 +391,7 @@ fn play_trajectory_on_servos<B: ServoBus>(
     let mut abort_reason: Option<String> = None;
     let mut samples: Vec<serde_json::Value> = Vec::new();
     let mut gripper_contacts: Vec<serde_json::Value> = Vec::new();
-    let mut gripper_stall_since: Option<Instant> = None;
-    let mut gripper_latched_angle: Option<f64> = None;
+    let mut gripper_stall = GripperStallTracker::default();
     let mut prev_gripper_cmd: Option<f64> = None;
     let mut max_err_rad: f64 = 0.0;
     let mut ticks: usize = 0;
@@ -361,13 +425,7 @@ fn play_trajectory_on_servos<B: ServoBus>(
         if has_gripper {
             let raw_grip = wp.q[5];
             // Release latch once trajectory commands opening again (increasing angle).
-            if let Some(latched) = gripper_latched_angle
-                && raw_grip > latched + 0.04
-            {
-                gripper_latched_angle = None;
-                gripper_stall_since = None;
-            }
-            let effective_grip = gripper_latched_angle.unwrap_or(raw_grip);
+            let effective_grip = gripper_stall.effective_command(raw_grip);
             if let Err(err) = servos.command_gripper(effective_grip) {
                 abort_reason = Some(format!("gripper command failed at waypoint {idx}: {err:#}"));
                 break;
@@ -407,30 +465,22 @@ fn play_trajectory_on_servos<B: ServoBus>(
 
         // Closing-stall contact latch for motor 6 (closing decreases gripper angle toward 0).
         if has_gripper
-            && hw.gripper_stall_s > 0.0
-            && gripper_latched_angle.is_none()
             && let (Some(cmd_g), Some(meas_g)) = (prev_gripper_cmd, fb.gripper_angle)
+            && let Some(latched_g) = gripper_stall.observe_feedback(
+                cmd_g,
+                meas_g,
+                hw.gripper_stall_s,
+                Instant::now(),
+                !pace_realtime,
+            )
         {
-            let closing_blocked = meas_g - cmd_g > GRIPPER_STALL_ERROR_RAD;
-            if closing_blocked {
-                let since = *gripper_stall_since.get_or_insert_with(Instant::now);
-                let dwell = hw.gripper_stall_s.max(GRIPPER_STALL_MIN_S);
-                // In non-realtime tests, allow immediate latch after 3 consecutive blocked ticks.
-                let latched_now = (!pace_realtime && idx >= 2)
-                    || since.elapsed() >= Duration::from_secs_f64(dwell);
-                if latched_now {
-                    gripper_latched_angle = Some(meas_g);
-                    gripper_contacts.push(serde_json::json!({
-                        "waypoint": idx,
-                        "t": wp.t,
-                        "cmd_rad": cmd_g,
-                        "meas_rad": meas_g,
-                        "outcome": "stopped_short",
-                    }));
-                }
-            } else {
-                gripper_stall_since = None;
-            }
+            gripper_contacts.push(serde_json::json!({
+                "waypoint": idx,
+                "t": wp.t,
+                "cmd_rad": cmd_g,
+                "meas_rad": latched_g,
+                "outcome": "stopped_short",
+            }));
         }
 
         ticks += 1;
@@ -639,8 +689,7 @@ fn teleop_loop_on_servos<B: ServoBus>(
 
     let period = Duration::from_secs_f64(1.0 / hz as f64);
     let idle_abort = Duration::from_millis(watchdog_ms) + Duration::from_secs(TELEOP_IDLE_ABORT_S);
-    let mut gripper_stall_since: Option<Instant> = None;
-    let mut gripper_latched_angle: Option<f64> = None;
+    let mut gripper_stall = GripperStallTracker::default();
     let mut follow_err_ticks = [0u32; 5];
 
     while !stop_flag.load(Ordering::SeqCst) {
@@ -669,13 +718,7 @@ fn teleop_loop_on_servos<B: ServoBus>(
             s.fault = Some(format!("teleop command failed: {err:#}"));
             break;
         }
-        if let Some(latched) = gripper_latched_angle
-            && raw_grip > latched + 0.04
-        {
-            gripper_latched_angle = None;
-            gripper_stall_since = None;
-        }
-        let effective_grip = gripper_latched_angle.unwrap_or(raw_grip);
+        let effective_grip = gripper_stall.effective_command(raw_grip);
         if let Err(err) = servos.command_gripper(effective_grip) {
             let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
             s.fault = Some(format!("teleop gripper command failed: {err:#}"));
@@ -690,16 +733,13 @@ fn teleop_loop_on_servos<B: ServoBus>(
                 }
                 if let Some(g) = fb.gripper_angle {
                     q_meas[5] = g;
-                    if hw.gripper_stall_s > 0.0 && gripper_latched_angle.is_none() {
-                        if g - raw_grip > GRIPPER_STALL_ERROR_RAD {
-                            let since = *gripper_stall_since.get_or_insert_with(Instant::now);
-                            if since.elapsed() >= Duration::from_secs_f64(hw.gripper_stall_s.max(GRIPPER_STALL_MIN_S)) {
-                                gripper_latched_angle = Some(g);
-                            }
-                        } else {
-                            gripper_stall_since = None;
-                        }
-                    }
+                    let _ = gripper_stall.observe_feedback(
+                        raw_grip,
+                        g,
+                        hw.gripper_stall_s,
+                        Instant::now(),
+                        false,
+                    );
                 }
                 let mut follow_fault: Option<String> = None;
                 for i in 0..5 {
@@ -809,6 +849,7 @@ fn health(state: &ServerState) -> serde_json::Value {
         "mock": state.args.hw.mock,
         "can_up": state.args.hw.mock || Path::new(&state.args.hw.port).exists(),
         "allow_execute": state.args.allow_execute,
+        "gripper_force": state.args.hw.gripper_force,
         "gripper_stall_s": state.args.hw.gripper_stall_s,
         "min_voltage_v": state.args.hw.min_voltage,
         "max_voltage_v": state.args.hw.max_voltage,
@@ -1447,8 +1488,14 @@ fn parse_common_hw(args: &[String]) -> anyhow::Result<HardwareArgs> {
             hw.stay_enabled = true;
         } else if let Some(v) = a.strip_prefix("--gripper-force=") {
             hw.gripper_force = v.parse().context("invalid --gripper-force")?;
+        } else if a == "--gripper-force" && i + 1 < args.len() {
+            i += 1;
+            hw.gripper_force = args[i].parse().context("invalid --gripper-force")?;
         } else if let Some(v) = a.strip_prefix("--gripper-stall=") {
             hw.gripper_stall_s = v.parse().context("invalid --gripper-stall")?;
+        } else if a == "--gripper-stall" && i + 1 < args.len() {
+            i += 1;
+            hw.gripper_stall_s = args[i].parse().context("invalid --gripper-stall")?;
         } else if let Some(v) = a.strip_prefix("--voltage=") {
             let (lo, hi) = parse_voltage_preset(v)?;
             hw.min_voltage = lo;
@@ -1745,6 +1792,34 @@ mod tests {
         let contacts = outcome.telemetry["gripper_contacts"].as_array().unwrap();
         assert!(!contacts.is_empty(), "expected latched gripper contact");
         assert_eq!(contacts[0]["outcome"], "stopped_short");
+    }
+
+    #[test]
+    fn gripper_stall_tracker_ignores_active_closing_and_latches_only_when_stopped() {
+        let mut tracker = GripperStallTracker::default();
+        let t0 = Instant::now();
+        // Slowly closing from 1.4 down to 0.5 rad over 450 ms (> 250 ms dwell) must NOT latch.
+        for step in 0u32..10u32 {
+            let meas_g = 1.4 - 0.1 * f64::from(step);
+            let t = t0 + Duration::from_millis(u64::from(step) * 50);
+            let latched = tracker.observe_feedback(0.0, meas_g, 0.25, t, false);
+            assert_eq!(latched, None, "active closing must not latch at meas_g={meas_g}");
+            assert!((tracker.effective_command(0.0) - 0.0).abs() < 1e-9);
+        }
+        // Holding stationary at 0.5 rad for 260 ms must latch contact.
+        let t_stop = t0 + Duration::from_millis(500);
+        assert_eq!(tracker.observe_feedback(0.0, 0.5, 0.25, t_stop, false), None);
+        let latched = tracker.observe_feedback(
+            0.0,
+            0.5,
+            0.25,
+            t_stop + Duration::from_millis(260),
+            false,
+        );
+        assert_eq!(latched, Some(0.5));
+        assert!((tracker.effective_command(0.0) - 0.5).abs() < 1e-9);
+        // Commanding open past latched + 0.04 rad unlatches cleanly.
+        assert!((tracker.effective_command(0.56) - 0.56).abs() < 1e-9);
     }
 
     #[test]

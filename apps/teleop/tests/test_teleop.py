@@ -47,20 +47,23 @@ class TestOneEuroFilter(unittest.TestCase):
 
 
 class TestSo101ToSo101Teleop(unittest.TestCase):
-    def test_pose_match_gate_prevents_snap_then_tracks(self):
+    def test_smooth_align_prevents_snap_then_tracks(self):
         cfg = teleop.TeleopConfig(
             arm_id="so101",
             arm_kind="so101",
+            hz=50,
             pose_match_tol_rad=0.15,
+            align_vel_rad_s=0.6,
             max_step_rad=0.08,
         )
         self.assertEqual(cfg.mode, "joint")
         sess = teleop.TeleopSession("s1", cfg, initial_follower_q=np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.8]))
 
-        # Far leader pose must NOT move follower
+        # Far leader pose must ease gently in aligning mode instead of snapping
         r1 = sess.process_frame({"seq": 1, "q": [0.8, 0.0, 0.0, 0.0, 0.0, 0.8], "clutch": True}, now_s=1.00)
-        self.assertEqual(r1["state"], "waiting_match")
-        self.assertFalse(r1["send_to_edge"])
+        self.assertEqual(r1["state"], "aligning")
+        self.assertTrue(r1["send_to_edge"])
+        self.assertLessEqual(abs(r1["q_cmd"][0]), 0.6 / 50.0 + 1e-5)
         self.assertGreater(r1["match_err_rad"], 0.15)
         self.assertEqual(r1["match_joint"], "shoulder_pan")
         self.assertEqual(r1["match_joint_idx"], 1)
@@ -83,7 +86,7 @@ class TestSo101ToSo101Teleop(unittest.TestCase):
         self.assertTrue(r_stale["dropped"])
         self.assertFalse(r_stale["send_to_edge"])
 
-        # Releasing clutch sends an immediate hold setpoint and re-arms the pose-match gate
+        # Toggling off sends an immediate hold setpoint and re-arms smooth alignment
         r_rel = sess.process_frame({"seq": 20, "q": [0.9, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": False}, now_s=1.42)
         self.assertEqual(r_rel["state"], "disengaged")
         self.assertTrue(r_rel["send_to_edge"])
@@ -93,7 +96,7 @@ class TestSo101ToSo101Teleop(unittest.TestCase):
         r_idle = sess.process_frame({"seq": 21, "q": [0.9, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": False}, now_s=1.44)
         self.assertFalse(r_idle["send_to_edge"])
 
-        # Holding clutch off past keepalive interval (< watchdog_ms/2) refreshes edge watchdog
+        # Holding disengaged past keepalive interval (< watchdog_ms/2) refreshes edge watchdog
         r_ka = sess.process_frame({"seq": 22, "q": [0.9, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": False}, now_s=1.60)
         self.assertEqual(r_ka["state"], "disengaged")
         self.assertTrue(r_ka["send_to_edge"])
@@ -101,14 +104,14 @@ class TestSo101ToSo101Teleop(unittest.TestCase):
         self.assertEqual(r_ka["q_cmd"], r_rel["q_cmd"])
 
         r_re = sess.process_frame({"seq": 23, "q": [0.9, 0.0, 0.0, 0.0, 0.0, 0.7], "clutch": True}, now_s=1.62)
-        self.assertEqual(r_re["state"], "waiting_match")
-        self.assertFalse(r_re["send_to_edge"])
+        self.assertEqual(r_re["state"], "aligning")
+        self.assertTrue(r_re["send_to_edge"])
+        self.assertLessEqual(abs(r_re["q_cmd"][0] - r_rel["q_cmd"][0]), 0.6 / 50.0 + 1e-5)
 
     def test_slew_limit_and_joint_limits_enforced(self):
         cfg = teleop.TeleopConfig(
             arm_id="so101",
             arm_kind="so101",
-            relative_clutch=True,
             max_step_rad=0.05,
         )
         sess = teleop.TeleopSession("s2", cfg, initial_follower_q=np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.5]))
@@ -145,7 +148,6 @@ class TestSo101ToSo101Teleop(unittest.TestCase):
             arm_id="so101",
             arm_kind="so101",
             hz=50,
-            smooth_align=True,
             align_vel_rad_s=0.6,
             max_step_rad=0.08,
         )
@@ -365,7 +367,7 @@ class TestTeleopManagerEndToEnd(unittest.TestCase):
             self.assertTrue(stopped["stopped"])
             self.assertEqual(b_state.stops, 1)
 
-            started_s = mgr.start({"arm": "so101", "relative_clutch": True})
+            started_s = mgr.start({"arm": "so101"})
             self.assertEqual(started_s["mode"], "joint")
             f2 = mgr.frame({
                 "session_id": started_s["session_id"],
@@ -402,6 +404,29 @@ class TestWebRTCTeleopTransport(unittest.TestCase):
         self.assertEqual(
             turn,
             [{"urls": ["turns:t.example:5349"], "username": "u", "credential": "p"}],
+        )
+
+    def test_select_ice_host_addresses_filters_apipa_and_virtual_switches(self):
+        import teleop_webrtc
+
+        raw = ["169.254.246.239", "192.168.50.243", "172.23.16.1", "127.0.0.1", "fe80::1", "2401:7400::1"]
+        defaults = ["192.168.50.243", "2401:7400::1"]
+        self.assertEqual(
+            teleop_webrtc.select_ice_host_addresses(raw, default_ips=defaults),
+            ["192.168.50.243", "2401:7400::1"],
+        )
+        self.assertEqual(
+            teleop_webrtc.select_ice_host_addresses(raw, use_ipv6=False, default_ips=defaults),
+            ["192.168.50.243"],
+        )
+        # Offline fallback: still drop APIPA, loopback, and link-local addresses.
+        self.assertEqual(
+            teleop_webrtc.select_ice_host_addresses(raw, default_ips=[]),
+            ["192.168.50.243", "172.23.16.1", "2401:7400::1"],
+        )
+        self.assertEqual(
+            teleop_webrtc.select_ice_host_addresses(raw, explicit_ips_raw="10.0.0.5, 169.254.1.2"),
+            ["10.0.0.5"],
         )
 
     def test_latest_wins_forwarder_coalesces_backlog(self):
@@ -933,14 +958,15 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
                 )
                 self.assertEqual(r_claim_b.status, 409)
 
-                # Mismatched gripper (1.5 vs initial 0.5) must hold in waiting_match
+                # Mismatched gripper (1.5 vs initial 0.5) must ease gently in aligning mode instead of snapping
                 code_a_wait, reply_a_wait = await stub_peers[peer_a_id]._forward_fn(
                     {"seq": 1, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 1.5], "clutch": True}
                 )
                 self.assertEqual(code_a_wait, 200)
-                self.assertEqual(reply_a_wait["state"], "waiting_match")
+                self.assertEqual(reply_a_wait["state"], "aligning")
+                self.assertLessEqual(abs(reply_a_wait["q_cmd"][5] - 0.5), 0.6 / 50.0 + 1e-5)
 
-                # Release clutch to reset filter, then engage with matched pose including gripper
+                # Disengage to reset filter, then engage with matched pose including gripper
                 await stub_peers[peer_a_id]._forward_fn(
                     {"seq": 2, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.55], "clutch": False}
                 )
@@ -1064,7 +1090,7 @@ class TestSafetyKernelInvariants(unittest.TestCase):
     """Automated invariants ensuring untrusted browser/network events cannot wedge or bypass safety."""
 
     def test_omitted_clutch_fails_closed(self):
-        cfg = teleop.TeleopConfig(arm_id="so101", arm_kind="so101", relative_clutch=True)
+        cfg = teleop.TeleopConfig(arm_id="so101", arm_kind="so101")
         sess = teleop.TeleopSession("s-fail-closed", cfg, np.zeros(6))
         reply = sess.process_frame({"seq": 1, "q": [0.5, 0.5, 0.5, 0.5, 0.5, 1.0]}, now_s=1.0)
         self.assertEqual(reply["state"], "disengaged")
@@ -1140,7 +1166,7 @@ class TestSafetyKernelInvariants(unittest.TestCase):
             is_execute_enabled=lambda: True,
             edge_request_fn=_flaky_edge,
         )
-        started = mgr.start({"arm": "so101", "relative_clutch": True})
+        started = mgr.start({"arm": "so101"})
         sid = started["session_id"]
 
         # Direct API session (owner_peer_id=None) must reject frames omitting session_id.
@@ -1219,18 +1245,18 @@ class TestSafetyKernelInvariants(unittest.TestCase):
             )
             async with TestClient(TestServer(app)) as client:
                 headers = {"X-Rebot-Token": "sec"}
-                # Client attempts to loosen hz, watchdog_ms, pos_scale, and relative_clutch -> must be ignored.
+                # Client attempts to loosen hz, watchdog_ms, pos_scale, and align_vel_rad_s -> must be ignored.
                 r = await client.post(
                     "/teleop/start",
                     headers=headers,
-                    json={"arm": "so101", "hz": 100, "watchdog_ms": 2000, "pos_scale": 3.0, "relative_clutch": True},
+                    json={"arm": "so101", "hz": 100, "watchdog_ms": 2000, "pos_scale": 3.0, "align_vel_rad_s": 5.0},
                 )
                 self.assertEqual(r.status, 200)
                 body = await r.json()
                 self.assertEqual(body["watchdog_ms"], teleop.DEFAULT_WATCHDOG_MS)
                 self.assertEqual(seen_start_bodies[-1]["hz"], teleop.DEFAULT_HZ)
                 self.assertEqual(seen_start_bodies[-1]["watchdog_ms"], teleop.DEFAULT_WATCHDOG_MS)
-                self.assertFalse(mgr._session.config.relative_clutch)
+                self.assertEqual(mgr._session.config.align_vel_rad_s, teleop.DEFAULT_ALIGN_VEL_RAD_S)
                 await client.post("/teleop/stop", headers=headers, json={"emergency": True})
 
                 # Client attempting arbitrary RTSP SSRF on /teleop/webrtc/offer must get 400.
@@ -1403,7 +1429,7 @@ const T = require({json.dumps(str(js_path))});
         sess_b = teleop.TeleopSession("s_self_b", cfg_b, initial_follower_q=np.array([0.0, 1.0, 1.2, 0.2, 0.0, 0.0, 2.0]))
         self.assertGreater(sess_b._self_collision_clearance(sess_b.q_cmd), 0.02)
 
-        cfg_s = teleop.TeleopConfig(arm_id="so101", arm_kind="so101", relative_clutch=True, max_step_rad=0.08)
+        cfg_s = teleop.TeleopConfig(arm_id="so101", arm_kind="so101", max_step_rad=0.08)
         sess_s = teleop.TeleopSession("s_self_s", cfg_s, initial_follower_q=np.array([0.0, 0.3, -0.3, 0.2, 0.0, 0.6]))
         self.assertGreater(sess_s._self_collision_clearance(sess_s.q_cmd), 0.05)
 
@@ -1414,33 +1440,24 @@ const T = require({json.dumps(str(js_path))});
         ):
             self.assertGreater(sess_s._self_collision_clearance(q_low), 0.01)
 
-        # Folding SO-101 wrist tightly back into the shoulder must yield negative clearance and block deepening.
+        # Folding SO-101 wrist tightly back into the shoulder must yield negative clearance and block during aligning.
         folded = np.array([0.0, -1.5, 1.6, 1.4, 0.0, 0.6])
         self.assertLess(sess_s._self_collision_clearance(folded), 0.0)
-        sess_fold = teleop.TeleopSession("s_self_fold", cfg_s, initial_follower_q=folded)
-        sess_fold.process_frame({"seq": 1, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.6], "clutch": True}, now_s=1.0)
-        r_hold = sess_fold.process_frame({"seq": 2, "q": [0.0, 0.0, 0.0, 0.15, 0.0, 0.6], "clutch": True}, now_s=1.02)
-        self.assertEqual(r_hold["state"], "collision_hold")
-        self.assertLess(r_hold["self_clearance_m"], 0.0)
-
-        # In 1:1 matched SO-101 tracking, skip self-collision hold once aligned.
-        cfg_direct = teleop.TeleopConfig(arm_id="so101", arm_kind="so101", relative_clutch=False, smooth_align=False, max_step_rad=0.08)
-        sess_direct = teleop.TeleopSession("s_direct", cfg_direct, initial_follower_q=folded)
-        r_trk = sess_direct.process_frame(
-            {"seq": 1, "q": [0.0, -1.5, 1.6, 1.45, 0.0, 0.6], "clutch": True},
-            now_s=1.0,
-        )
-        self.assertEqual(r_trk["state"], "tracking")
-
-        # During smooth_align catch-up (before matched), self-collision must still block deepening a fold.
-        cfg_align = teleop.TeleopConfig(arm_id="so101", arm_kind="so101", relative_clutch=False, smooth_align=True, max_step_rad=0.08)
-        sess_align = teleop.TeleopSession("s_align_col", cfg_align, initial_follower_q=folded)
+        sess_align = teleop.TeleopSession("s_align_col", cfg_s, initial_follower_q=folded)
         r_align_hold = sess_align.process_frame(
             {"seq": 1, "q": [0.0, -1.5, 1.6, 1.65, 0.0, 0.6], "clutch": True},
             now_s=1.0,
         )
         self.assertEqual(r_align_hold["state"], "collision_hold")
         self.assertLess(r_align_hold["self_clearance_m"], 0.0)
+
+        # Once aligned in 1:1 matched SO-101 tracking, skip self-collision hold.
+        sess_direct = teleop.TeleopSession("s_direct", cfg_s, initial_follower_q=folded)
+        r_trk = sess_direct.process_frame(
+            {"seq": 1, "q": [0.0, -1.5, 1.6, 1.45, 0.0, 0.6], "clutch": True},
+            now_s=1.0,
+        )
+        self.assertEqual(r_trk["state"], "tracking")
 
     def test_p1_clutch_release_sends_immediate_hold_and_retries_on_transient_503(self):
         fail_next = {"status": None}

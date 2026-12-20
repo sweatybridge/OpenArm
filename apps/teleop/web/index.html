@@ -88,7 +88,7 @@
     </label>
     <button id="watchBtn">Watch Video</button>
     <button id="connectBtn" class="primary">Connect Leader</button>
-    <button id="clutchBtn" hidden title="Hold Spacebar or press-and-hold this button to engage clutch">Hold Clutch</button>
+    <button id="clutchBtn" hidden title="Click or press Space to toggle between tracking and disengaged">Tracking: ON</button>
     <button id="videoBtn" class="on" title="Stream H.264 Annex-B over WebRTC DataChannel into WebCodecs canvas">Video: ON</button>
     <button id="estopBtn" class="danger" title="Stop teleop immediately and gently return home (Esc)">E-Stop</button>
     <div class="spacer"></div>
@@ -103,7 +103,7 @@
     <div id="placeholder">
       <div style="font-size:16px;color:var(--text)">Shared Camera + Exclusive SO-101 Teleoperation</div>
       <div>Click <b>Watch Video</b> to view the live camera, or plug in an SO-101 leader and click <b>Connect Leader</b> to take control.</div>
-      <div>Hold <b>Space</b> (or press-and-hold <b>Hold Clutch</b>) to move &middot; Press <b>Esc</b> for E-Stop.</div>
+      <div>Connect leader to track automatically &middot; Press <b>Space</b> (or click <b>Tracking</b>) to toggle tracking/disengaged &middot; Press <b>Esc</b> for E-Stop.</div>
     </div>
     <div class="hud">
       <span id="hudState" class="pill mono">state: idle</span>
@@ -152,7 +152,8 @@
   let activeControl = null;
   let peerConnecting = false;
   let controlConnecting = false;
-  let clutchEngaged = false;
+  let trackingEnabled = false;
+  let autoEngagePending = false;
   let controlGen = 0;
   let peerGen = 0;
   let remoteActiveArm = null;
@@ -209,18 +210,30 @@
     }
 
     clutchBtn.hidden = !activeControl;
-    clutchBtn.classList.toggle("on", clutchEngaged);
-    clutchBtn.textContent = clutchEngaged ? "Clutch: ON" : "Hold Clutch";
+    clutchBtn.classList.toggle("on", trackingEnabled);
+    clutchBtn.textContent = trackingEnabled ? "Tracking: ON" : "Disengaged";
     videoBtn.hidden = !webCodecsSupported;
     videoBtn.disabled = peerConnecting || Boolean(activePeer);
     videoBtn.classList.toggle("on", useVideo);
     videoBtn.textContent = useVideo ? "Video: ON" : "Video: off";
   }
 
-  function releaseClutch() {
-    if (!clutchEngaged) return;
-    clutchEngaged = false;
-    renderControls();
+  function disengageTracking() {
+    const changed = trackingEnabled || autoEngagePending;
+    trackingEnabled = false;
+    autoEngagePending = false;
+    if (changed) renderControls();
+  }
+
+  function toggleTracking() {
+    if (!activeControl) return;
+    autoEngagePending = false;
+    if (trackingEnabled) {
+      disengageTracking();
+    } else if (!isVideoBlocked()) {
+      trackingEnabled = true;
+      renderControls();
+    }
   }
 
   function resetVideoUI() {
@@ -256,7 +269,7 @@
       // Control was ended remotely (e.g. another viewer hit E-Stop or edge faulted).
       const c = activeControl;
       activeControl = null;
-      clutchEngaged = false;
+      disengageTracking();
       c.stop({ notifyServer: false });
       hudState.textContent = "state: idle";
       hudState.className = "pill mono";
@@ -303,6 +316,11 @@
           }
           const now = performance.now();
           lastVideoFrameAt = now;
+          if (autoEngagePending && activeControl && !videoStalled) {
+            autoEngagePending = false;
+            trackingEnabled = true;
+            renderControls();
+          }
           if (videoStalled) {
             videoStalled = false;
             hudVideo.className = "pill mono ok";
@@ -338,7 +356,7 @@
             if (lostControl && activeControl) {
               const c = activeControl;
               activeControl = null;
-              clutchEngaged = false;
+              disengageTracking();
               c.stop({ notifyServer: false });
               renderControls();
             }
@@ -350,10 +368,10 @@
           } else {
             const st = t.state || (t.ok ? "ok" : (t.error || "err"));
             let stateLabel = `state: ${st}`;
-            if ((st === "waiting_match" || st === "aligning") && t.match_joint && typeof t.match_delta_rad === "number") {
+            if (st === "aligning" && t.match_joint && typeof t.match_delta_rad === "number") {
               const sign = t.match_delta_rad >= 0 ? "+" : "";
               const tol = typeof t.match_tol_rad === "number" ? ` / ±${t.match_tol_rad.toFixed(2)}` : "";
-              stateLabel = `state: ${st} · j${t.match_joint_idx} ${t.match_joint} ${sign}${t.match_delta_rad.toFixed(2)} rad${tol}`;
+              stateLabel = `state: aligning · j${t.match_joint_idx} ${t.match_joint} ${sign}${t.match_delta_rad.toFixed(2)} rad${tol}`;
             } else if (st === "collision_hold") {
               if (typeof t.self_clearance_m === "number") {
                 stateLabel = `state: collision_hold (self ${(t.self_clearance_m * 100).toFixed(1)} cm)`;
@@ -380,7 +398,7 @@
           if (activeControl) {
             const c = activeControl;
             activeControl = null;
-            clutchEngaged = false;
+            disengageTracking();
             c.stop({ notifyServer: false });
           }
           resetVideoUI();
@@ -413,7 +431,8 @@
 
   async function releaseLeaderControl({ emergency = false } = {}) {
     controlGen += 1;
-    clutchEngaged = false;
+    trackingEnabled = false;
+    autoEngagePending = false;
     const c = activeControl;
     activeControl = null;
     hudState.textContent = "state: idle";
@@ -468,17 +487,11 @@
     }
   });
 
-  // Strict press-and-hold deadman clutch (never latches ON hands-free or while expected video is stalled).
-  clutchBtn.addEventListener("pointerdown", (ev) => {
-    if (!activeControl || isVideoBlocked()) return;
-    ev.preventDefault();
-    try { clutchBtn.setPointerCapture(ev.pointerId); } catch {}
-    clutchEngaged = true;
-    renderControls();
+  // Click or Space toggles between tracking and disengaged (never engages while expected video is stalled).
+  clutchBtn.addEventListener("click", () => {
+    clutchBtn.blur();
+    toggleTracking();
   });
-  clutchBtn.addEventListener("pointerup", releaseClutch);
-  clutchBtn.addEventListener("pointercancel", releaseClutch);
-  clutchBtn.addEventListener("lostpointercapture", releaseClutch);
 
   estopBtn.addEventListener("click", () => {
     estopBtn.blur();
@@ -503,7 +516,7 @@
         peer,
         arm: armSelect.value,
         hz: 50,
-        getClutch: () => clutchEngaged,
+        getClutch: () => trackingEnabled,
         onError: (err) => {
           const msg = err && err.message ? err.message : String(err);
           console.warn("leader serial error:", err);
@@ -513,7 +526,7 @@
           if (myCtrlGen !== controlGen) return;
           controlGen += 1;
           activeControl = null;
-          clutchEngaged = false;
+          disengageTracking();
           hudState.textContent = "state: idle";
           hudState.className = "pill mono";
           if (!statusBanner.classList.contains("bad")) {
@@ -530,6 +543,13 @@
       activeControl = ctrl;
       remoteActiveArm = ctrl.arm;
       remoteOwnerPeerId = peer.peerId;
+      if (!isVideoBlocked()) {
+        trackingEnabled = true;
+        autoEngagePending = false;
+      } else {
+        trackingEnabled = false;
+        autoEngagePending = true;
+      }
       setStatus(`controlling (${activeControl.arm} · ${activeControl.mode})`, "ok");
     } catch (err) {
       controlGen += 1;
@@ -552,23 +572,21 @@
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
     if (ev.code === "Space" && activeControl) {
       // Prevent default on ALL Space keydown events (including repeats) so focused
-      // header buttons can never be activated when releasing Space.
+      // header buttons can never be activated by Space.
       ev.preventDefault();
-      if (!ev.repeat && !isVideoBlocked()) {
-        clutchEngaged = true;
-        renderControls();
+      if (!ev.repeat) {
+        toggleTracking();
       }
     }
   });
   window.addEventListener("keyup", (ev) => {
-    if (ev.code === "Space") {
-      if (activeControl) ev.preventDefault();
-      releaseClutch();
+    if (ev.code === "Space" && activeControl) {
+      ev.preventDefault();
     }
   });
-  window.addEventListener("blur", releaseClutch);
+  window.addEventListener("blur", disengageTracking);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState !== "visible") releaseClutch();
+    if (document.visibilityState !== "visible") disengageTracking();
   });
   window.addEventListener("pagehide", () => {
     if (activeControl || controlConnecting) {
@@ -593,7 +611,7 @@
       if (activeControl && !controlConnecting && (!h.active || (activePeer && h.owner_peer_id && h.owner_peer_id !== activePeer.peerId))) {
         const c = activeControl;
         activeControl = null;
-        clutchEngaged = false;
+        disengageTracking();
         c.stop({ notifyServer: false });
         hudState.textContent = "state: idle";
         hudState.className = "pill mono";
@@ -646,11 +664,11 @@
         videoStalled = true;
         hudVideo.textContent = noInitialFeed ? "video: NO FEED" : "video: STALLED";
         hudVideo.className = "pill mono bad";
-        if (clutchEngaged) {
-          releaseClutch();
+        if (trackingEnabled || autoEngagePending) {
+          disengageTracking();
         }
         if (activeControl) {
-          setStatus(noInitialFeed ? "no video feed — clutch released" : "video stalled — clutch released", "bad");
+          setStatus(noInitialFeed ? "no video feed — disengaged" : "video stalled — disengaged", "bad");
         }
       }
     }

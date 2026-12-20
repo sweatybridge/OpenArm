@@ -12,15 +12,135 @@ optional RTSP source) into browser WebCodecs.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
+import socket
 from typing import Any, Awaitable, Callable
 
 
 DEFAULT_STUN_URL = "stun:stun.l.google.com:19302"
 MAX_CONTROL_MSG_BYTES = 4096
 DEFAULT_HANDSHAKE_TIMEOUT_S = 15.0
+_AIOICE_HOST_FILTER_INSTALLED = False
+
+
+def _is_usable_ice_ip(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str.split("%", 1)[0].strip())
+    except ValueError:
+        return False
+    return not (addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified)
+
+
+def _matches_family(ip_str: str, *, use_ipv4: bool, use_ipv6: bool) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str.split("%", 1)[0].strip())
+    except ValueError:
+        return False
+    return (addr.version == 4 and use_ipv4) or (addr.version == 6 and use_ipv6)
+
+
+def default_route_host_addresses(*, use_ipv4: bool = True, use_ipv6: bool = True) -> list[str]:
+    """Return local source IP(s) selected by the OS default route via zero-packet UDP connect."""
+    probes: list[tuple[int, tuple[str, int]]] = []
+    if use_ipv4:
+        probes.append((socket.AF_INET, ("1.1.1.1", 80)))
+    if use_ipv6:
+        probes.append((socket.AF_INET6, ("2606:4700:4700::1111", 80)))
+    found: list[str] = []
+    for fam, target in probes:
+        sock = None
+        try:
+            sock = socket.socket(fam, socket.SOCK_DGRAM)
+            sock.connect(target)
+            ip_str = sock.getsockname()[0].split("%", 1)[0].strip()
+            if _is_usable_ice_ip(ip_str) and ip_str not in found:
+                found.append(ip_str)
+        except OSError:
+            continue
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    return found
+
+
+def select_ice_host_addresses(
+    raw_addresses: list[str],
+    *,
+    use_ipv4: bool = True,
+    use_ipv6: bool = True,
+    explicit_ips_raw: str | None = None,
+    default_ips: list[str] | None = None,
+) -> list[str]:
+    """Filter ICE host candidates to drop link-local/APIPA and prefer OS default-route IPs."""
+    raw_explicit = (
+        os.environ.get("REBOT_ICE_HOST_IPS", "") if explicit_ips_raw is None else explicit_ips_raw
+    ).strip()
+    if raw_explicit:
+        explicit: list[str] = []
+        for item in raw_explicit.split(","):
+            ip_str = item.split("%", 1)[0].strip()
+            if (
+                _is_usable_ice_ip(ip_str)
+                and _matches_family(ip_str, use_ipv4=use_ipv4, use_ipv6=use_ipv6)
+                and ip_str not in explicit
+            ):
+                explicit.append(ip_str)
+        if explicit:
+            return explicit
+
+    usable: list[str] = []
+    for item in raw_addresses:
+        ip_str = str(item).split("%", 1)[0].strip()
+        if (
+            _is_usable_ice_ip(ip_str)
+            and _matches_family(ip_str, use_ipv4=use_ipv4, use_ipv6=use_ipv6)
+            and ip_str not in usable
+        ):
+            usable.append(ip_str)
+
+    if default_ips is None:
+        defaults = default_route_host_addresses(use_ipv4=use_ipv4, use_ipv6=use_ipv6)
+    else:
+        defaults = [
+            ip_str
+            for item in default_ips
+            if (ip_str := str(item).split("%", 1)[0].strip())
+            and _is_usable_ice_ip(ip_str)
+            and _matches_family(ip_str, use_ipv4=use_ipv4, use_ipv6=use_ipv6)
+        ]
+
+    default_set = set(defaults)
+    routable = [ip_str for ip_str in usable if ip_str in default_set]
+    if routable:
+        return routable
+    if defaults:
+        return defaults
+    if usable:
+        return usable
+    return list(raw_addresses)
+
+
+def install_aioice_host_filter() -> None:
+    """Wrap `aioice.ice.get_host_addresses` once to skip APIPA and unrouted virtual switches."""
+    global _AIOICE_HOST_FILTER_INSTALLED
+    if _AIOICE_HOST_FILTER_INSTALLED:
+        return
+    import aioice.ice as aioice_ice
+
+    orig = aioice_ice.get_host_addresses
+
+    def _filtered_get_host_addresses(use_ipv4: bool = True, use_ipv6: bool = True) -> list[str]:
+        raw = orig(use_ipv4=use_ipv4, use_ipv6=use_ipv6)
+        return select_ice_host_addresses(raw, use_ipv4=use_ipv4, use_ipv6=use_ipv6)
+
+    aioice_ice.get_host_addresses = _filtered_get_host_addresses
+    _AIOICE_HOST_FILTER_INSTALLED = True
 
 
 def parse_ice_servers(raw: str | None = None) -> list[dict[str, Any]]:
@@ -387,6 +507,7 @@ async def accept_webrtc_offer(
     """Create host `RTCPeerConnection`, accept offer, gather ICE, and return `(peer, answer)`."""
     from aiortc import RTCPeerConnection, RTCSessionDescription
 
+    install_aioice_host_filter()
     pc = RTCPeerConnection(configuration=build_rtc_configuration(ice_servers_raw))
     peer = WebRTCTeleopPeer(
         pc,

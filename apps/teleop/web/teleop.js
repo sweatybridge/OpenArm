@@ -588,7 +588,7 @@
         isOpen() {
           return !closed && channel.readyState === "open";
         },
-        async claimControl({ arm = "b601", hz = 50, watchdogMs = 250, posScale = 1.2, relativeClutch = false } = {}) {
+        async claimControl({ arm = "b601", hz = 50, watchdogMs = 250, posScale = 1.2 } = {}) {
           const r = await fetch("/teleop/start", {
             method: "POST",
             headers: authHeaders(),
@@ -598,7 +598,6 @@
               hz,
               watchdog_ms: watchdogMs,
               pos_scale: posScale,
-              relative_clutch: relativeClutch,
             }),
           });
           const doc = await r.json().catch(() => ({}));
