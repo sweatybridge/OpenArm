@@ -5,7 +5,7 @@
  * - Reassembles binary Annex-B Access Units from 13-byte header chunks
  * - Drops incomplete older frames immediately when a newer `frame_id` arrives (latest-wins)
  * - Decodes via `VideoDecoder` (`optimizeForLatency: true`) straight onto a `<canvas>`
- * - Supports both IDR keyframes and rolling intra-refresh streams (`hasConfig` with SPS/PPS)
+ * - Seeds and recovers `VideoDecoder` strictly on real IDR keyframes (`isKey`)
  * - Recreates `VideoDecoder` cleanly after codec errors instead of leaving a closed decoder
  *
  * Exposes `window.RebotWebCodecsPlayer` (and `module.exports` in Node for unit tests).
@@ -213,7 +213,7 @@
       this._decoder.configure({
         codec,
         optimizeForLatency: true,
-        hardwareAcceleration: "prefer-hardware",
+        hardwareAcceleration: "no-preference",
       });
       this._codec = codec;
       this._configured = true;
@@ -223,9 +223,9 @@
     feedPacket(rawBytes) {
       const au = this._reassembler.push(rawBytes);
       if (!au) return false;
-      // Accept either an IDR keyframe or a config-bearing intra-refresh frame (SPS+PPS)
-      // to configure and seed the decoder (x264 intra-refresh=1 emits no periodic IDRs).
-      const canSeed = au.isKey || au.hasConfig;
+      // Only genuine IDR keyframes may seed or recover VideoDecoder after configure(),
+      // decoder error, or queue drop; hardware decoders (e.g. VideoToolbox) reject P-slices tagged "key".
+      const canSeed = au.isKey;
       const needsConfig = !this._configured || !this._decoder || this._decoder.state !== "configured";
       if (needsConfig) {
         if (!canSeed) return false;
@@ -244,7 +244,7 @@
         this._waitingForKey = false;
       }
       if (this._decoder.decodeQueueSize > 2) {
-        // Never queue frames behind a stalled decode; drop until next key/intra-refresh frame.
+        // Never queue frames behind a stalled decode; drop until next IDR keyframe.
         this._waitingForKey = true;
         return false;
       }

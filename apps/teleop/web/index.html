@@ -43,6 +43,7 @@
   button.on { background: #14532d; border-color: #22c55e; color: #dcfce7; }
   button.danger { background: #5c1616; border-color: #ef4444; color: #fee2e2; }
   label.inline { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; }
+  [hidden] { display: none !important; }
   main {
     position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center;
     background: #06080c;
@@ -80,7 +81,7 @@
 <div class="shell">
   <header>
     <h1>reBot Teleop</h1>
-    <label class="inline">Arm
+    <label class="inline" id="armWrap">Arm
       <select id="armSelect" title="Follower arm target">
         <option value="so101">so101</option>
         <option value="b601">b601</option>
@@ -89,7 +90,6 @@
     <button id="watchBtn">Watch Video</button>
     <button id="connectBtn" class="primary">Connect Leader</button>
     <button id="clutchBtn" hidden title="Click or press Space to toggle between tracking and disengaged">Tracking: ON</button>
-    <button id="videoBtn" class="on" title="Stream H.264 Annex-B over WebRTC DataChannel into WebCodecs canvas">Video: ON</button>
     <button id="estopBtn" class="danger" title="Stop teleop immediately and gently return home (Esc)">E-Stop</button>
     <div class="spacer"></div>
     <label class="inline" id="tokenWrap" hidden>Token
@@ -123,11 +123,11 @@
 <script>
 (() => {
   const $ = (id) => document.getElementById(id);
+  const armWrap = $("armWrap");
   const armSelect = $("armSelect");
   const watchBtn = $("watchBtn");
   const connectBtn = $("connectBtn");
   const clutchBtn = $("clutchBtn");
-  const videoBtn = $("videoBtn");
   const estopBtn = $("estopBtn");
   const tokenWrap = $("tokenWrap");
   const tokenInput = $("tokenInput");
@@ -160,7 +160,13 @@
   let remoteOwnerPeerId = null;
   let autoWatchAttempted = false;
   const webCodecsSupported = Boolean(window.RebotWebCodecsPlayer && window.RebotWebCodecsPlayer.isSupported());
-  let useVideo = webCodecsSupported;
+  const webSerialSupported = Boolean(
+    window.RebotTeleop &&
+    window.RebotTeleop.WebSerialFeetechBus &&
+    window.RebotTeleop.WebSerialFeetechBus.isSupported()
+  );
+  const videoParam = (new URLSearchParams(window.location.search).get("video") || "").trim().toLowerCase();
+  const useVideo = webCodecsSupported && !["0", "false", "off", "none"].includes(videoParam);
   const VIDEO_STALL_TIMEOUT_MS = 1000;
   const VIDEO_INIT_TIMEOUT_MS = 2500;
   let fpsFrames = 0;
@@ -168,6 +174,7 @@
   let videoConnectedAt = 0;
   let lastVideoFrameAt = 0;
   let videoStalled = false;
+  let lastVideoError = "";
   function isVideoExpected() {
     return Boolean(useVideo && activePeer && activePeer.video && activePeer.video.mode && activePeer.video.mode !== "none");
   }
@@ -190,14 +197,16 @@
 
   function renderControls() {
     const heldByOther = isHeldByOther();
-    armSelect.disabled = controlConnecting || Boolean(activeControl);
+    armWrap.hidden = !webSerialSupported;
+    armSelect.disabled = !webSerialSupported || controlConnecting || Boolean(activeControl);
     watchBtn.disabled = peerConnecting || Boolean(activeControl);
     watchBtn.classList.toggle("on", Boolean(activePeer));
     watchBtn.textContent = peerConnecting
       ? "Connecting video..."
       : (activePeer ? "Disconnect Video" : "Watch Video");
 
-    connectBtn.disabled = controlConnecting || peerConnecting || heldByOther;
+    connectBtn.hidden = !webSerialSupported;
+    connectBtn.disabled = !webSerialSupported || controlConnecting || peerConnecting || heldByOther;
     connectBtn.classList.toggle("on", Boolean(activeControl));
     if (controlConnecting) {
       connectBtn.textContent = "Connecting leader...";
@@ -212,10 +221,6 @@
     clutchBtn.hidden = !activeControl;
     clutchBtn.classList.toggle("on", trackingEnabled);
     clutchBtn.textContent = trackingEnabled ? "Tracking: ON" : "Disengaged";
-    videoBtn.hidden = !webCodecsSupported;
-    videoBtn.disabled = peerConnecting || Boolean(activePeer);
-    videoBtn.classList.toggle("on", useVideo);
-    videoBtn.textContent = useVideo ? "Video: ON" : "Video: off";
   }
 
   function disengageTracking() {
@@ -243,7 +248,9 @@
     videoConnectedAt = 0;
     lastVideoFrameAt = 0;
     videoStalled = false;
+    lastVideoError = "";
     lastDims = "";
+    hudVideo.title = "";
     hudVideo.textContent = useVideo ? "video: idle" : "video: off";
     hudVideo.className = "pill mono";
   }
@@ -316,6 +323,8 @@
           }
           const now = performance.now();
           lastVideoFrameAt = now;
+          lastVideoError = "";
+          hudVideo.title = "";
           if (autoEngagePending && activeControl && !videoStalled) {
             autoEngagePending = false;
             trackingEnabled = true;
@@ -337,6 +346,11 @@
             fpsFrames = 0;
             fpsLastT = now;
           }
+        },
+        onVideoError: (err) => {
+          console.warn("WebCodecs video decoder error:", err);
+          const msg = (err && err.message) ? err.message : String(err || "decoder error");
+          lastVideoError = msg;
         },
         onControlStatus: handleControlStatus,
         onTelemetry: (t) => {
@@ -461,17 +475,10 @@
     renderControls();
   }
 
-  if (!window.RebotTeleop || !window.RebotTeleop.WebSerialFeetechBus.isSupported()) {
+  if (!webSerialSupported) {
     connectBtn.title = "Web Serial requires Chrome or Edge over HTTPS or localhost";
-    setStatus("Web Serial unsupported (video viewer only)", "warn");
+    setStatus("video viewer only", "warn");
   }
-
-  videoBtn.addEventListener("click", () => {
-    if (peerConnecting || activePeer) return;
-    useVideo = !useVideo;
-    resetVideoUI();
-    renderControls();
-  });
 
   watchBtn.addEventListener("click", async () => {
     watchBtn.blur();
@@ -500,7 +507,7 @@
 
   connectBtn.addEventListener("click", async () => {
     connectBtn.blur();
-    if (controlConnecting || peerConnecting) return;
+    if (!webSerialSupported || controlConnecting || peerConnecting) return;
     if (activeControl) {
       await releaseLeaderControl({ emergency: false });
       return;
@@ -662,7 +669,13 @@
     if (noInitialFeed || frameFrozen) {
       if (!videoStalled) {
         videoStalled = true;
-        hudVideo.textContent = noInitialFeed ? "video: NO FEED" : "video: STALLED";
+        if (noInitialFeed && lastVideoError) {
+          hudVideo.textContent = `video: NO FEED (${lastVideoError.slice(0, 40)})`;
+          hudVideo.title = lastVideoError;
+        } else {
+          hudVideo.textContent = noInitialFeed ? "video: NO FEED" : "video: STALLED";
+          hudVideo.title = "";
+        }
         hudVideo.className = "pill mono bad";
         if (trackingEnabled || autoEngagePending) {
           disengageTracking();

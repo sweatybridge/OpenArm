@@ -438,6 +438,7 @@
     videoCanvas = null,
     videoSource = "",
     onVideoFrame = null,
+    onVideoError = null,
     onTelemetry = () => {},
     onControlStatus = () => {},
     onClose = () => {},
@@ -458,6 +459,7 @@
     if (videoCanvas && wcApi && wcApi.isSupported()) {
       videoPlayer = new wcApi.WebCodecsCanvasPlayer(videoCanvas, {
         onFrame: onVideoFrame,
+        onError: onVideoError,
       });
       const videoChannel = pc.createDataChannel("video", {
         ordered: false,

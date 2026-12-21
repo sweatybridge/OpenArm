@@ -362,13 +362,14 @@ class WebRTCTeleopPeer:
                     _spawn(self._video_hubs.unsubscribe(prev_src, self.peer_id))
                     self._video_subscribed_source = None
 
-                def _send_video(buf: bytes) -> None:
+                def _send_video(buf: bytes) -> bool:
                     if getattr(channel, "readyState", "") != "open":
-                        return
+                        return False
                     try:
                         channel.send(buf)
+                        return True
                     except Exception:  # noqa: BLE001
-                        pass
+                        return False
 
                 try:
                     hub = self._video_hubs.subscribe(

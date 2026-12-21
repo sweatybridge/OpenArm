@@ -5,7 +5,7 @@
 Supports two low-latency video ingest modes:
 1. Direct host USB UVC camera (`mode="usb"`, default): spawns FFmpeg using the native
    OS backend (Linux `v4l2`, Windows `dshow`, macOS `avfoundation`) straight to raw
-   H.264 Annex-B stdout (`intra-refresh=1`, `sliced-threads=1`, single-frame VBV) and
+   H.264 Annex-B stdout (periodic 1 s IDR keyframes, `sliced-threads=1`, low VBV) and
    pipes Access Units directly into the WebRTC `"video"` DataChannel.
 2. Optional RTSP fallback (`mode="rtsp"`): pulls an existing `rtsp://` or `rtsps://`
    stream into Annex-B stdout with `-fflags +nobuffer+discardcorrupt -flags low_delay`.
@@ -88,6 +88,11 @@ def format_dshow_device(device: str) -> str:
 def single_frame_vbv_kbps(bitrate_kbps: int, fps: int) -> int:
     """Compute a ~1-frame VBV buffer size in kbit (minimum 16 kbit)."""
     return max(16, int(round(max(100, bitrate_kbps) / max(1, fps))))
+
+
+def idr_vbv_kbps(bitrate_kbps: int, fps: int, frames: int = 3) -> int:
+    """Compute a small multi-frame VBV buffer in kbit so periodic IDR frames stay sharp."""
+    return max(48, int(round(max(100, bitrate_kbps) / max(1, fps) * max(1, frames))))
 
 
 _ROTATE_VF = {
@@ -436,7 +441,8 @@ def build_usb_annexb_cmd(
     """Build an FFmpeg command capturing a USB camera straight to raw H.264 Annex-B stdout."""
     resolved_backend = resolve_capture_backend(backend)
     resolved_device = (device or "").strip() or default_capture_device(resolved_backend)
-    vbv_buf = single_frame_vbv_kbps(bitrate_kbps, fps)
+    gop = max(1, int(fps))
+    vbv_buf = idr_vbv_kbps(bitrate_kbps, fps)
     vf = _ROTATE_VF[normalize_rotate_deg(rotate_deg)]
 
     cmd = [
@@ -485,16 +491,17 @@ def build_usb_annexb_cmd(
             "-zerolatency", "1",
             "-rc", "cbr",
             "-bf", "0",
-            "-intra-refresh", "1",
+            "-forced-idr", "1",
             "-b:v", f"{bitrate_kbps}k",
             "-maxrate", f"{bitrate_kbps}k",
             "-bufsize", f"{vbv_buf}k",
-            "-g", str(fps * 2),
+            "-g", str(gop),
         ])
     else:
         x264_params = (
-            f"intra-refresh=1:sliced-threads=1:sync-lookahead=0:rc-lookahead=0:"
+            f"sliced-threads=1:sync-lookahead=0:rc-lookahead=0:"
             f"bframes=0:scenecut=0:repeat-headers=1:"
+            f"keyint={gop}:min-keyint={gop}:"
             f"vbv-maxrate={bitrate_kbps}:vbv-bufsize={vbv_buf}"
         )
         cmd.extend([
@@ -506,7 +513,8 @@ def build_usb_annexb_cmd(
             "-b:v", f"{bitrate_kbps}k",
             "-maxrate", f"{bitrate_kbps}k",
             "-bufsize", f"{vbv_buf}k",
-            "-g", str(fps * 2),
+            "-g", str(gop),
+            "-keyint_min", str(gop),
             "-x264-params", x264_params,
         ])
     cmd.extend(["-f", "h264", "pipe:1"])
@@ -556,9 +564,9 @@ def build_annexb_cmd(source: VideoSourceSpec) -> list[str]:
 @dataclass
 class _VideoSubscriber:
     sub_id: str
-    send_bytes: Callable[[bytes], None]
+    send_bytes: Callable[[bytes], object]
     get_buffered_amount: Callable[[], int]
-    needs_config: bool = True
+    needs_keyframe: bool = True
 
 
 class VideoHub:
@@ -610,7 +618,7 @@ class VideoHub:
             sub_id=sub_id,
             send_bytes=send_bytes,
             get_buffered_amount=get_buffered_amount,
-            needs_config=True,
+            needs_keyframe=True,
         )
         if self._task is None or self._task.done():
             self._stopping = False
@@ -660,32 +668,38 @@ class VideoHub:
         primed_pkts: list[bytes] | None = None
         sent_any = False
         for sub in subs:
-            is_config_frame = au.is_key or au.has_config
-            if sub.get_buffered_amount() > MAX_BUFFERED_AMOUNT and not is_config_frame:
+            if sub.get_buffered_amount() > MAX_BUFFERED_AMOUNT and not au.is_key:
                 self.frames_dropped_backpressure += 1
-                sub.needs_config = True
+                sub.needs_keyframe = True
                 continue
-            if sub.needs_config:
+            if sub.needs_keyframe:
+                if not au.is_key:
+                    continue
                 if au.has_config:
                     if normal_pkts is None:
                         normal_pkts = chunk_access_unit(frame_id, au, ts_us)
                     pkts = normal_pkts
-                    sub.needs_config = False
                 elif sps and pps:
                     if primed_pkts is None:
-                        primed_au = AccessUnit(data=sps + pps + au.data, is_key=au.is_key, has_config=True)
+                        primed_au = AccessUnit(data=sps + pps + au.data, is_key=True, has_config=True)
                         primed_pkts = chunk_access_unit(frame_id, primed_au, ts_us)
                     pkts = primed_pkts
-                    sub.needs_config = False
                 else:
                     continue
             else:
                 if normal_pkts is None:
                     normal_pkts = chunk_access_unit(frame_id, au, ts_us)
                 pkts = normal_pkts
+            all_sent = True
             for pkt in pkts:
-                sub.send_bytes(pkt)
-            sent_any = True
+                if sub.send_bytes(pkt) is False:
+                    all_sent = False
+                    break
+            if all_sent:
+                sub.needs_keyframe = False
+                sent_any = True
+            else:
+                sub.needs_keyframe = True
         if sent_any:
             self.frames_sent += 1
 
