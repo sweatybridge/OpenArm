@@ -9,9 +9,9 @@ Multi-arm robotics stack for **reBot B601-RS** (6+1 DOF RobStride CAN arm) and *
 
 ## Demo — Dual-Arm Closed-Loop Cap Twist
 
-https://github.com/user-attachments/assets/843c2a64-863f-4eb9-8b10-274078e1ff8e
+[![Dual-arm closed-loop +90° CCW cap twist (4× speed, side-by-side Cam 1 | Cam 2)](docs/assets/dual-arm-90deg-twist-4x.gif)](https://github.com/sweatybridge/OpenArm/issues/20)
 
-> Dual-arm closed-loop `+90°` CCW cap twist (**1× real-time**, side-by-side Cam 1 | Cam 2) — telemetry and execution notes in [Issue #20](https://github.com/sweatybridge/OpenArm/issues/20).
+> Dual-arm closed-loop `+90°` CCW cap twist (**4× speed** preview, side-by-side Cam 1 | Cam 2) — full **1× real-time** HD video and telemetry in [Issue #20](https://github.com/sweatybridge/OpenArm/issues/20).
 
 ### Dual-Arm Bench & Camera Geometry (Live `/live` WebGL 3D View)
 
