@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import json
 import hmac
+import ipaddress
 import logging
 import math
 import os
@@ -1511,15 +1512,41 @@ class Handler(BaseHTTPRequestHandler):
             self._send(500, {"ok": False, "error": "%s: %s" % (type(error).__name__, error)})
 
 
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower()
+    if h in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_startup_auth(host: str, execute: bool, token: str, allow_no_token: bool = False) -> None:
+    if execute and not token and not allow_no_token and not _is_loopback_host(host):
+        raise RuntimeError(
+            "refusing to start planner with REBOT_EXECUTE=1 on non-loopback host "
+            f"{host!r} without REBOT_PLANNER_TOKEN (set REBOT_PLANNER_TOKEN, "
+            "bind REBOT_PLANNER_HOST=127.0.0.1, or pass REBOT_ALLOW_NO_TOKEN=1 to override)"
+        )
+
+
 def main():
+    host = os.environ.get("REBOT_PLANNER_HOST", "0.0.0.0")
     port = int(os.environ.get("REBOT_PLANNER_PORT", "8000"))
+    allow_no_token = os.environ.get("REBOT_ALLOW_NO_TOKEN", "0") == "1"
+    try:
+        _validate_startup_auth(host, EXECUTE, TOKEN, allow_no_token)
+    except RuntimeError as exc:
+        logging.error("%s", exc)
+        sys.exit(2)
     if pg_mirror() is None:
         OUT_DIR.mkdir(parents=True, exist_ok=True)
-    logging.info("arm gateway on :%d, edge=%s, execute=%s, edge_token=%s, store=%s",
-                 port, EDGE_URL, "on" if EXECUTE else "off (REBOT_EXECUTE=1 to enable)",
+    logging.info("arm gateway on %s:%d, edge=%s, execute=%s, edge_token=%s, store=%s",
+                 host, port, EDGE_URL, "on" if EXECUTE else "off (REBOT_EXECUTE=1 to enable)",
                  "set" if EDGE_TOKEN else "none",
                  "substrate" if PG_DSN else "work/ (file mode)")
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    ThreadingHTTPServer((host, port), Handler).serve_forever()
 
 
 if __name__ == "__main__":

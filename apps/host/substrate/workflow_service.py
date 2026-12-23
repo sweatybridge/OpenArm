@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import hmac
 import json
 import math
 import os
@@ -821,7 +822,7 @@ def make_handler():
         def _authorized(self) -> bool:
             if not ACTIVITY_TOKEN:
                 return True
-            return self.headers.get("X-Rebot-Token", "") == ACTIVITY_TOKEN
+            return hmac.compare_digest(self.headers.get("X-Rebot-Token", ""), ACTIVITY_TOKEN)
 
         def _read_json(self) -> dict:
             if (self.headers.get("Transfer-Encoding") or "").strip():

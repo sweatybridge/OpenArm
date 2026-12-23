@@ -399,7 +399,11 @@ fn play_trajectory_on_servos<B: ServoBus>(
     let started_at_ms = unix_now_ms();
     let started = Instant::now();
     let t0 = traj.raw.waypoints[0].t;
-    let speed = speed_scale.clamp(0.1, 5.0);
+    let speed = if speed_scale.is_finite() {
+        speed_scale.clamp(0.1, 5.0)
+    } else {
+        1.0
+    };
     let mut abort_reason: Option<String> = None;
     let mut samples: Vec<serde_json::Value> = Vec::new();
     let mut gripper_contacts: Vec<serde_json::Value> = Vec::new();
@@ -887,7 +891,11 @@ fn handle_pose(state: &ServerState) -> (u16, serde_json::Value) {
             );
         }
     }
-    if state.playing.load(Ordering::SeqCst) {
+    if state
+        .playing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
         return (
             409,
             serde_json::json!({
@@ -896,6 +904,13 @@ fn handle_pose(state: &ServerState) -> (u16, serde_json::Value) {
             }),
         );
     }
+    struct PlayingGuard<'a>(&'a AtomicBool);
+    impl Drop for PlayingGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _bus_guard = PlayingGuard(&state.playing);
     let res = match &state.backend {
         Backend::Mock(lock) => {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -992,16 +1007,50 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
     }
     state.stop_flag.store(false, Ordering::SeqCst);
 
-    let speed: f64 = request
-        .query
-        .get("speed")
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(1.0);
-    let pace_realtime = request
+    let speed: f64 = match request.query.get("speed") {
+        Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<f64>() {
+            Ok(v) if v.is_finite() && (0.1..=5.0).contains(&v) => {
+                if !state.args.hw.mock && v > 2.0 {
+                    state.playing.store(false, Ordering::SeqCst);
+                    return (
+                        400,
+                        serde_json::json!({
+                            "ok": false,
+                            "error": "speed above 2.0 is only permitted in --mock mode",
+                        }),
+                    );
+                }
+                v
+            }
+            _ => {
+                state.playing.store(false, Ordering::SeqCst);
+                return (
+                    400,
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "invalid 'speed' parameter (must be a finite number in [0.1, 2.0])",
+                    }),
+                );
+            }
+        },
+        _ => 1.0,
+    };
+    let fast_requested = request
         .query
         .get("fast")
-        .map(|v| v != "1" && v != "true")
-        .unwrap_or(true);
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false);
+    if fast_requested && !state.args.hw.mock {
+        state.playing.store(false, Ordering::SeqCst);
+        return (
+            400,
+            serde_json::json!({
+                "ok": false,
+                "error": "fast=1 unpaced playback is only permitted in --mock mode",
+            }),
+        );
+    }
+    let pace_realtime = !fast_requested;
 
     let outcome = match &state.backend {
         Backend::Mock(lock) => {
@@ -1440,6 +1489,16 @@ fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
     }
 }
 
+const MAX_CONNECTIONS: usize = 32;
+static LIVE_CONNECTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct ConnectionGuard;
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        LIVE_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     if args.token.is_empty() && !args.allow_no_token {
         bail!("refusing to serve without --token (or pass --allow-no-token for local/mock use)");
@@ -1459,19 +1518,27 @@ fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
                 continue;
             }
         };
+        if LIVE_CONNECTIONS.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            LIVE_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+            eprintln!("http: connection limit reached, dropping request");
+            continue;
+        }
         let state = Arc::clone(&state);
         thread::spawn(move || {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _guard = ConnectionGuard;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
             let mut reader = BufReader::new(match stream.try_clone() {
                 Ok(c) => c,
                 Err(_) => return,
             });
             let (status, payload) = match read_request(&mut reader, MAX_BODY_BYTES) {
                 Ok(req) => route(&state, &req),
-                Err(err) => (
-                    400,
-                    serde_json::json!({ "ok": false, "error": format!("{err:#}") }),
-                ),
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    let code = if msg.starts_with("body too large") { 413 } else { 400 };
+                    (code, serde_json::json!({ "ok": false, "error": msg }))
+                }
             };
             let _ = write_json_response(&mut stream, status, &payload);
         });
@@ -2011,6 +2078,47 @@ mod tests {
         })
         .to_string();
         assert!(parse_trajectory(&bad_limit).is_err());
+
+        // Client-supplied limits must never widen beyond the bounded hardware envelope.
+        let widened_limit = serde_json::json!({
+            "format": "rebot-joint-trajectory",
+            "ids": [1, 2, 3, 4, 5, 6],
+            "control_hz": 50,
+            "limits": [[-10.0, 10.0], [-10.0, 10.0], [-10.0, 10.0], [-10.0, 10.0], [-10.0, 10.0], [-10.0, 10.0]],
+            "waypoints": [
+                { "t": 0.0, "q": [3.0, 0.0, 0.0, 0.0, 0.0, 0.5] },
+                { "t": 0.02, "q": [3.0, 0.0, 0.0, 0.0, 0.0, 0.5] }
+            ]
+        })
+        .to_string();
+        assert!(parse_trajectory(&widened_limit).is_err());
+
+        // Bounded park-sag (-1.807 on motor 2) and custom FinRay (1.99 on motor 6) are accepted
+        // when explicitly declared in `limits`, while exceeding the bounded margin still fails.
+        let parked_ok = serde_json::json!({
+            "format": "rebot-joint-trajectory",
+            "ids": [1, 2, 3, 4, 5, 6],
+            "control_hz": 50,
+            "limits": [[-1.92, 1.92], [-1.807, 1.75], [-1.69, 1.69], [-1.66, 1.66], [-2.75, 2.85], [-0.18, 1.99]],
+            "waypoints": [
+                { "t": 0.0, "q": [0.0, -1.807, 1.67, 1.35, -1.56, 1.99] },
+                { "t": 0.02, "q": [0.0, -1.75, 1.67, 1.35, -1.56, 1.50] }
+            ]
+        })
+        .to_string();
+        assert!(parse_trajectory(&parked_ok).is_ok());
+
+        let unknown_id = serde_json::json!({
+            "format": "rebot-joint-trajectory",
+            "ids": [1, 2, 3, 4, 5, 7],
+            "control_hz": 50,
+            "waypoints": [
+                { "t": 0.0, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.5] },
+                { "t": 0.02, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.5] }
+            ]
+        })
+        .to_string();
+        assert!(parse_trajectory(&unknown_id).is_err());
     }
 
     #[test]
@@ -2354,5 +2462,47 @@ mod tests {
         let signs: Vec<i32> = cfg.joints.iter().map(|m| m.sign).collect();
         assert_eq!(signs, vec![1, 1, 1, 1, 1]);
         assert_eq!(cfg.gripper.as_ref().unwrap().motor.sign, 1);
+    }
+
+    #[test]
+    fn http_header_limits_and_play_speed_fast_guards() {
+        // Oversized unterminated request line must fail cleanly without OOM.
+        let huge = vec![b'A'; http::MAX_HEADER_BYTES + 128];
+        let mut reader = BufReader::new(std::io::Cursor::new(huge));
+        assert!(read_request(&mut reader, MAX_BODY_BYTES).is_err());
+
+        // Too many headers must fail cleanly.
+        let mut raw = String::from("GET /health HTTP/1.1\r\n");
+        for i in 0..=http::MAX_HEADERS {
+            raw.push_str(&format!("X-H-{i}: v\r\n"));
+        }
+        raw.push_str("\r\n");
+        let mut reader2 = BufReader::new(std::io::Cursor::new(raw.into_bytes()));
+        assert!(read_request(&mut reader2, MAX_BODY_BYTES).is_err());
+
+        // Non-finite speed and fast=1 on non-mock hardware must return 400 and release playing lock.
+        let state = mock_state(true, "secret");
+        let body = serde_json::json!({
+            "format": "rebot-joint-trajectory",
+            "ids": [1, 2, 3, 4, 5, 6],
+            "control_hz": 20,
+            "waypoints": [
+                {"t": 0.0, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.5]},
+                {"t": 0.5, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.5]}
+            ]
+        })
+        .to_string();
+        let (st_nan, _) = route(&state, &req("POST", "/play?speed=NaN", Some("secret"), &body));
+        assert_eq!(st_nan, 400);
+        assert!(!state.playing.load(Ordering::SeqCst));
+
+        let mut hw_state = mock_state(true, "secret");
+        hw_state.args.hw.mock = false;
+        let (st_fast, _) = route(&hw_state, &req("POST", "/play?fast=1", Some("secret"), &body));
+        assert_eq!(st_fast, 400);
+        assert!(!hw_state.playing.load(Ordering::SeqCst));
+        let (st_speed, _) = route(&hw_state, &req("POST", "/play?speed=3.5", Some("secret"), &body));
+        assert_eq!(st_speed, 400);
+        assert!(!hw_state.playing.load(Ordering::SeqCst));
     }
 }

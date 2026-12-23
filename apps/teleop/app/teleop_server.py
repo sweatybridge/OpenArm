@@ -507,13 +507,16 @@ def create_app(
 
 
 def _build_ssl_context(cert_path: str, key_path: str) -> ssl.SSLContext | None:
-    if not cert_path or not key_path:
+    cert = cert_path.strip()
+    key = key_path.strip()
+    if not cert and not key:
         return None
-    if not Path(cert_path).is_file() or not Path(key_path).is_file():
-        logging.warning("TLS cert/key not found (%s, %s); serving plain HTTP", cert_path, key_path)
-        return None
+    if not cert or not key:
+        raise ValueError("both --cert and --key must be provided to enable TLS")
+    if not Path(cert).is_file() or not Path(key).is_file():
+        raise FileNotFoundError(f"TLS cert/key not found ({cert}, {key}); refusing plaintext fallback")
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+    ctx.load_cert_chain(certfile=cert, keyfile=key)
     return ctx
 
 
@@ -552,7 +555,11 @@ def main(argv: list[str] | None = None) -> int:
             "REBOT_EXECUTE=1 on non-loopback %s without REBOT_TOKEN (--allow-no-token enabled)",
             args.host,
         )
-    ssl_ctx = _build_ssl_context(args.cert, args.key)
+    try:
+        ssl_ctx = _build_ssl_context(args.cert, args.key)
+    except (FileNotFoundError, ValueError, ssl.SSLError, OSError) as exc:
+        logging.error("TLS configuration error: %s", exc)
+        return 2
     scheme = "https" if ssl_ctx else "http"
     vid = app[APP_DEFAULT_VIDEO].public_summary()
     logging.info(

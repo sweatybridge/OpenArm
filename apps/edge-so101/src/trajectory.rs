@@ -18,6 +18,12 @@ pub const DEFAULT_SO101_LIMITS: [(f64, f64); 6] = [
     (-2.75, 2.85),  // motor 5: wrist_roll
     (-0.18, 1.75),  // motor 6: gripper
 ];
+/// Bounded T0 ceiling for caller-requested limit widening beyond stock URDF stops:
+/// covers unpowered arm park sag (e.g. shoulder_lift resting at -1.807 rad) and
+/// wider custom grippers (e.g. FinRay opening to 1.99 rad) while still refusing
+/// arbitrary client-supplied widening (e.g. [-10, 10]).
+pub const MAX_PARK_SAG_MARGIN_RAD: f64 = 0.15;
+pub const MAX_GRIPPER_MARGIN_RAD: f64 = 0.30;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Waypoint {
@@ -80,6 +86,13 @@ pub fn parse_trajectory(text: &str) -> anyhow::Result<Trajectory> {
     );
     let uniq: BTreeSet<u8> = raw.ids.iter().copied().collect();
     ensure!(uniq.len() == raw.ids.len(), "duplicate motor ids in trajectory");
+    for &id in &raw.ids {
+        ensure!(
+            (1..=6).contains(&id),
+            "SO-101 motor id {} outside 1..=6",
+            id
+        );
+    }
     ensure!(
         (1..=200).contains(&raw.control_hz),
         "control_hz {} outside 1..=200",
@@ -90,15 +103,40 @@ pub fn parse_trajectory(text: &str) -> anyhow::Result<Trajectory> {
         "trajectory needs at least two waypoints"
     );
 
-    let limits: Vec<(f64, f64)> = if let Some(ref lim) = raw.limits {
-        if lim.len() == raw.ids.len() {
-            lim.iter().map(|pair| (pair[0], pair[1])).collect()
+    // Always enforce SO-101 hardware limits indexed by motor ID; client-supplied
+    // `limits` may tighten freely or widen only within the bounded park-sag /
+    // custom-gripper hardware margin, never arbitrarily.
+    let mut limits: Vec<(f64, f64)> = Vec::with_capacity(raw.ids.len());
+    for (j, &id) in raw.ids.iter().enumerate() {
+        let (hw_lo, hw_hi) = DEFAULT_SO101_LIMITS[(id - 1) as usize];
+        let margin = if id == 6 {
+            MAX_GRIPPER_MARGIN_RAD
         } else {
-            DEFAULT_SO101_LIMITS[..raw.ids.len()].to_vec()
-        }
-    } else {
-        DEFAULT_SO101_LIMITS[..raw.ids.len()].to_vec()
-    };
+            MAX_PARK_SAG_MARGIN_RAD
+        };
+        let (ceil_lo, ceil_hi) = (hw_lo - margin, hw_hi + margin);
+        let (lo, hi) = if let Some(ref lim) = raw.limits {
+            if lim.len() == raw.ids.len() {
+                let (req_lo, req_hi) = (lim[j][0], lim[j][1]);
+                ensure!(
+                    req_lo.is_finite() && req_hi.is_finite() && req_lo <= req_hi,
+                    "limits[{j}] is not a valid [lower, upper] pair"
+                );
+                let eff_lo = req_lo.max(ceil_lo);
+                let eff_hi = req_hi.min(ceil_hi);
+                ensure!(
+                    eff_lo <= eff_hi,
+                    "limits[{j}] [{req_lo:.3}, {req_hi:.3}] does not overlap hardware limits [{ceil_lo:.3}, {ceil_hi:.3}]"
+                );
+                (eff_lo, eff_hi)
+            } else {
+                (hw_lo, hw_hi)
+            }
+        } else {
+            (hw_lo, hw_hi)
+        };
+        limits.push((lo, hi));
+    }
 
     let mut prev_t = -1.0_f64;
     for (idx, wp) in raw.waypoints.iter().enumerate() {

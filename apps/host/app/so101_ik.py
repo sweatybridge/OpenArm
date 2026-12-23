@@ -602,9 +602,11 @@ def plan_so101_trajectory(
 def prepend_dwell(traj: dict, delay_s: float) -> dict:
     """Prepend a stationary hold of `delay_s` seconds at `waypoints[0].q`, shifting all
     subsequent waypoint/hold timestamps forward without stretching motion speed."""
+    if isinstance(delay_s, bool):
+        raise ValueError(f"start_delay_s must be a finite number in [0, 120] (got {delay_s!r})")
     delay = float(delay_s)
-    if not math.isfinite(delay) or delay < 0.0:
-        raise ValueError(f"start_delay_s must be finite and >= 0 (got {delay_s!r})")
+    if not math.isfinite(delay) or not (0.0 <= delay <= 120.0):
+        raise ValueError(f"start_delay_s must be finite in [0, 120] (got {delay_s!r})")
     if delay <= 1e-6:
         return traj
     wps = traj.get("waypoints") or []

@@ -668,6 +668,58 @@ class TestBatchValidationHardening(unittest.TestCase):
         self.assertEqual(ev_empty["gate"]["decision"], "abstained")
         self.assertTrue(any(t.startswith("gate-unevaluated:") for t in ev_empty["gate"]["tags"]))
 
+    def test_p1_capture_server_calib_traversal_and_non_loopback_execute_auth(self):
+        import capture_server
+        from aiohttp import web
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            calib_dir = root / "calib"
+            calib_dir.mkdir()
+            valid = calib_dir / "phone.json"
+            valid.write_text("{}", encoding="utf-8")
+            outside = root / "secret.json"
+            outside.write_text("{}", encoding="utf-8")
+            fake_app = {"calib": calib_dir, "calib_file": ""}
+
+            self.assertEqual(capture_server.resolve_calibration(fake_app, "phone.json"), valid.resolve())
+            for bad in ("../secret.json", str(outside), "/etc/passwd", "sub/phone.json"):
+                with self.assertRaises(web.HTTPBadRequest):
+                    capture_server.resolve_calibration(fake_app, bad)
+
+        # Non-loopback --execute without --token or --allow-no-token must fail closed (exit code 2).
+        prev_tok = os.environ.pop("REBOT_TOKEN", None)
+        prev_allow = os.environ.pop("REBOT_ALLOW_NO_TOKEN", None)
+        try:
+            rc = capture_server.main(["--host", "0.0.0.0", "--execute"])
+            self.assertEqual(rc, 2)
+        finally:
+            if prev_tok is not None:
+                os.environ["REBOT_TOKEN"] = prev_tok
+            if prev_allow is not None:
+                os.environ["REBOT_ALLOW_NO_TOKEN"] = prev_allow
+
+
+class TestPlannerStartupAuth(unittest.TestCase):
+    def test_planner_refuses_non_loopback_execute_without_token(self):
+        import planner_server
+        with self.assertRaises(RuntimeError):
+            planner_server._validate_startup_auth("0.0.0.0", True, "", False)
+        planner_server._validate_startup_auth("127.0.0.1", True, "", False)
+        planner_server._validate_startup_auth("0.0.0.0", True, "secret", False)
+        planner_server._validate_startup_auth("0.0.0.0", False, "", False)
+        planner_server._validate_startup_auth("0.0.0.0", True, "", True)
+
+    def test_prepend_dwell_caps_start_delay(self):
+        import so101_ik
+        traj = {"control_hz": 50, "waypoints": [{"t": 0.0, "q": [0.0]*6}, {"t": 0.1, "q": [0.0]*6}]}
+        with self.assertRaises(ValueError):
+            so101_ik.prepend_dwell(traj, 121.0)
+        with self.assertRaises(ValueError):
+            so101_ik.prepend_dwell(traj, -1.0)
+        with self.assertRaises(ValueError):
+            so101_ik.prepend_dwell(traj, True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

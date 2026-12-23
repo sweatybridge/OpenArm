@@ -1533,6 +1533,20 @@ const T = require({json.dumps(str(js_path))});
         self.assertTrue(estop["emergency_fanout"])
         self.assertEqual(set(stopped_arms), {"b601", "so101"})
 
+    def test_p1_teleop_server_refuses_silent_tls_downgrade(self):
+        import teleop_server
+
+        with self.assertRaises(ValueError):
+            teleop_server._build_ssl_context("/tmp/only-cert.pem", "")
+        with self.assertRaises(FileNotFoundError):
+            teleop_server._build_ssl_context("/nonexistent/cert.pem", "/nonexistent/key.pem")
+        rc = teleop_server.main([
+            "--host", "127.0.0.1",
+            "--cert", "/nonexistent/cert.pem",
+            "--key", "/nonexistent/key.pem",
+        ])
+        self.assertEqual(rc, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

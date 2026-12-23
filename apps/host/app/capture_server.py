@@ -1419,11 +1419,15 @@ async def handle_relay(request: web.Request) -> web.Response:
 def resolve_calibration(app, requested=None) -> Path:
     """The calibration for this phone: explicit, the active rig's, else newest."""
     folder = app["calib"]
-    if requested:
-        candidate = Path(requested)
-        if not candidate.is_absolute():
-            candidate = folder / candidate
-        if not candidate.is_file():
+    if requested is not None and requested != "":
+        if not isinstance(requested, str) or not SAFE_NAME.match(requested):
+            raise web.HTTPBadRequest(text="invalid calibration name")
+        candidate = resolve_contained_file(folder, requested)
+        if candidate is None:
+            bundled = ROOT / "config" / "calib"
+            if folder.resolve(strict=False) == (WORK / "calib").resolve(strict=False):
+                candidate = resolve_contained_file(bundled, requested)
+        if candidate is None:
             raise web.HTTPUnprocessableEntity(text="no calibration %s" % requested)
         return candidate
     if app["calib_file"]:
@@ -6704,6 +6708,9 @@ def main(argv=None):
                         help="PEM private key (TLS)")
     parser.add_argument("--token", default=os.environ.get("REBOT_TOKEN", ""),
                         help="shared secret; required on every POST")
+    parser.add_argument("--allow-no-token", action="store_true",
+                        default=os.environ.get("REBOT_ALLOW_NO_TOKEN", "0").strip().lower() in ("1", "true", "yes", "on"),
+                        help="allow REBOT_EXECUTE=1 on a non-loopback address without REBOT_TOKEN (trusted LAN only)")
     parser.add_argument("--mediamtx", default=os.environ.get("REBOT_MEDIAMTX", "http://127.0.0.1:8889"),
                         help="MediaMTX base URL for the WHIP proxy")
     parser.add_argument("--whip-path", default="phone", help="MediaMTX path the phone publishes to")
@@ -6818,6 +6825,21 @@ def main(argv=None):
 
     logging.basicConfig(level=logging.WARNING if args.quiet else logging.INFO,
                         format="%(asctime)s %(levelname)-7s %(message)s", datefmt="%H:%M:%S")
+
+    host_norm = args.host.strip().strip("[]").lower()
+    is_loopback = host_norm in ("localhost", "::1") or host_norm.startswith("127.")
+    if args.execute and not args.token.strip() and not is_loopback:
+        if not args.allow_no_token:
+            logging.error(
+                "refusing REBOT_EXECUTE=1 on non-loopback %s without REBOT_TOKEN "
+                "(set REBOT_TOKEN, bind 127.0.0.1, or pass --allow-no-token on a trusted LAN)",
+                args.host,
+            )
+            return 2
+        logging.warning(
+            "REBOT_EXECUTE=1 on non-loopback %s without REBOT_TOKEN (--allow-no-token enabled)",
+            args.host,
+        )
 
     ssl_context = None
     if args.cert:

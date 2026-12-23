@@ -27,7 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
@@ -399,10 +399,6 @@ fn parse_trajectory(path: &Path, text: &str) -> Result<Trajectory> {
         bail!("{}: waypoint times are not monotonic", path.display());
     }
 
-    // The planner's own limits, re-applied here: a hand-edited or truncated file
-    // must not be able to drive the arm somewhere the planner would have refused.
-    check_against_limits(&raw, &ids)?;
-
     // Refuse anything that the MIT frame would silently clip: on a corrupt file
     // that means commanding +-4*pi instead of the angle that was asked for.
     for (index, waypoint) in raw.waypoints.iter().enumerate() {
@@ -419,6 +415,11 @@ fn parse_trajectory(path: &Path, text: &str) -> Result<Trajectory> {
             }
         }
     }
+
+    // Hardware joint limits + planner's own limits, re-applied here: a hand-edited
+    // or truncated file must not be able to drive the arm outside hardware bounds
+    // or somewhere the planner would have refused.
+    check_against_limits(&raw, &ids)?;
 
     let has_tau = raw.waypoints.iter().any(|waypoint| waypoint.tau.is_some());
     if has_tau && raw.waypoints.iter().any(|waypoint| waypoint.tau.is_none()) {
@@ -522,10 +523,39 @@ fn parse_trajectory(path: &Path, text: &str) -> Result<Trajectory> {
     })
 }
 
+fn b601_trajectory_hardware_limits(motor_id: u8) -> (f64, f64) {
+    // Gripper motor 7 can rest slightly past 0.0 / 4.90 rad (matches planner's [-0.1, 5.0]);
+    // arm joints 1..=6 strictly follow URDF hardware stops.
+    if motor_id == GRIPPER_ID {
+        (-0.10, 5.00)
+    } else {
+        b601_joint_limits(motor_id)
+    }
+}
+
 fn check_against_limits(raw: &TrajectoryFile, ids: &[u8]) -> Result<()> {
-    // A file without limits is accepted (the planner normally writes them); a
-    // file whose limit block does not match the motor list is ignored, because
-    // there is nothing to index it by.
+    // Always enforce B601 hardware joint limits regardless of whether the file
+    // omits or widens `raw.limits`.
+    for (joint, &id) in ids.iter().enumerate() {
+        let (hw_lower, hw_upper) = b601_trajectory_hardware_limits(id);
+        let low = raw
+            .waypoints
+            .iter()
+            .map(|waypoint| waypoint.q[joint])
+            .fold(f64::INFINITY, f64::min);
+        let high = raw
+            .waypoints
+            .iter()
+            .map(|waypoint| waypoint.q[joint])
+            .fold(f64::NEG_INFINITY, f64::max);
+        if low < hw_lower - LIMIT_TOL || high > hw_upper + LIMIT_TOL {
+            bail!(
+                "joint {id} leaves its hardware limit [{hw_lower:.3}, {hw_upper:.3}]: {low:.3}..{high:.3}",
+            );
+        }
+    }
+
+    // Additionally enforce any caller-supplied limits as a tightening bound.
     if let Some(limits) = &raw.limits {
         if limits.len() == ids.len() {
             for (joint, limit) in limits.iter().enumerate() {
@@ -4934,9 +4964,18 @@ fn write_json(stream: &mut TcpStream, status: u16, payload: &serde_json::Value) 
     Ok(())
 }
 
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<String> {
+    let mut buf = Vec::new();
+    let n = reader.by_ref().take((max_bytes + 1) as u64).read_until(b'\n', &mut buf)?;
+    if n > max_bytes {
+        bail!("headers too large");
+    }
+    String::from_utf8(buf).map_err(|_| Error::new("non-UTF-8 HTTP header"))
+}
+
 fn read_request<R: BufRead>(reader: &mut R, limit: usize) -> Result<Request> {
-    let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
+    let line = read_bounded_line(reader, MAX_HEADER_BYTES)?;
+    if line.is_empty() {
         bail!("empty request");
     }
     let mut parts = line.trim_end().split_whitespace();
@@ -4953,10 +4992,14 @@ fn read_request<R: BufRead>(reader: &mut R, limit: usize) -> Result<Request> {
 
     let mut content_length = 0usize;
     let mut token: Option<String> = None;
-    let mut header_bytes = 0usize;
+    let mut header_bytes = line.len();
     loop {
-        let mut header = String::new();
-        if reader.read_line(&mut header)? == 0 {
+        let remaining = MAX_HEADER_BYTES.saturating_sub(header_bytes);
+        if remaining == 0 {
+            bail!("headers too large");
+        }
+        let header = read_bounded_line(reader, remaining)?;
+        if header.is_empty() {
             bail!("headers ended early");
         }
         header_bytes += header.len();
@@ -5108,12 +5151,23 @@ fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
                     }));
                 }
             }
-            if state.playing.load(Ordering::SeqCst) {
+            if state
+                .playing
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
                 return (409, serde_json::json!({
                     "ok": false,
                     "error": "arm bus is busy (playback or teleop transition in progress)",
                 }));
             }
+            struct PlayingGuard<'a>(&'a AtomicBool);
+            impl Drop for PlayingGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _bus_guard = PlayingGuard(&state.playing);
             let ids = request
                 .query
                 .get("ids")
@@ -6257,6 +6311,73 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("leaves its limit"));
+    }
+
+    #[test]
+    fn rejects_omitted_or_widened_limits_beyond_hardware_bounds() {
+        // Omitting `limits` must still enforce b601_joint_limits (motor 1: [-2.80, 2.80]).
+        let omitted = r#"{
+            "format": "rebot-joint-trajectory", "ids": [1], "control_hz": 30,
+            "waypoints": [
+                {"t": 0.0, "q": [2.7]},
+                {"t": 0.1, "q": [3.2]}
+            ]
+        }"#;
+        assert!(parse_inline(omitted)
+            .unwrap_err()
+            .to_string()
+            .contains("leaves its hardware limit"));
+
+        // Widening `limits` must not bypass b601_joint_limits.
+        let widened = r#"{
+            "format": "rebot-joint-trajectory", "ids": [1], "control_hz": 30,
+            "limits": [[-10.0, 10.0]],
+            "waypoints": [
+                {"t": 0.0, "q": [2.7]},
+                {"t": 0.1, "q": [3.2]}
+            ]
+        }"#;
+        assert!(parse_inline(widened)
+            .unwrap_err()
+            .to_string()
+            .contains("leaves its hardware limit"));
+
+        // Negative angle on motor 2 (hardware lower bound 0.00) is rejected.
+        let neg_j2 = r#"{
+            "format": "rebot-joint-trajectory", "ids": [2], "control_hz": 30,
+            "waypoints": [
+                {"t": 0.0, "q": [0.0]},
+                {"t": 0.1, "q": [-0.3]}
+            ]
+        }"#;
+        assert!(parse_inline(neg_j2)
+            .unwrap_err()
+            .to_string()
+            .contains("leaves its hardware limit"));
+
+        // Gripper motor 7 tolerates small closed-stop zero drift [-0.10, 5.00]
+        // matching plan_to_target, but still rejects out-of-envelope values.
+        let ok_gripper = r#"{
+            "format": "rebot-joint-trajectory", "ids": [7], "control_hz": 30,
+            "limits": [[-0.1, 5.0]],
+            "waypoints": [
+                {"t": 0.0, "q": [-0.05]},
+                {"t": 0.1, "q": [0.20]}
+            ]
+        }"#;
+        assert!(parse_inline(ok_gripper).is_ok());
+        let bad_gripper = r#"{
+            "format": "rebot-joint-trajectory", "ids": [7], "control_hz": 30,
+            "limits": [[-1.0, 8.0]],
+            "waypoints": [
+                {"t": 0.0, "q": [4.9]},
+                {"t": 0.1, "q": [5.3]}
+            ]
+        }"#;
+        assert!(parse_inline(bad_gripper)
+            .unwrap_err()
+            .to_string()
+            .contains("leaves its hardware limit"));
     }
 
     #[test]
@@ -9030,5 +9151,10 @@ mod tests {
         busy_state.playing.store(true, Ordering::SeqCst);
         let (st_busy_pose, _) = route(&busy_state, &http_request("GET", "/pose", Some("sec"), ""));
         assert_eq!(st_busy_pose, 409);
+
+        // Oversized unterminated request line must fail cleanly without reading past MAX_HEADER_BYTES.
+        let huge = vec![b'A'; MAX_HEADER_BYTES + 128];
+        let mut reader = BufReader::new(std::io::Cursor::new(huge));
+        assert!(read_request(&mut reader, MAX_BODY_BYTES).is_err());
     }
 }
