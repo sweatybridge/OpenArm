@@ -620,6 +620,37 @@ class TestDualArmOrchestration(unittest.TestCase):
         self.assertEqual([c[0] for c in order], ["create_episode", "mirror_plan"])
         self.assertEqual(order[0][3], ["so101"])
 
+        # 4. Hover staging before grasp pre-opens jaws at the start pose BEFORE moving arm joints.
+        staged = so101_ik.plan_so101_trajectory(
+            q_start,
+            [
+                {"tip": [0.28, 0.0, 0.06], "action": "hover", "approach_m": 0.0, "hold_s": 0.1},
+                {"tip": [0.31, 0.0, 0.03], "action": "grasp", "approach_dir": "horizontal", "pitch_down_deg": 14.0, "approach_m": 0.0, "hold_s": 0.2},
+            ],
+            no_return=True,
+        )
+        # Find the first waypoint where any arm joint moves > 1e-3 rad; gripper must already be open.
+        first_arm_move = next(
+            w for w in staged["waypoints"]
+            if max(abs(w["q"][j] - q_start[j]) for j in range(5)) > 1e-3
+        )
+        self.assertAlmostEqual(first_arm_move["q"][5], so101_ik.GRIPPER["motor6_open"], places=3)
+
+        # Conversely, hover staging before release (carrying an object) must NOT pre-open.
+        carrying = so101_ik.plan_so101_trajectory(
+            q_start,
+            [
+                {"tip": [0.28, 0.0, 0.06], "action": "hover", "approach_m": 0.0, "hold_s": 0.1},
+                {"tip": [0.31, 0.0, 0.03], "action": "release", "approach_m": 0.0, "hold_s": 0.1},
+            ],
+            no_return=True,
+        )
+        first_carry_move = next(
+            w for w in carrying["waypoints"]
+            if max(abs(w["q"][j] - q_start[j]) for j in range(5)) > 1e-3
+        )
+        self.assertAlmostEqual(first_carry_move["q"][5], 0.0, places=3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

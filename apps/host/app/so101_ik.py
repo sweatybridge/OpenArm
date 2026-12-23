@@ -379,6 +379,25 @@ def plan_so101_trajectory(
     worst_ik_m = 0.0
     q_start = q_cur.copy()
 
+    def _grip_dur(target_g: float) -> float:
+        delta = abs(float(target_g) - float(q_cur[5]))
+        return max(0.5, float(gripper_s) * (delta / 1.5))
+
+    # Match B601: if the sequence's first gripper action is a grasp or twist
+    # (even after hover/transit staging waypoints), open the jaws at the start
+    # pose before moving toward the workspace so closed jaws never bump the object.
+    first_grip_action = ""
+    for tgt in targets:
+        act = str(tgt.get("action") or "").strip().lower()
+        if act in ("grasp", "twist", "release"):
+            first_grip_action = act
+            break
+    if first_grip_action in ("grasp", "twist") and abs(q_cur[5] - GRIPPER["motor6_open"]) > 1e-3:
+        q_open = q_cur.copy()
+        q_open[5] = GRIPPER["motor6_open"]
+        _append_segment(waypoints, q_cur, q_open, _grip_dur(q_open[5]), hz)
+        q_cur = q_open
+
     for idx, tgt in enumerate(targets, 1):
         tip = np.asarray(tgt["tip"], dtype=float)
         if tip[2] < min_z - 1e-4:
@@ -407,10 +426,6 @@ def plan_so101_trajectory(
             if tgt.get("pitch_down_deg") is not None
             else float(pitch_down_deg)
         )
-
-        def _grip_dur(target_g: float) -> float:
-            delta = abs(float(target_g) - float(q_cur[5]))
-            return max(0.5, float(gripper_s) * (delta / 1.5))
 
         # Ensure jaws are open before approaching for grasp or twist.
         if action in ("grasp", "twist") and abs(q_cur[5] - GRIPPER["motor6_open"]) > 1e-3:
