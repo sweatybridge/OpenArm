@@ -163,6 +163,22 @@ def _load_urdf_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def _pg_connect(pg_store):
+    """Open a connection context from `SubstrateStore.conn()` (or `.connect()` in mocks)."""
+    fn = getattr(pg_store, "conn", None) or getattr(pg_store, "connect", None)
+    if fn is None:
+        raise AttributeError("pg_store has neither .conn() nor .connect()")
+    return fn()
+
+
+def _row_first(row, key: str):
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        return row.get(key)
+    return row[0]
+
+
 def check_inter_arm_pose(
     b601_q,
     so101_q,
@@ -187,14 +203,15 @@ def check_inter_arm_pose(
         try:
             b_urdf = _load_urdf_text(B601_URDF_PATH)
             s_urdf = _load_urdf_text(SO101_URDF_PATH)
-            with pg_store.connect() as conn:
+            with _pg_connect(pg_store) as conn:
                 row = conn.execute(
                     "SELECT rebot_inter_arm_clearance(%s, %s::float8[], %s::float8, %s::float8[], "
-                    "%s, %s::float8[], %s::float8, %s::float8[])",
+                    "%s, %s::float8[], %s::float8, %s::float8[]) AS res",
                     (b_urdf, bq[:6], b_jaw_m, b_pose, s_urdf, sq[:5], s_jaw_rad, s_pose),
                 ).fetchone()
-            if row and isinstance(row[0], dict):
-                out = dict(row[0])
+            val = _row_first(row, "res")
+            if isinstance(val, dict):
+                out = dict(val)
                 out["backend"] = "parry3d"
                 return out
         except Exception as exc:  # noqa: BLE001
@@ -223,10 +240,10 @@ def check_inter_arm_trajectories(
         try:
             b_urdf = _load_urdf_text(B601_URDF_PATH)
             s_urdf = _load_urdf_text(SO101_URDF_PATH)
-            with pg_store.connect() as conn:
+            with _pg_connect(pg_store) as conn:
                 row = conn.execute(
                     "SELECT rebot_inter_arm_path_safe(%s, %s::jsonb, %s::float8[], "
-                    "%s, %s::jsonb, %s::float8[], %s::float8, %s::int)",
+                    "%s, %s::jsonb, %s::float8[], %s::float8, %s::int) AS res",
                     (
                         b_urdf,
                         json.dumps(b601_traj),
@@ -238,8 +255,9 @@ def check_inter_arm_trajectories(
                         int(samples),
                     ),
                 ).fetchone()
-            if row and isinstance(row[0], dict):
-                out = dict(row[0])
+            val = _row_first(row, "res")
+            if isinstance(val, dict):
+                out = dict(val)
                 out["backend"] = "parry3d"
                 return out
         except Exception as exc:  # noqa: BLE001
@@ -289,6 +307,13 @@ def plan_so101_request(body: dict, spec: ArmSpec, pose_override=None) -> tuple[d
     opts = body.get("options") if isinstance(body.get("options"), dict) else {}
     gripper = str(body.get("gripper") or "none").lower()
 
+    raw_roll = opts.get("wrist_roll_rad")
+    wrist_roll_rad = None if raw_roll is None else float(raw_roll)
+    raw_delay = body.get("start_delay_s")
+    if raw_delay is None:
+        raw_delay = opts.get("start_delay_s", 0.0)
+    start_delay_s = float(raw_delay or 0.0)
+
     traj = so101_ik.plan_so101_trajectory(
         q,
         local_targets,
@@ -299,6 +324,9 @@ def plan_so101_request(body: dict, spec: ArmSpec, pose_override=None) -> tuple[d
         gripper_mode=gripper,
         no_return=bool(opts.get("no_return", True)),
         min_z=float(opts.get("min_z", 0.01)),
+        approach_dir=str(opts.get("approach_dir") or "auto"),
+        wrist_roll_rad=wrist_roll_rad,
+        start_delay_s=start_delay_s,
     )
     traj["arm_id"] = spec.arm_id
     summary = {

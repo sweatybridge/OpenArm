@@ -1815,7 +1815,7 @@ const AGENT_TOOLS = [
     type: "function",
     function: {
       name: "add_marker",
-      description: "Queue a numbered target at an image pixel (preferred when both cameras see the object: pass the object center in Cam 1 as (u, v) AND the same object center in Cam 2 as (u2, v2) to triangulate the exact 3D center across both views); the pin appears on both views. By default markers alternate gripper (odd = grasp/close, even = release/open), or you can set action explicitly (grasp, release, press, slide_to, hover, keep), base-frame yaw_deg, and per-marker close_width_mm.",
+      description: "Queue a numbered target at an image pixel (preferred when both cameras see the object: pass the object center in Cam 1 as (u, v) AND the same object center in Cam 2 as (u2, v2) to triangulate the exact 3D center across both views); the pin appears on both views. By default markers alternate gripper (odd = grasp/close, even = release/open), or you can set action explicitly (grasp, release, press, slide_to, hover, keep, twist), base-frame yaw_deg, per-marker close_width_mm, and twist parameters (twist_deg, twist_step_deg, twist_lift_mm, twist_release).",
       parameters: {
         type: "object",
         properties: {
@@ -1825,9 +1825,13 @@ const AGENT_TOOLS = [
           camera: { type: "string", enum: ["cam1", "cam2"], description: "which camera (u, v) came from when single-view; ignored when u2/v2 are provided; default cam1" },
           u2: { type: "number", description: "Cam 2 column pixel at the center of the same object to triangulate exact 3D position with Cam 1 (u, v)" },
           v2: { type: "number", description: "Cam 2 row pixel at the center of the same object to triangulate exact 3D position with Cam 1 (u, v)" },
-          action: { type: "string", enum: ["grasp", "release", "press", "slide_to", "hover", "keep"], description: "optional per-marker action: grasp (stage + close), release (open), press (close above + vertical press down + lift), slide_to (direct lateral move keeping gripper), hover/keep (move without changing gripper). Omit for default odd=grasp, even=release." },
+          action: { type: "string", enum: ["grasp", "release", "press", "slide_to", "hover", "keep", "twist"], description: "optional per-marker action: grasp (stage + close), release (open), press (close above + vertical press down + lift), slide_to (direct lateral move keeping gripper), hover/keep (move without changing gripper), twist (stage above + grip + multi-turn wrist roll + optional release/lift for bottle caps/knobs). Omit for default odd=grasp, even=release." },
           yaw_deg: { type: "number", description: "optional tool yaw in base-frame degrees (e.g. grasp_yaw_deg from measure_object); omit for natural radial azimuth" },
-          close_width_mm: { type: "number", description: "optional jaw closing width in mm for grasp or press (e.g. suggested_close_width_mm from measure_object); omit for default" },
+          close_width_mm: { type: "number", description: "optional jaw closing width in mm for grasp, press, or twist (e.g. suggested_close_width_mm from measure_object); omit for default" },
+          twist_deg: { type: "number", description: "for action='twist': total wrist rotation in degrees (positive = CCW unscrew looking from wrist to tip, negative = CW screw; default 360, |twist_deg| in [5, 1440])" },
+          twist_step_deg: { type: "number", description: "for action='twist': max degrees per grip-twist stroke before re-gripping (default 150, range [15, 180])" },
+          twist_lift_mm: { type: "number", description: "for action='twist': optional total vertical Z lift in mm across the twist to follow thread pitch (default 0, range [-20, 40])" },
+          twist_release: { type: "boolean", description: "for action='twist': open jaws after the final turn (default true; set false to keep gripping the cap and lift it off on vertical retract)" },
           arm: { type: "string", enum: ["b601", "so101"], description: "which arm owns this marker when multiple arms are configured; default b601" },
         },
         required: ["u", "v"],
@@ -3064,7 +3068,7 @@ function systemPrompt() {
     "- pixel_to_arm(u, v, height_m?, camera?): read-only check of the tool-tip point for a pixel in cam1 or cam2, whether it is reachable (including per-arm reachability in arms_reach when multi-arm), and if out of range, suggested_height_m / suggested_pixel.",
     "- triangulate_pixel(u1, v1, u2, v2): when BOTH Cam 1 and Cam 2 have active poses, triangulate the object's center seen in both views to exact parallax-free 3D (x, y, z) and height_m without guessing height, plus per-arm reachability.",
     "- arm_to_pixel(x, y, z, camera?): where an arm point lands in Cam 1 (and Cam 2 when active); use it to check yourself.",
-    "- add_marker(u, v, height_m?, action?, yaw_deg?, close_width_mm?, camera?, u2?, v2?, arm?): queue a numbered target (pass arm='b601'|'so101' in multi-arm mode; defaults to odd=grasp, even=release per arm). When the object is visible in both cameras, pass its center in Cam 1 as (u, v) AND its center in Cam 2 as (u2, v2) to triangulate the exact 3D center across both views. Pass action='press' for closed-gripper vertical presses (buttons/bells/staplers), action='slide_to' for direct lateral slides, or action='hover'/'keep' to move without changing the gripper.",
+    "- add_marker(u, v, height_m?, action?, yaw_deg?, close_width_mm?, twist_deg?, twist_step_deg?, twist_lift_mm?, twist_release?, camera?, u2?, v2?, arm?): queue a numbered target (pass arm='b601'|'so101' in multi-arm mode; defaults to odd=grasp, even=release per arm). When the object is visible in both cameras, pass its center in Cam 1 as (u, v) AND its center in Cam 2 as (u2, v2) to triangulate the exact 3D center across both views. Pass action='press' for closed-gripper vertical presses (buttons/bells/staplers), action='slide_to' for direct lateral slides, action='twist' for multi-turn bottle caps/knobs (twist_deg>0 CCW unscrew, twist_release=false to keep gripping and lift off), or action='hover'/'keep' to move without changing the gripper.",
     "- add_via(u, v, height_m?, camera?, arm?): attach a pass-through point to the last marker (optionally scoped to arm); the arm crosses it without stopping on the way to that marker (max 5 per marker).",
     "- clear_markers(arm?): drop queued targets (all arms by default, or pass arm='b601'|'so101' to clear just one arm).",
     "- move_arm(execute, arm?): plan one arm's queued markers; execute=false plans without moving. execute=true moves the arm and returns visual effect verification (effect.status: supported | contradicted | unknown). On a reachable-advice refusal, may return adjusted: true with advice and adjusted_pixel after updating the queued marker or gripper mode in place.",
@@ -3835,7 +3839,7 @@ async function toolAddMarker(args) {
   const meta = { arm: armId };
   if (args.action !== undefined && args.action !== null && args.action !== "") {
     const act = String(args.action).trim().toLowerCase();
-    const allowed = ["grasp", "release", "press", "slide_to", "hover", "keep"];
+    const allowed = ["grasp", "release", "press", "slide_to", "hover", "keep", "twist"];
     if (!allowed.includes(act)) {
       return { ok: false, error: "action must be one of " + allowed.join(", ") };
     }
@@ -3850,6 +3854,33 @@ async function toolAddMarker(args) {
     const cw = Number(args.close_width_mm);
     if (!Number.isFinite(cw) || cw < 0) throw new Error("close_width_mm must be a non-negative number");
     meta.close_width_mm = cw;
+  }
+  if (args.twist_deg !== undefined && args.twist_deg !== null) {
+    const td = Number(args.twist_deg);
+    if (!Number.isFinite(td) || Math.abs(td) < 5 || Math.abs(td) > 1440) {
+      throw new Error("|twist_deg| must be in [5, 1440] deg");
+    }
+    meta.twist_deg = td;
+  }
+  if (args.twist_step_deg !== undefined && args.twist_step_deg !== null) {
+    const ts = Number(args.twist_step_deg);
+    if (!Number.isFinite(ts) || ts < 15 || ts > 180) {
+      throw new Error("twist_step_deg must be in [15, 180] deg");
+    }
+    meta.twist_step_deg = ts;
+  }
+  if (args.twist_lift_mm !== undefined && args.twist_lift_mm !== null) {
+    const tl = Number(args.twist_lift_mm);
+    if (!Number.isFinite(tl) || tl < -20 || tl > 40) {
+      throw new Error("twist_lift_mm must be in [-20, 40] mm");
+    }
+    meta.twist_lift_mm = tl;
+  }
+  if (args.twist_release !== undefined && args.twist_release !== null) {
+    if (typeof args.twist_release !== "boolean") {
+      throw new Error("twist_release must be a boolean");
+    }
+    meta.twist_release = args.twist_release;
   }
 
   const hasTri = Number.isFinite(Number(args.u2)) && Number.isFinite(Number(args.v2));

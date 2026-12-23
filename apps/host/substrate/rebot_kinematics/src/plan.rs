@@ -239,11 +239,76 @@ fn resolve_marker_action(raw: Option<&Value>, index_1based: usize) -> &'static s
                 "slide_to" => "slide_to",
                 "hover" => "hover",
                 "keep" => "keep",
+                "twist" => "twist",
                 other => panic!(
-                    "marker {index_1based}: action must be one of grasp, release, press, slide_to, hover, keep, got '{other}'"
+                    "marker {index_1based}: action must be one of grasp, release, press, slide_to, hover, keep, twist, got '{other}'"
                 ),
             }
         }
+    }
+}
+
+struct TwistCfg {
+    twist_deg: f64,
+    twist_step_deg: f64,
+    twist_lift_mm: f64,
+    twist_release: bool,
+    n_turns: usize,
+    step_rad: f64,
+}
+
+fn resolve_twist_params(target_meta: &Value, index_1based: usize) -> TwistCfg {
+    let twist_deg = match target_meta.get("twist_deg") {
+        None | Some(Value::Null) => 360.0,
+        Some(v) => {
+            let val = v.as_f64().unwrap_or_else(|| {
+                panic!("marker {index_1based}: twist_deg must be a finite number")
+            });
+            if !val.is_finite() || !(5.0..=1440.0).contains(&val.abs()) {
+                panic!("marker {index_1based}: |twist_deg| must be in [5, 1440] deg, got {val}");
+            }
+            val
+        }
+    };
+    let twist_step_deg = match target_meta.get("twist_step_deg") {
+        None | Some(Value::Null) => 150.0,
+        Some(v) => {
+            let val = v.as_f64().unwrap_or_else(|| {
+                panic!("marker {index_1based}: twist_step_deg must be a finite number")
+            });
+            if !val.is_finite() || !(15.0..=180.0).contains(&val) {
+                panic!("marker {index_1based}: twist_step_deg must be in [15, 180] deg, got {val}");
+            }
+            val
+        }
+    };
+    let twist_lift_mm = match target_meta.get("twist_lift_mm") {
+        None | Some(Value::Null) => 0.0,
+        Some(v) => {
+            let val = v.as_f64().unwrap_or_else(|| {
+                panic!("marker {index_1based}: twist_lift_mm must be a finite number")
+            });
+            if !val.is_finite() || !(-20.0..=40.0).contains(&val) {
+                panic!("marker {index_1based}: twist_lift_mm must be in [-20, 40] mm, got {val}");
+            }
+            val
+        }
+    };
+    let twist_release = match target_meta.get("twist_release") {
+        None | Some(Value::Null) => true,
+        Some(v) => v.as_bool().unwrap_or_else(|| {
+            panic!("marker {index_1based}: twist_release must be a boolean")
+        }),
+    };
+    let n_turns = ((twist_deg.abs() / twist_step_deg).ceil().max(1.0)) as usize;
+    let step_rad = twist_deg.to_radians() / (n_turns as f64);
+    TwistCfg {
+        twist_deg,
+        twist_step_deg,
+        twist_lift_mm,
+        twist_release,
+        n_turns,
+        step_rad,
     }
 }
 
@@ -2371,10 +2436,16 @@ fn rebot_plan_sequence(
         let yaw_deg = resolve_marker_yaw(&tarr[i], radial_yaw_deg, action, index);
         yaw_degrees.push((yaw_deg * 1000.0).round_ties_even() / 1000.0);
         let label = format!("marker {index}");
-        let use_above = (action == "press") || (vertical_entry && action != "slide_to");
+        let use_above =
+            matches!(action, "press" | "twist") || (vertical_entry && action != "slide_to");
         let use_front = !vertical_entry && action == "grasp";
         let needs_stage = use_above || use_front;
         let retract_above = use_above;
+        let twist_cfg = if action == "twist" {
+            Some(resolve_twist_params(&tarr[i], index))
+        } else {
+            None
+        };
         let stage_place_opt = if use_above {
             let stage_point = stage_above(point, approach, max_z);
             Some((stage_point + V3::new(0.0, 0.0, tip_offsets[i]), format!("above {index}")))
@@ -2457,7 +2528,7 @@ fn rebot_plan_sequence(
                 }
             }
         }
-        let (target_q, arrival_q, via_qs, chosen_pitch) = solved.unwrap_or_else(|| {
+        let (mut target_q, mut arrival_q, via_qs, chosen_pitch) = solved.unwrap_or_else(|| {
             let base = first_err.unwrap_or_else(|| "IK failed".to_string());
             if let Some(advice) = pl.ik_refusal_advice(
                 point,
@@ -2477,6 +2548,44 @@ fn rebot_plan_sequence(
             panic!("{base}");
         });
         pitch_degrees.push(chosen_pitch);
+        let chosen_r = marker_orientation(
+            &r0,
+            &sequence_axis,
+            radial_yaw_deg,
+            yaw_deg,
+            chosen_pitch - nominal_pitch_deg(&sequence_axis),
+        );
+        let mut twist_j6_start = 0.0_f64;
+        let mut twist_j6_end = 0.0_f64;
+        if let Some(ref tc) = twist_cfg {
+            let j6_lo = cfg.limits[5][0] + 0.05;
+            let j6_hi = cfg.limits[5][1] - 0.05;
+            if tc.step_rad.abs() > (j6_hi - j6_lo) {
+                panic!(
+                    "marker {index}: twist step {:.1} deg exceeds joint6 stroke",
+                    tc.step_rad.abs().to_degrees()
+                );
+            }
+            let has_explicit_yaw = matches!(tarr[i].get("yaw_deg"), Some(v) if !v.is_null());
+            if has_explicit_yaw
+                && tc.n_turns == 1
+                && (j6_lo..=j6_hi).contains(&target_q[5])
+                && (j6_lo..=j6_hi).contains(&(target_q[5] + tc.step_rad))
+            {
+                twist_j6_start = target_q[5];
+                twist_j6_end = target_q[5] + tc.step_rad;
+            } else {
+                twist_j6_start = (-0.5 * tc.step_rad).clamp(j6_lo, j6_hi);
+                twist_j6_end = (0.5 * tc.step_rad).clamp(j6_lo, j6_hi);
+            }
+            target_q[5] = twist_j6_start;
+            arrival_q[5] = twist_j6_start;
+            if !ctx.arm.pose_safe(&target_q, &ctx.cfg)
+                || (needs_stage && !ctx.arm.pose_safe(&arrival_q, &ctx.cfg))
+            {
+                panic!("marker {index} pre-wound twist pose violates worktop clearance");
+            }
+        }
         marker_q_ik.push(target_q);
         via_q_ik[i] = via_qs.clone();
         let current_q = pl.last_q6();
@@ -2525,7 +2634,7 @@ fn rebot_plan_sequence(
                 gripper = marker_close;
                 pl.hold_g(0.25, gripper);
             }
-        } else if action == "grasp" && (cfg.motor7_open - gripper).abs() > 1e-6 {
+        } else if matches!(action, "grasp" | "twist") && (cfg.motor7_open - gripper).abs() > 1e-6 {
             if cfg.motor7_open > gripper + 1e-6 {
                 open_starts.push(pl.t);
             }
@@ -2555,6 +2664,104 @@ fn rebot_plan_sequence(
         let hold_t0 = pl.t;
         if action == "press" {
             pl.hold_g(0.5_f64.max(hold_s), gripper);
+        } else if let Some(ref tc) = twist_cfg {
+            let lift_m = tc.twist_lift_mm * 0.001;
+            let mut q_turn_start = pl.last_q6();
+            for k in 0..tc.n_turns {
+                let q_turn_end = if lift_m.abs() < 1e-6 {
+                    let mut q_e = q_turn_start;
+                    q_e[5] = twist_j6_end;
+                    q_e
+                } else {
+                    let z_k1 = point.z + lift_m * ((k + 1) as f64 / tc.n_turns as f64);
+                    if z_k1 < min_z - 1e-4 || z_k1 > max_z + 1e-4 {
+                        panic!(
+                            "marker {index} twist turn {}/{} z={z_k1:.3} m is outside [{min_z:.3}, {max_z:.3}] m",
+                            k + 1,
+                            tc.n_turns
+                        );
+                    }
+                    let place_k1 = V3::new(point.x, point.y, z_k1 + tip_offsets[i]);
+                    let tlabel = format!("twist {index}.{}", k + 1);
+                    let mut q_e = pl
+                        .try_ik_with_fallback(&place_k1, &chosen_r, &q_turn_start, &start_seed, &tlabel)
+                        .unwrap_or_else(|e| panic!("{e}"));
+                    q_e[5] = twist_j6_end;
+                    if !ctx.arm.pose_safe(&q_e, &ctx.cfg) {
+                        panic!(
+                            "marker {index} twist turn {}/{} violates worktop clearance",
+                            k + 1,
+                            tc.n_turns
+                        );
+                    }
+                    q_e
+                };
+                pl.hold_g(0.25, gripper);
+                if (marker_close - gripper).abs() > 1e-6 {
+                    pl.gripper_leg(marker_close, 0.8_f64.max(hold_s));
+                    gripper = marker_close;
+                }
+                pl.hold_g(0.50, gripper);
+                if !ctx.path_safe(&q_turn_start, &q_turn_end) {
+                    panic!(
+                        "marker {index} twist stroke {}/{} violates worktop clearance",
+                        k + 1,
+                        tc.n_turns
+                    );
+                }
+                let mut d = [0.0; 6];
+                for j in 0..6 {
+                    d[j] = q_turn_end[j] - q_turn_start[j];
+                }
+                seed = pl.joint_leg(
+                    &q_turn_start,
+                    &d,
+                    seconds_for(&q_turn_start, &q_turn_end, &cfg),
+                    gripper,
+                );
+                pl.hold_g(0.25, gripper);
+                if k + 1 < tc.n_turns {
+                    if (cfg.motor7_open - gripper).abs() > 1e-6 {
+                        if cfg.motor7_open > gripper + 1e-6 {
+                            open_starts.push(pl.t);
+                        }
+                        pl.gripper_leg(cfg.motor7_open, 0.8_f64.max(hold_s));
+                        gripper = cfg.motor7_open;
+                    }
+                    pl.hold_g(0.25, gripper);
+                    let mut q_rewind = q_turn_end;
+                    q_rewind[5] = twist_j6_start;
+                    if !ctx.arm.pose_safe(&q_rewind, &ctx.cfg)
+                        || !ctx.path_safe(&q_turn_end, &q_rewind)
+                    {
+                        panic!(
+                            "marker {index} twist rewind {}/{} violates worktop clearance",
+                            k + 1,
+                            tc.n_turns
+                        );
+                    }
+                    let mut dr = [0.0; 6];
+                    for j in 0..6 {
+                        dr[j] = q_rewind[j] - q_turn_end[j];
+                    }
+                    seed = pl.joint_leg(
+                        &q_turn_end,
+                        &dr,
+                        seconds_for(&q_turn_end, &q_rewind, &cfg),
+                        gripper,
+                    );
+                    q_turn_start = q_rewind;
+                } else if tc.twist_release {
+                    if (cfg.motor7_open - gripper).abs() > 1e-6 {
+                        if cfg.motor7_open > gripper + 1e-6 {
+                            open_starts.push(pl.t);
+                        }
+                        pl.gripper_leg(cfg.motor7_open, 0.8_f64.max(hold_s));
+                        gripper = cfg.motor7_open;
+                    }
+                    pl.hold_g(0.25, gripper);
+                }
+            }
         } else {
             pl.hold_g(0.25, gripper);
             let next_gripper = match action {
@@ -2580,19 +2787,38 @@ fn rebot_plan_sequence(
         marker_holds.push((hold_t0, pl.t));
         if retract_above {
             let current_q = pl.last_q6();
-            if !ctx.path_safe(&current_q, &arrival_q) {
+            let retract_target = if let Some(ref tc) = twist_cfg {
+                let mut rt = if tc.twist_lift_mm > 1e-6 {
+                    let end_pt = V3::new(point.x, point.y, point.z + tc.twist_lift_mm * 0.001);
+                    let ret_stage = stage_above(&end_pt, approach, max_z);
+                    let ret_place = ret_stage + V3::new(0.0, 0.0, tip_offsets[i]);
+                    let rlabel = format!("retract {index}");
+                    pl.try_ik_with_fallback(&ret_place, &chosen_r, &current_q, &start_seed, &rlabel)
+                        .unwrap_or_else(|e| panic!("{e}"))
+                } else {
+                    arrival_q
+                };
+                rt[5] = current_q[5];
+                if !ctx.arm.pose_safe(&rt, &ctx.cfg) {
+                    panic!("the vertical retract pose from marker {index} violates worktop clearance");
+                }
+                rt
+            } else {
+                arrival_q
+            };
+            if !ctx.path_safe(&current_q, &retract_target) {
                 panic!(
                     "the vertical retract from marker {index} dips within a link radius of the worktop; raise the marker or move the arm clear"
                 );
             }
             let mut d = [0.0; 6];
             for j in 0..6 {
-                d[j] = arrival_q[j] - current_q[j];
+                d[j] = retract_target[j] - current_q[j];
             }
             seed = pl.joint_leg(
                 &current_q,
                 &d,
-                seconds_for(&current_q, &arrival_q, &cfg),
+                seconds_for(&current_q, &retract_target, &cfg),
                 gripper,
             );
         }

@@ -87,6 +87,25 @@ test("markers.js supports per-arm tagging, arm-scoped vias, and per-arm clearing
   assert.equal(b1.ok, true);
   assert.equal(b1.label, "B1");
 
+  const bTwist = seq.addTip([0.404, -0.073, 0.042], {
+    arm: "b601",
+    action: "twist",
+    close_width_mm: 30,
+    twist_deg: 540,
+    twist_step_deg: 150,
+    twist_lift_mm: 4,
+    twist_release: false,
+  });
+  assert.equal(bTwist.ok, true);
+  assert.equal(bTwist.marker.target.action, "twist");
+  assert.equal(bTwist.marker.target.twist_deg, 540);
+  assert.equal(bTwist.marker.target.twist_step_deg, 150);
+  assert.equal(bTwist.marker.target.twist_lift_mm, 4);
+  assert.equal(bTwist.marker.target.twist_release, false);
+  seq.clear("b601");
+  const b1Again = seq.addTip([0.30, -0.10, 0.05], { arm: "b601" });
+  assert.equal(b1Again.ok, true);
+
   const s1 = seq.addTip([0.35, 0.10, 0.03], { arm: "so101" });
   assert.equal(s1.ok, true);
   assert.equal(s1.label, "S1");

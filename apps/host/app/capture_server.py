@@ -1534,7 +1534,7 @@ def locate_options(app, body):
     )
 
 
-_MARKER_ACTIONS = ("grasp", "release", "press", "slide_to", "hover", "keep")
+_MARKER_ACTIONS = ("grasp", "release", "press", "slide_to", "hover", "keep", "twist")
 
 
 def _resolved_marker_action(target, index_1based):
@@ -1572,6 +1572,57 @@ def compact_target(tip, source=None):
             if isinstance(raw_cw, bool) or not isinstance(raw_cw, (int, float)) or not math.isfinite(float(raw_cw)):
                 raise web.HTTPBadRequest(text="marker 'close_width_mm' must be a finite number in mm")
             result["close_width_mm"] = float(raw_cw)
+        if source.get("twist_deg") is not None:
+            raw_td = source["twist_deg"]
+            if isinstance(raw_td, bool) or not isinstance(raw_td, (int, float)) or not math.isfinite(float(raw_td)):
+                raise web.HTTPBadRequest(text="marker 'twist_deg' must be a finite number")
+            if not (5.0 <= abs(float(raw_td)) <= 1440.0):
+                raise web.HTTPBadRequest(text="marker |'twist_deg'| must be in [5, 1440] deg")
+            result["twist_deg"] = float(raw_td)
+        if source.get("twist_step_deg") is not None:
+            raw_ts = source["twist_step_deg"]
+            if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)) or not math.isfinite(float(raw_ts)):
+                raise web.HTTPBadRequest(text="marker 'twist_step_deg' must be a finite number")
+            if not (15.0 <= float(raw_ts) <= 180.0):
+                raise web.HTTPBadRequest(text="marker 'twist_step_deg' must be in [15, 180] deg")
+            result["twist_step_deg"] = float(raw_ts)
+        if source.get("twist_lift_mm") is not None:
+            raw_tl = source["twist_lift_mm"]
+            if isinstance(raw_tl, bool) or not isinstance(raw_tl, (int, float)) or not math.isfinite(float(raw_tl)):
+                raise web.HTTPBadRequest(text="marker 'twist_lift_mm' must be a finite number in mm")
+            if not (-20.0 <= float(raw_tl) <= 40.0):
+                raise web.HTTPBadRequest(text="marker 'twist_lift_mm' must be in [-20, 40] mm")
+            result["twist_lift_mm"] = float(raw_tl)
+        if source.get("twist_release") is not None:
+            if not isinstance(source["twist_release"], bool):
+                raise web.HTTPBadRequest(text="marker 'twist_release' must be a boolean")
+            result["twist_release"] = source["twist_release"]
+        if source.get("hold_s") is not None:
+            raw_hs = source["hold_s"]
+            if isinstance(raw_hs, bool) or not isinstance(raw_hs, (int, float)) or not math.isfinite(float(raw_hs)):
+                raise web.HTTPBadRequest(text="marker 'hold_s' must be a finite number")
+            if not (0.0 <= float(raw_hs) <= 300.0):
+                raise web.HTTPBadRequest(text="marker 'hold_s' must be in [0, 300] s")
+            result["hold_s"] = float(raw_hs)
+        if source.get("approach_m") is not None:
+            raw_am = source["approach_m"]
+            if isinstance(raw_am, bool) or not isinstance(raw_am, (int, float)) or not math.isfinite(float(raw_am)):
+                raise web.HTTPBadRequest(text="marker 'approach_m' must be a finite number")
+            if not (0.0 <= float(raw_am) <= 0.30):
+                raise web.HTTPBadRequest(text="marker 'approach_m' must be in [0, 0.30] m")
+            result["approach_m"] = float(raw_am)
+        if source.get("approach_dir") is not None:
+            ad = str(source["approach_dir"]).strip().lower()
+            if ad not in ("auto", "horizontal", "side", "top", "vertical"):
+                raise web.HTTPBadRequest(text="marker 'approach_dir' must be auto, horizontal, side, top, or vertical")
+            result["approach_dir"] = ad
+        if source.get("wrist_roll_rad") is not None:
+            raw_wr = source["wrist_roll_rad"]
+            if isinstance(raw_wr, bool) or not isinstance(raw_wr, (int, float)) or not math.isfinite(float(raw_wr)):
+                raise web.HTTPBadRequest(text="marker 'wrist_roll_rad' must be a finite number")
+            if not (-3.15 <= float(raw_wr) <= 3.15):
+                raise web.HTTPBadRequest(text="marker 'wrist_roll_rad' must be in [-3.15, 3.15] rad")
+            result["wrist_roll_rad"] = float(raw_wr)
         # Via points are validated tip triples by handle_sequence before this
         # runs; they ride to the planner on the marker they belong to.
         if source.get("via") is not None:
@@ -1898,6 +1949,13 @@ def _prepare_arm_sequence_body(
         "gripper": gripper,
         "options": plan_options,
     }
+    if body.get("start_delay_s") is not None:
+        raw_sd = body["start_delay_s"]
+        if isinstance(raw_sd, bool) or not isinstance(raw_sd, (int, float)) or not math.isfinite(float(raw_sd)):
+            raise web.HTTPBadRequest(text="'start_delay_s' must be a finite number")
+        if not (0.0 <= float(raw_sd) <= 120.0):
+            raise web.HTTPBadRequest(text="'start_delay_s' must be in [0, 120] s")
+        plan_req["start_delay_s"] = float(raw_sd)
     if not is_b601:
         plan_req["arm"] = arm_id
         plan_req["frame"] = str(body.get("frame") or frame)
@@ -2042,6 +2100,11 @@ async def handle_sequence_group(request: web.Request) -> web.Response:
         "frame": frame,
         "min_clearance_m": min_clearance_m,
     }
+    if body.get("align") is not None:
+        align_mode = str(body["align"]).strip().lower()
+        if align_mode not in ("retime", "pad", "none"):
+            raise web.HTTPBadRequest(text="'align' must be 'retime', 'pad', or 'none'")
+        group_req["align"] = align_mode
     if isinstance(body.get("base_poses"), dict):
         group_req["base_poses"] = body["base_poses"]
 

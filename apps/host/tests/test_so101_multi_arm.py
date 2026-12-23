@@ -183,6 +183,50 @@ class TestSo101Kinematics(unittest.TestCase):
         self.assertAlmostEqual(stretched["duration_s"], orig_dur + 2.0, places=3)
         self.assertAlmostEqual(stretched["waypoints"][-1]["t"], orig_dur + 2.0, places=3)
 
+    def test_start_pose_park_sag_margin_and_fail_closed(self):
+        q_target_ref = np.array([0.25, -0.35, 0.65, 0.55, 0.0])
+        tip = so101_ik.forward(q_target_ref)[:3, 3]
+        # Real parked pose where unpowered shoulder_lift sags to -1.807 rad (past -1.745 URDF bound).
+        q_parked = [0.1074, -1.8070, 1.6782, 1.3606, -1.5294, 0.0107]
+        traj = so101_ik.plan_so101_trajectory(
+            q_parked,
+            [{"tip": tip.tolist(), "action": "grasp"}],
+            hold_s=0.2,
+            no_return=True,
+        )
+        self.assertAlmostEqual(traj["waypoints"][0]["q"][1], -1.8070, places=4)
+        self.assertLessEqual(traj["limits"][1][0], -1.8070)
+        # Every waypoint stays inside emitted limits; final goal stays inside stock URDF limits.
+        for wp in traj["waypoints"]:
+            for j, ang in enumerate(wp["q"]):
+                lo, hi = traj["limits"][j]
+                self.assertGreaterEqual(ang, lo - 1e-6)
+                self.assertLessEqual(ang, hi + 1e-6)
+        q_final = np.asarray(traj["waypoints"][-1]["q"][:5], dtype=float)
+        self.assertTrue(np.all(q_final >= so101_ik.LIMITS[:, 0] - 1e-6))
+        self.assertTrue(np.all(q_final <= so101_ik.LIMITS[:, 1] + 1e-6))
+
+        # Custom FinRay gripper opened to 1.99 rad (within 0.30 rad gripper margin) succeeds.
+        traj_open = so101_ik.plan_so101_trajectory(
+            [0.0, 0.0, 0.0, 0.0, 0.0, 1.99],
+            [{"tip": tip.tolist(), "action": "grasp"}],
+            no_return=True,
+        )
+        self.assertGreaterEqual(traj_open["limits"][5][1], 1.99)
+
+        # Excessive arm excursion (> 0.15 rad past URDF limit) fails closed.
+        with self.assertRaises(ValueError):
+            so101_ik.plan_so101_trajectory(
+                [0.0, -2.20, 0.0, 0.0, 0.0, 0.0],
+                [{"tip": tip.tolist()}],
+            )
+        # Excessive gripper excursion (> 0.30 rad past URDF limit) fails closed.
+        with self.assertRaises(ValueError):
+            so101_ik.plan_so101_trajectory(
+                [0.0, 0.0, 0.0, 0.0, 0.0, 2.50],
+                [{"tip": tip.tolist()}],
+            )
+
     def test_world_arm_frame_roundtrip_and_inter_arm_clearance(self):
         s_pose = [0.60, 0.0, 0.0, 0.0, 0.0, math.pi]
         pt_world = np.array([0.35, 0.05, 0.18])
@@ -408,6 +452,116 @@ class TestDualArmOrchestration(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_horizontal_side_approach_ik_and_left_right_jaw_roll(self):
+        # At r=0.33 m, z=0.025 m, horizontal side-approach keeps wrist low and
+        # locks wrist_roll to ±pi/2 (closest to seed -1.529 -> -pi/2) so FinRay jaws open left-right.
+        tip = np.array([0.33, 0.0, 0.025])
+        q_seed = np.array([0.1, -0.5, 0.8, 0.5, -1.529])
+        q_sol, err_m, ok = so101_ik.solve_ik(tip, q_seed, approach_dir="horizontal")
+        self.assertTrue(ok, f"Horizontal IK failed (err={err_m})")
+        self.assertLess(err_m, 0.002)
+        self.assertAlmostEqual(float(q_sol[4]), -0.5 * math.pi, places=4)
+        T, links = so101_ik.forward(q_sol, with_links=True)
+        # Tool +Z points horizontally along +X (not straight down into table/cap).
+        self.assertGreater(float(T[0, 2]), 0.90)
+        self.assertLess(abs(float(T[2, 2])), 0.20)
+        # Gripper base stays low (< 60 mm) clear below a top-down B601.
+        self.assertLess(float(links[5][2]), 0.06)
+
+        # Horizontal trajectory pulls pre-approach back radially (same z), supports per-target hold_s,
+        # and prepends start_delay_s cleanly without stretching.
+        traj = so101_ik.plan_so101_trajectory(
+            [0.0, 0.0, 0.0, 0.0, -1.529, 0.0],
+            [
+                {"tip": [0.33, 0.0, 0.025], "action": "grasp", "hold_s": 2.0, "approach_dir": "horizontal", "approach_m": 0.03},
+                {"tip": [0.33, 0.0, 0.025], "action": "release", "hold_s": 0.1, "approach_dir": "horizontal", "approach_m": 0.0},
+            ],
+            start_delay_s=1.5,
+            no_return=True,
+        )
+        self.assertEqual(len(traj["hold_windows"]), 2)
+        self.assertGreater(traj["hold_windows"][0]["t_start"], 1.5)
+        self.assertAlmostEqual(
+            traj["hold_windows"][0]["t_end"] - traj["hold_windows"][0]["t_start"], 2.0, places=2
+        )
+        self.assertAlmostEqual(
+            traj["hold_windows"][1]["t_end"] - traj["hold_windows"][1]["t_start"], 0.1, places=2
+        )
+
+    def test_pg_store_conn_and_dict_row_inter_arm(self):
+        class _FakeConn:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def execute(self, sql, params=None):
+                self._sql = sql
+                return self
+            def fetchone(self):
+                if "rebot_inter_arm_path_safe" in self._sql:
+                    return {"res": {"safe": True, "min_clearance_m": 0.042, "worst_t_s": 1.0,
+                                    "b601_link": "link6", "so101_link": "gripper"}}
+                return {"res": {"collision": False, "min_clearance_m": 0.055,
+                                "b601_link": "link6", "so101_link": "gripper"}}
+
+        class _FakeStore:
+            def conn(self):
+                return _FakeConn()
+
+        pose_res = multi_arm.check_inter_arm_pose(
+            [0.0, 0.4, 0.6, -0.3, 0.0, 0.0, 4.9],
+            [0.0, -0.3, 0.5, 0.4, 0.0, 1.5],
+            pg_store=_FakeStore(),
+        )
+        self.assertEqual(pose_res["backend"], "parry3d")
+        self.assertFalse(pose_res["collision"])
+
+        dummy_b = {"waypoints": [{"t": 0.0, "q": [0.0]*7}, {"t": 1.0, "q": [0.0]*7}]}
+        dummy_s = {"waypoints": [{"t": 0.0, "q": [0.0]*6}, {"t": 1.0, "q": [0.0]*6}]}
+        path_res = multi_arm.check_inter_arm_trajectories(
+            dummy_b, dummy_s, pg_store=_FakeStore()
+        )
+        self.assertEqual(path_res["backend"], "parry3d")
+        self.assertTrue(path_res["safe"])
+
+    def test_single_target_action_twist_routes_to_sequence_and_pad_align(self):
+        # Verify prepend_dwell shifts hold_windows and capture.targets without stretching motion.
+        base_traj = {
+            "control_hz": 50,
+            "duration_s": 2.0,
+            "waypoints": [
+                {"t": 0.0, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                {"t": 2.0, "q": [0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+            ],
+            "hold_windows": [{"marker": 1, "t_start": 0.5, "t_end": 1.5}],
+            "capture": {"targets": [{"hold_t_start": 0.5, "hold_t_end": 1.5}]},
+        }
+        delayed = so101_ik.prepend_dwell(base_traj, 4.0)
+        self.assertAlmostEqual(delayed["duration_s"], 6.0, places=3)
+        self.assertAlmostEqual(delayed["hold_windows"][0]["t_start"], 4.5, places=3)
+        self.assertAlmostEqual(delayed["hold_windows"][0]["t_end"], 5.5, places=3)
+        self.assertAlmostEqual(delayed["capture"]["targets"][0]["hold_t_start"], 4.5, places=3)
+        # Verify single-target action="twist" with gripper="none" routes to sequence planning (not single-target hover).
+        seen = {}
+        class _FakeMirrorStore:
+            def plan_one(self, ws, pose, target_arg, opts, arm):
+                seen["target_arg"] = target_arg
+                return {"plan_id": "20261223T000000Z-abcdef", "summary": {"waypoints": 100, "duration_s": 2.0}}
+        class _FakeMirror:
+            store = _FakeMirrorStore()
+
+        orig_pg = planner_server.pg_mirror
+        try:
+            planner_server.pg_mirror = lambda: _FakeMirror()
+            planner_server.plan_targets({
+                "targets": [{"tip": [0.4, 0.0, 0.05], "action": "twist", "twist_deg": 360}],
+                "tip_offset_m": 0.0,
+                "gripper": "none",
+                "pose": {"ids": [1, 2, 3, 4, 5, 6, 7], "q": [0.0]*7},
+            })
+        finally:
+            planner_server.pg_mirror = orig_pg
+        self.assertIsInstance(seen.get("target_arg"), list)
+        self.assertEqual(seen["target_arg"][0]["action"], "twist")
 
 
 if __name__ == "__main__":

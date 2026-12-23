@@ -233,6 +233,18 @@
         if (Number.isFinite(Number(meta.close_width_mm))) {
           target.close_width_mm = Number(meta.close_width_mm);
         }
+        if (meta.twist_deg !== undefined && Number.isFinite(Number(meta.twist_deg))) {
+          target.twist_deg = Number(meta.twist_deg);
+        }
+        if (meta.twist_step_deg !== undefined && Number.isFinite(Number(meta.twist_step_deg))) {
+          target.twist_step_deg = Number(meta.twist_step_deg);
+        }
+        if (meta.twist_lift_mm !== undefined && Number.isFinite(Number(meta.twist_lift_mm))) {
+          target.twist_lift_mm = Number(meta.twist_lift_mm);
+        }
+        if (typeof meta.twist_release === "boolean") {
+          target.twist_release = meta.twist_release;
+        }
         if (meta.camera) target.camera = String(meta.camera);
       }
       const radius = Math.hypot(cleanTip[0], cleanTip[1]);
@@ -329,6 +341,18 @@
           if (typeof meta.yaw_symmetric === "boolean") target.yaw_symmetric = meta.yaw_symmetric;
           if (Number.isFinite(Number(meta.close_width_mm))) {
             target.close_width_mm = Number(meta.close_width_mm);
+          }
+          if (meta.twist_deg !== undefined && Number.isFinite(Number(meta.twist_deg))) {
+            target.twist_deg = Number(meta.twist_deg);
+          }
+          if (meta.twist_step_deg !== undefined && Number.isFinite(Number(meta.twist_step_deg))) {
+            target.twist_step_deg = Number(meta.twist_step_deg);
+          }
+          if (meta.twist_lift_mm !== undefined && Number.isFinite(Number(meta.twist_lift_mm))) {
+            target.twist_lift_mm = Number(meta.twist_lift_mm);
+          }
+          if (typeof meta.twist_release === "boolean") {
+            target.twist_release = meta.twist_release;
           }
         }
         const pixel = Array.isArray(target.pixel) ? target.pixel : [tapped.u, tapped.v];

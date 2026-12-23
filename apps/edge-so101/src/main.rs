@@ -1661,7 +1661,93 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        other => bail!("unknown subcommand '{other}' (expected serve, dump, play, or calibrate)"),
+        "calibrate-gripper" => {
+            let rest = &argv[1..];
+            let mut hw = parse_common_hw(rest)?;
+            let mut cal_path = hw
+                .calibration
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("/etc/so101/calibration.json"));
+            let mut closed_rad: Option<f64> = None;
+            let mut open_rad: Option<f64> = None;
+            let mut dry_run = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let a = &rest[i];
+                if let Some(v) = a.strip_prefix("--out=") {
+                    cal_path = PathBuf::from(v);
+                } else if a == "--out" && i + 1 < rest.len() {
+                    i += 1;
+                    cal_path = PathBuf::from(&rest[i]);
+                } else if let Some(v) = a.strip_prefix("--closed-rad=") {
+                    closed_rad = Some(v.parse().context("invalid --closed-rad")?);
+                } else if a == "--closed-rad" && i + 1 < rest.len() {
+                    i += 1;
+                    closed_rad = Some(rest[i].parse().context("invalid --closed-rad")?);
+                } else if let Some(v) = a.strip_prefix("--open-rad=") {
+                    open_rad = Some(v.parse().context("invalid --open-rad")?);
+                } else if a == "--open-rad" && i + 1 < rest.len() {
+                    i += 1;
+                    open_rad = Some(rest[i].parse().context("invalid --open-rad")?);
+                } else if a == "--dry-run" {
+                    dry_run = true;
+                }
+                i += 1;
+            }
+            let c_rad = closed_rad.context("--closed-rad is required for calibrate-gripper")?;
+            let o_rad = open_rad.context("--open-rad is required for calibrate-gripper")?;
+            calibrate::run_calibrate_gripper_from_radians(
+                &hw.port,
+                &cal_path,
+                c_rad,
+                o_rad,
+                dry_run,
+            )?;
+            if !dry_run {
+                hw.calibration = Some(cal_path);
+                let cfg = build_feetech_config(&hw)?;
+                let mut servos = Servos::<SerialBus>::open(cfg)?;
+                servos
+                    .preflight()
+                    .context("post-calibration preflight verification failed")?;
+                println!("Post-calibration preflight PASSED (all 6 servos ready).");
+            }
+            Ok(())
+        }
+        "sync-calibration" => {
+            let rest = &argv[1..];
+            let mut hw = parse_common_hw(rest)?;
+            let mut cal_path = hw
+                .calibration
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("/etc/so101/calibration.json"));
+            let mut dry_run = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let a = &rest[i];
+                if let Some(v) = a.strip_prefix("--out=") {
+                    cal_path = PathBuf::from(v);
+                } else if a == "--out" && i + 1 < rest.len() {
+                    i += 1;
+                    cal_path = PathBuf::from(&rest[i]);
+                } else if a == "--dry-run" {
+                    dry_run = true;
+                }
+                i += 1;
+            }
+            calibrate::run_sync_calibration_from_eeprom(&hw.port, &cal_path, dry_run)?;
+            if !dry_run {
+                hw.calibration = Some(cal_path);
+                let cfg = build_feetech_config(&hw)?;
+                let mut servos = Servos::<SerialBus>::open(cfg)?;
+                servos
+                    .preflight()
+                    .context("post-sync preflight verification failed")?;
+                println!("Post-sync preflight PASSED (all 6 servos ready).");
+            }
+            Ok(())
+        }
+        other => bail!("unknown subcommand '{other}' (expected serve, dump, play, calibrate, calibrate-gripper, or sync-calibration)"),
     }
 }
 
@@ -2071,6 +2157,61 @@ mod tests {
         };
         let off_mid = gripper_offset_from_calibration(&closed_near_mid);
         assert!((off_mid - 0.01841).abs() < 1e-4, "unexpected closed-near-mid offset: {off_mid}");
+    }
+
+    #[test]
+    fn gripper_only_eeprom_write_and_readback_preserves_other_joints() {
+        use hebbian_so101::commissioning::SetupBus;
+
+        let hw = HardwareArgs {
+            mock: true,
+            ..HardwareArgs::default()
+        };
+        let cfg = build_feetech_config(&hw).unwrap();
+        let mut bus = MockServoBus::from_config(&cfg, &[0.0; 6]);
+        SetupBus::write(&mut bus, 1, "homing_offset", 123).unwrap();
+        SetupBus::write(&mut bus, 1, "min_position_limit", 777).unwrap();
+        SetupBus::write(&mut bus, 1, "max_position_limit", 3333).unwrap();
+        SetupBus::write(&mut bus, 1, "lock", 1).unwrap();
+        SetupBus::write(&mut bus, 6, "lock", 1).unwrap();
+
+        calibrate::write_and_verify_gripper_eeprom(&mut bus, 976, 1386, 2685)
+            .expect("gripper-only EEPROM write");
+        assert_eq!(SetupBus::read(&mut bus, &[6], "homing_offset").unwrap(), [976]);
+        assert_eq!(SetupBus::read(&mut bus, &[6], "min_position_limit").unwrap(), [1386]);
+        assert_eq!(SetupBus::read(&mut bus, &[6], "max_position_limit").unwrap(), [2685]);
+        assert_eq!(SetupBus::read(&mut bus, &[6], "lock").unwrap(), [1]);
+        // Motor 1 must remain completely untouched.
+        assert_eq!(SetupBus::read(&mut bus, &[1], "homing_offset").unwrap(), [123]);
+        assert_eq!(SetupBus::read(&mut bus, &[1], "min_position_limit").unwrap(), [777]);
+        assert_eq!(SetupBus::read(&mut bus, &[1], "max_position_limit").unwrap(), [3333]);
+    }
+
+    #[test]
+    fn sync_calibration_reads_all_six_eeprom_entries() {
+        use hebbian_so101::commissioning::SetupBus;
+
+        let hw = HardwareArgs {
+            mock: true,
+            ..HardwareArgs::default()
+        };
+        let cfg = build_feetech_config(&hw).unwrap();
+        let mut bus = MockServoBus::from_config(&cfg, &[0.0; 6]);
+        SetupBus::write(&mut bus, 1, "homing_offset", 2039).unwrap();
+        SetupBus::write(&mut bus, 1, "min_position_limit", 788).unwrap();
+        SetupBus::write(&mut bus, 1, "max_position_limit", 3306).unwrap();
+        SetupBus::write(&mut bus, 6, "homing_offset", 1674).unwrap();
+        SetupBus::write(&mut bus, 6, "min_position_limit", 1386).unwrap();
+        SetupBus::write(&mut bus, 6, "max_position_limit", 2685).unwrap();
+
+        let map = calibrate::read_calibration_from_eeprom(&mut bus, None).unwrap();
+        assert_eq!(map.len(), 6);
+        assert_eq!(map["shoulder_pan"].homing_offset, 2039);
+        assert_eq!(map["shoulder_pan"].range_min, 788);
+        assert_eq!(map["shoulder_pan"].range_max, 3306);
+        assert_eq!(map["gripper"].homing_offset, 1674);
+        assert_eq!(map["gripper"].range_min, 1386);
+        assert_eq!(map["gripper"].range_max, 2685);
     }
 
     #[test]

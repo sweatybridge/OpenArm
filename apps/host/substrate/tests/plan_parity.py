@@ -339,6 +339,36 @@ if b6_rust_ok:
         assert not (q_b6[2] < np.radians(8.0) - 1e-4 and q_b6[3] < -0.10), "b602e4 folded J4 bind present: %s" % q_b6
 print("b602e4 folded-wrist guard: accepted=%s (bind-free)" % b6_rust_ok)
 
+# ── Twist action: multi-turn CCW unscrew + thread lift + Python/Rust parity ─ #
+tw_tgts = [
+    {"format": "rebot-target", "point": [0.404, -0.073, 0.042], "point_frame": "tip", "tip_offset_m": 0.035,
+     "action": "twist", "twist_deg": 360.0, "twist_step_deg": 150.0,
+     "twist_lift_mm": 4.0, "twist_release": False, "close_width_mm": 30.0},
+    {"format": "rebot-target", "point": [0.350, 0.120, 0.042], "point_frame": "tip", "tip_offset_m": 0.035,
+     "action": "release"},
+]
+tw_opts = seq_opts(); tw_opts.hz = 50.0; tw_opts.tool_axis = "z-"; tw_opts.entry = "vertical"; tw_opts.min_z = 0.0
+tw_opts_json = seq_opts_json()
+tw_opts_json["hz"] = 50.0; tw_opts_json["tool_axis"] = "z-"; tw_opts_json["entry"] = "vertical"; tw_opts_json["min_z"] = 0.0
+ref_tw, _ = ptt.plan_sequence(f9_dump, tw_tgts, tw_opts, log=lambda *a: None)
+rust_tw = conn.execute("SELECT rebot_plan_sequence(%s, %s, %s, %s, %s, %s::jsonb)",
+                       (URDF, json.dumps(f9_dump), json.dumps(tw_tgts),
+                        json.dumps(tw_opts_json), json.dumps({}), CFG)).fetchone()[0]
+rw_tw, fw_tw = rust_tw["payload"]["waypoints"], ref_tw["waypoints"]
+assert len(rw_tw) == len(fw_tw), "twist WAYPOINT COUNT differs: rust %d ref %d" % (len(rw_tw), len(fw_tw))
+dq_tw, dtau_tw, dv_tw, _ = compare(rw_tw, fw_tw)
+assert dq_tw < 1e-4, "twist parity gap %.3e rad" % dq_tw
+assert dtau_tw < 1e-2, "twist tau parity gap %.3e Nm" % dtau_tw
+j6_vals = [w["q"][5] for w in rw_tw]
+assert min(j6_vals) >= -3.14 and max(j6_vals) <= 3.14, "twist j6 exceeded limits"
+assert (max(j6_vals) - min(j6_vals)) > np.radians(115.0), "twist j6 did not sweep expected 120 deg stroke"
+# Verify twist_release=False keeps gripper closed at end of marker 1 hold (before retract)
+h1_end = rust_tw["payload"]["capture"]["targets"][0]["hold_t_end"]
+wp_at_h1 = min(rw_tw, key=lambda w: abs(w["t"] - h1_end))
+assert wp_at_h1["q"][6] < 2.0, "twist_release=False unexpectedly opened gripper: q7=%.3f" % wp_at_h1["q"][6]
+print("twist 360deg + 4mm lift + release: wp=%d maxdq=%.2e dtau=%.2e j6=[%.2f, %.2f]" % (
+    len(rw_tw), dq_tw, dtau_tw, min(j6_vals), max(j6_vals)))
+
 print("TOTAL WORST dq %.3e dtau %.3e dv %.3e" % (worst_q, worst_tau, worst_v))
 ok = cases > 0 and seq_cases > 0 and via_cases > 0 and worst_q < 1e-2 and worst_tau < 1e-2
 print("PARITY", "OK" if ok else "CHECK")

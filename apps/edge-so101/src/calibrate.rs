@@ -243,7 +243,14 @@ pub fn write_and_verify_eeprom(
 
 pub fn save_calibration_json(path: &Path, results: &[JointCalibrationResult]) -> Result<()> {
     let map = calibration_map(results);
-    let body = serde_json::to_string_pretty(&map)? + "\n";
+    save_calibration_map(path, &map)
+}
+
+pub fn save_calibration_map(
+    path: &Path,
+    map: &BTreeMap<String, LerobotMotorCalibration>,
+) -> Result<()> {
+    let body = serde_json::to_string_pretty(map)? + "\n";
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -256,6 +263,254 @@ pub fn save_calibration_json(path: &Path, results: &[JointCalibrationResult]) ->
     std::fs::rename(&tmp, path)
         .with_context(|| format!("cannot move {} -> {}", tmp.display(), path.display()))?;
     Ok(())
+}
+
+/// Update ONLY motor 6 (gripper) EEPROM limits + commissioning registers and verify readback,
+/// preserving motors 1..5 completely untouched.
+pub fn write_and_verify_gripper_eeprom(
+    bus: &mut impl SetupBus,
+    homing_offset: i64,
+    range_min: i64,
+    range_max: i64,
+) -> Result<()> {
+    const ID: u8 = 6;
+    let torque = bus.read(&[ID], "torque_enable")?;
+    if torque != [0] {
+        bus.write(ID, "torque_enable", 0)?;
+    }
+    ensure!(
+        bus.read(&[ID], "torque_enable")? == [0],
+        "failed to disable torque on gripper motor 6"
+    );
+
+    let prev_lock = bus.read(&[ID], "lock")?;
+    if prev_lock != [0] {
+        bus.write(ID, "lock", 0)?;
+    }
+    ensure!(
+        bus.read(&[ID], "lock")? == [0],
+        "EEPROM did not unlock on gripper motor 6"
+    );
+
+    let gains = position_gains(So101Joint::Gripper);
+    let write_res = (|| -> Result<()> {
+        bus.write(ID, "operating_mode", 0)?;
+        bus.write(ID, "return_delay_time", i64::from(RETURN_DELAY_TIME))?;
+        bus.write(ID, "maximum_acceleration", i64::from(MAXIMUM_ACCELERATION))?;
+        bus.write(ID, "p_coefficient", i64::from(gains.proportional))?;
+        bus.write(ID, "i_coefficient", i64::from(gains.integral))?;
+        bus.write(ID, "d_coefficient", i64::from(gains.derivative))?;
+        bus.write(ID, "homing_offset", homing_offset)?;
+        bus.write(ID, "min_position_limit", range_min)?;
+        bus.write(ID, "max_position_limit", range_max)?;
+        bus.write(ID, "max_torque_limit", i64::from(GRIPPER_MAX_TORQUE_LIMIT))?;
+        bus.write(ID, "protection_current", i64::from(GRIPPER_PROTECTION_CURRENT))?;
+
+        let checks: [(&str, i64); 11] = [
+            ("operating_mode", 0),
+            ("return_delay_time", i64::from(RETURN_DELAY_TIME)),
+            ("maximum_acceleration", i64::from(MAXIMUM_ACCELERATION)),
+            ("p_coefficient", i64::from(gains.proportional)),
+            ("i_coefficient", i64::from(gains.integral)),
+            ("d_coefficient", i64::from(gains.derivative)),
+            ("homing_offset", homing_offset),
+            ("min_position_limit", range_min),
+            ("max_position_limit", range_max),
+            ("max_torque_limit", i64::from(GRIPPER_MAX_TORQUE_LIMIT)),
+            ("protection_current", i64::from(GRIPPER_PROTECTION_CURRENT)),
+        ];
+        for (reg, want) in checks {
+            let got = bus.read(&[ID], reg)?;
+            ensure!(
+                got == [want],
+                "EEPROM readback mismatch for gripper {reg}: wrote {want}, read {got:?}"
+            );
+        }
+        Ok(())
+    })();
+
+    let lock_res = bus.write(ID, "lock", 1);
+    if let Err(err) = write_res {
+        return Err(err);
+    }
+    lock_res.context("gripper calibration succeeded but restoring EEPROM lock failed")?;
+    ensure!(
+        bus.read(&[ID], "lock")? == [1],
+        "EEPROM did not re-lock on gripper motor 6"
+    );
+    Ok(())
+}
+
+/// Re-calibrate ONLY motor 6 (gripper) from measured `(closed_rad, open_rad)` reported
+/// under the existing `calibration.json`, leaving joints 1..5 untouched in both EEPROM and JSON.
+pub fn run_calibrate_gripper_from_radians(
+    port: &str,
+    cal_path: &Path,
+    closed_rad: f64,
+    open_rad: f64,
+    dry_run: bool,
+) -> Result<LerobotMotorCalibration> {
+    ensure!(
+        closed_rad.is_finite() && open_rad.is_finite(),
+        "closed_rad and open_rad must be finite"
+    );
+    ensure!(
+        open_rad > closed_rad + 0.15,
+        "open_rad ({open_rad:.4}) must be greater than closed_rad ({closed_rad:.4}) by at least 0.15 rad"
+    );
+
+    let text = std::fs::read_to_string(cal_path)
+        .with_context(|| format!("cannot read existing calibration {}", cal_path.display()))?;
+    let mut map: BTreeMap<String, LerobotMotorCalibration> =
+        serde_json::from_str(&text).context("cannot parse existing calibration JSON")?;
+    let old_grip = map
+        .get("gripper")
+        .cloned()
+        .context("existing calibration JSON has no 'gripper' entry")?;
+
+    let old_offset_rad =
+        -((old_grip.range_min as f64) - ENCODER_MIDPOINT as f64) * std::f64::consts::TAU
+            / (STS3215_RESOLUTION as f64);
+    let closed_tick = (ENCODER_MIDPOINT as f64
+        + (closed_rad - old_offset_rad) * (STS3215_RESOLUTION as f64) / std::f64::consts::TAU)
+        .round() as i64;
+    let open_tick = (ENCODER_MIDPOINT as f64
+        + (open_rad - old_offset_rad) * (STS3215_RESOLUTION as f64) / std::f64::consts::TAU)
+        .round() as i64;
+    ensure!(
+        open_tick - closed_tick >= MIN_SWEEP_STEPS,
+        "gripper stroke too narrow ({closed_tick}..{open_tick} ticks)"
+    );
+    ensure!(
+        (0..STS3215_RESOLUTION).contains(&closed_tick)
+            && (0..STS3215_RESOLUTION).contains(&open_tick),
+        "computed gripper ticks ({closed_tick}..{open_tick}) fall outside [0, 4095]"
+    );
+
+    let mut bus = SerialBus::open(port, &[6])
+        .with_context(|| format!("cannot open SO-101 serial bus at {port}"))?;
+    let eeprom_homing = bus.read(&[6], "homing_offset")?[0];
+    let eeprom_min = bus.read(&[6], "min_position_limit")?[0];
+    let eeprom_max = bus.read(&[6], "max_position_limit")?[0];
+    let live_pos = bus.read(&[6], "present_position")?[0];
+    println!(
+        "Gripper motor 6 live: pos={live_pos} eeprom=(homing={eeprom_homing}, min={eeprom_min}, max={eeprom_max})"
+    );
+    println!(
+        "New gripper bounds:   homing={eeprom_homing} range_min={closed_tick} range_max={open_tick} (stroke {:.1} deg)",
+        ((open_tick - closed_tick) as f64) * 360.0 / (STS3215_RESOLUTION as f64)
+    );
+
+    let updated = LerobotMotorCalibration {
+        id: 6,
+        drive_mode: old_grip.drive_mode,
+        homing_offset: eeprom_homing,
+        range_min: closed_tick,
+        range_max: open_tick,
+    };
+
+    if dry_run {
+        println!("DRY RUN: no EEPROM or file writes performed.");
+        return Ok(updated);
+    }
+
+    write_and_verify_gripper_eeprom(&mut bus, updated.homing_offset, updated.range_min, updated.range_max)?;
+    let bak = cal_path.with_extension("json.bak");
+    std::fs::copy(cal_path, &bak)
+        .with_context(|| format!("cannot back up {} to {}", cal_path.display(), bak.display()))?;
+    map.insert("gripper".to_owned(), updated.clone());
+    save_calibration_map(cal_path, &map)?;
+    println!(
+        "Updated ONLY motor 6 in EEPROM and {} (backup at {}).",
+        cal_path.display(),
+        bak.display()
+    );
+    Ok(updated)
+}
+
+/// Read all 6 servos' live EEPROM (`homing_offset`, `min_position_limit`, `max_position_limit`)
+/// without writing any servo registers, and build a synced `LerobotMotorCalibration` map.
+pub fn read_calibration_from_eeprom(
+    bus: &mut impl SetupBus,
+    existing: Option<&BTreeMap<String, LerobotMotorCalibration>>,
+) -> Result<BTreeMap<String, LerobotMotorCalibration>> {
+    let homing = read_six(bus, "homing_offset")?;
+    let rmin = read_six(bus, "min_position_limit")?;
+    let rmax = read_six(bus, "max_position_limit")?;
+    let mut out = BTreeMap::new();
+    for (idx, &name) in MOTOR_NAMES.iter().enumerate() {
+        ensure!(
+            rmin[idx] < rmax[idx],
+            "motor {} ({name}) EEPROM has invalid range {}..{}",
+            ARM_IDS[idx],
+            rmin[idx],
+            rmax[idx]
+        );
+        let drive_mode = existing
+            .and_then(|m| m.get(name))
+            .map(|c| c.drive_mode)
+            .unwrap_or(0);
+        out.insert(
+            name.to_owned(),
+            LerobotMotorCalibration {
+                id: ARM_IDS[idx],
+                drive_mode,
+                homing_offset: homing[idx],
+                range_min: rmin[idx],
+                range_max: rmax[idx],
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// Sync a calibration JSON file from the 6 servos' live EEPROM registers (zero EEPROM writes).
+pub fn run_sync_calibration_from_eeprom(
+    port: &str,
+    cal_path: &Path,
+    dry_run: bool,
+) -> Result<BTreeMap<String, LerobotMotorCalibration>> {
+    let existing: Option<BTreeMap<String, LerobotMotorCalibration>> = if cal_path.exists() {
+        let text = std::fs::read_to_string(cal_path)
+            .with_context(|| format!("cannot read existing calibration {}", cal_path.display()))?;
+        Some(serde_json::from_str(&text).context("cannot parse existing calibration JSON")?)
+    } else {
+        None
+    };
+
+    let mut bus = SerialBus::open(port, &ARM_IDS)
+        .with_context(|| format!("cannot open SO-101 serial bus at {port}"))?;
+    let live_pos = read_six(&mut bus, "present_position")?;
+    let synced = read_calibration_from_eeprom(&mut bus, existing.as_ref())?;
+
+    println!("Live EEPROM -> calibration JSON sync (read-only on servos):");
+    for (idx, &name) in MOTOR_NAMES.iter().enumerate() {
+        let new = &synced[name];
+        let old_str = existing
+            .as_ref()
+            .and_then(|m| m.get(name))
+            .map(|c| format!("homing={:5} range={}..{}", c.homing_offset, c.range_min, c.range_max))
+            .unwrap_or_else(|| "none".to_owned());
+        println!(
+            "  id={} {:<14} pos={:4} | old: {} | eeprom: homing={:5} range={}..{}",
+            new.id, name, live_pos[idx], old_str, new.homing_offset, new.range_min, new.range_max
+        );
+    }
+
+    if dry_run {
+        println!("DRY RUN: no file writes performed.");
+        return Ok(synced);
+    }
+
+    if cal_path.exists() {
+        let bak = cal_path.with_extension("json.bak");
+        std::fs::copy(cal_path, &bak).with_context(|| {
+            format!("cannot back up {} to {}", cal_path.display(), bak.display())
+        })?;
+    }
+    save_calibration_map(cal_path, &synced)?;
+    println!("Saved synced calibration to {}.", cal_path.display());
+    Ok(synced)
 }
 
 fn wait_enter(prompt: &str) -> Result<()> {

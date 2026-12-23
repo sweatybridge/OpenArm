@@ -569,9 +569,9 @@ def compact_targets(body):
                 target[key] = item[key]
         if item.get("action") is not None:
             action = str(item["action"]).strip().lower()
-            if action not in ("grasp", "release", "press", "slide_to", "hover", "keep"):
+            if action not in ("grasp", "release", "press", "slide_to", "hover", "keep", "twist"):
                 raise GatewayError(
-                    "target %d 'action' must be one of grasp, release, press, slide_to, hover, keep"
+                    "target %d 'action' must be one of grasp, release, press, slide_to, hover, keep, twist"
                     % index)
             target["action"] = action
         if item.get("yaw_deg") is not None:
@@ -588,6 +588,31 @@ def compact_targets(body):
             if isinstance(raw_cw, bool) or not isinstance(raw_cw, (int, float)) or not math.isfinite(float(raw_cw)):
                 raise GatewayError("target %d 'close_width_mm' must be a finite number in mm" % index)
             target["close_width_mm"] = float(raw_cw)
+        if item.get("twist_deg") is not None:
+            raw_td = item["twist_deg"]
+            if isinstance(raw_td, bool) or not isinstance(raw_td, (int, float)) or not math.isfinite(float(raw_td)):
+                raise GatewayError("target %d 'twist_deg' must be a finite number" % index)
+            if not (5.0 <= abs(float(raw_td)) <= 1440.0):
+                raise GatewayError("target %d |'twist_deg'| must be in [5, 1440] deg" % index)
+            target["twist_deg"] = float(raw_td)
+        if item.get("twist_step_deg") is not None:
+            raw_ts = item["twist_step_deg"]
+            if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)) or not math.isfinite(float(raw_ts)):
+                raise GatewayError("target %d 'twist_step_deg' must be a finite number" % index)
+            if not (15.0 <= float(raw_ts) <= 180.0):
+                raise GatewayError("target %d 'twist_step_deg' must be in [15, 180] deg" % index)
+            target["twist_step_deg"] = float(raw_ts)
+        if item.get("twist_lift_mm") is not None:
+            raw_tl = item["twist_lift_mm"]
+            if isinstance(raw_tl, bool) or not isinstance(raw_tl, (int, float)) or not math.isfinite(float(raw_tl)):
+                raise GatewayError("target %d 'twist_lift_mm' must be a finite number in mm" % index)
+            if not (-20.0 <= float(raw_tl) <= 40.0):
+                raise GatewayError("target %d 'twist_lift_mm' must be in [-20, 40] mm" % index)
+            target["twist_lift_mm"] = float(raw_tl)
+        if item.get("twist_release") is not None:
+            if not isinstance(item["twist_release"], bool):
+                raise GatewayError("target %d 'twist_release' must be a boolean" % index)
+            target["twist_release"] = item["twist_release"]
         targets.append(target)
     gripper = body.get("gripper")
     if gripper not in ("none", "alternate"):
@@ -673,12 +698,15 @@ def plan_targets(body):
     # exists for the active rig.
     options.kp_spec = str(body.get("kp") or KP)
     options.ik_pos_tol = max(float(options.ik_pos_tol), 0.010)
+    has_action = any(bool(t.get("action")) for t in targets)
     started = time.time()
     if pg_mirror() is not None:
         # PG mode: 1 SQL round trip (plan_one computes + persists; no disk cache writes).
-        if gripper == "none" and len(targets) != 1:
+        # Route single targets with an explicit action (e.g. "twist", "grasp", "release")
+        # through sequence planning so per-marker actions are never silently dropped.
+        if gripper == "none" and not has_action and len(targets) != 1:
             raise GatewayError('gripper "none" takes exactly one target')
-        target_arg = targets[0] if gripper == "none" else targets
+        target_arg = targets[0] if (gripper == "none" and not has_action) else targets
         try:
             res = pg_mirror().store.plan_one(
                 PG_WORKSPACE, pose, target_arg, _options_json(options), PG_ARM)
@@ -699,7 +727,7 @@ def plan_targets(body):
     options.calib_dir = str(CALIB_DIR)
     fp = _file_planner()
     try:
-        if gripper == "none":
+        if gripper == "none" and not has_action:
             if len(targets) != 1:
                 raise GatewayError('gripper "none" takes exactly one target')
             payload, summary = fp.plan(pose, targets[0], options)
@@ -1117,7 +1145,7 @@ def _persist_group_record(group_id: str, record: dict) -> str:
     mirror = pg_mirror()
     if mirror is not None:
         try:
-            with mirror.store.connect() as conn:
+            with multi_arm._pg_connect(mirror.store) as conn:
                 ep_id = group_id
                 conn.execute(
                     "INSERT INTO evidence.episode (episode_id, workspace_id, arm_ids, kind) "
@@ -1136,9 +1164,9 @@ def _persist_group_record(group_id: str, record: dict) -> str:
                         "VALUES (%s, %s, %s) RETURNING id",
                         (group_id, arm_ids[0], arm_ids[1]),
                     ).fetchone()
-                    if row:
-                        record["rendezvous_id"] = int(row[0])
-                conn.commit()
+                    rv_id = multi_arm._row_first(row, "id")
+                    if rv_id is not None:
+                        record["rendezvous_id"] = int(rv_id)
         except Exception as exc:  # noqa: BLE001
             logging.warning("PG plan_group persist for %s failed: %s", group_id, exc)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -1155,6 +1183,9 @@ def plan_group_request(body):
     sync_mode = str(body.get("sync") or "simultaneous").strip().lower()
     if sync_mode not in ("simultaneous", "rendezvous"):
         raise GatewayError("'sync' must be 'simultaneous' or 'rendezvous'")
+    align_mode = str(body.get("align") or "retime").strip().lower()
+    if align_mode not in ("retime", "pad", "none"):
+        raise GatewayError("'align' must be 'retime', 'pad', or 'none'")
     frame = str(body.get("frame") or "world").strip().lower()
     if frame not in ("world", "arm"):
         raise GatewayError("'frame' must be 'world' or 'arm'")
@@ -1190,19 +1221,31 @@ def plan_group_request(body):
             planned_summaries[arm_id] = summary
         else:
             req_copy = dict(arm_body)
+            raw_delay = req_copy.pop("start_delay_s", 0.0)
+            try:
+                delay_s = float(raw_delay or 0.0)
+            except (TypeError, ValueError) as error:
+                raise GatewayError("arms.%s.start_delay_s must be a number" % arm_id) from error
+            if not math.isfinite(delay_s) or not (0.0 <= delay_s <= 120.0):
+                raise GatewayError("arms.%s.start_delay_s must be in [0, 120]" % arm_id)
             req_copy["targets"] = multi_arm.convert_targets_frame(
                 arm_body.get("targets") or [], frame, base_pose
             )
             req_copy.setdefault("gripper", "none")
             res = plan_targets(req_copy)
             traj_doc = _load_plan_payload(res["id"])
+            if delay_s > 0.0:
+                traj_doc = so101_ik.prepend_dwell(traj_doc, delay_s)
+                res["summary"]["duration_s"] = traj_doc.get("duration_s", res["summary"].get("duration_s"))
+                res["summary"]["waypoints"] = len(traj_doc.get("waypoints") or [])
             traj_doc["arm_id"] = arm_id
             planned_trajs[arm_id] = traj_doc
             planned_summaries[arm_id] = res["summary"]
 
-    # In simultaneous mode, time-align trajectories so both arms arrive together
-    # without speeding up either arm above its planned velocity limits.
-    if sync_mode == "simultaneous":
+    # In simultaneous mode with align="retime" (default), stretch shorter trajectories
+    # to match the longest arm without speeding up either arm. With align="pad" or "none",
+    # preserve exact per-arm phase timings (e.g. fast clamp + hold while partner twists).
+    if sync_mode == "simultaneous" and align_mode == "retime":
         max_dur = max(float(t["waypoints"][-1]["t"]) for t in planned_trajs.values())
         for arm_id, tdoc in list(planned_trajs.items()):
             aligned = so101_ik.retime_trajectory(tdoc, max_dur)
@@ -1245,6 +1288,7 @@ def plan_group_request(body):
     record = {
         "group_id": group_id,
         "sync": sync_mode,
+        "align": align_mode,
         "frame": frame,
         "created_at": time.time(),
         "base_poses": resolved_base_poses,
@@ -1257,6 +1301,7 @@ def plan_group_request(body):
         "ok": True,
         "group_id": group_id,
         "sync": sync_mode,
+        "align": align_mode,
         "plans": plan_ids,
         "summaries": planned_summaries,
         "inter_arm": inter_arm_report,
@@ -1308,10 +1353,9 @@ def execute_group_request(body):
         if rv_id is None or mirror is None:
             return event
         try:
-            with mirror.store.connect() as conn:
-                row = conn.execute("SELECT rendezvous_transition(%s, %s)", (rv_id, event)).fetchone()
-                conn.commit()
-                return row[0] if row else None
+            with multi_arm._pg_connect(mirror.store) as conn:
+                row = conn.execute("SELECT rendezvous_transition(%s, %s) AS state", (rv_id, event)).fetchone()
+                return multi_arm._row_first(row, "state")
         except Exception as exc:  # noqa: BLE001
             logging.warning("rendezvous_transition(%s, %s) failed: %s", rv_id, event, exc)
             return None
