@@ -651,6 +651,116 @@ class TestDualArmOrchestration(unittest.TestCase):
         )
         self.assertAlmostEqual(first_carry_move["q"][5], 0.0, places=3)
 
+        # 5. Vertical SO-101 twist respects _grip_dur (not hardcoded 0.6s) and keeps vertical IK on lift.
+        tw = so101_ik.plan_so101_trajectory(
+            q_start,
+            [{
+                "tip": [0.22, 0.0, 0.05],
+                "action": "twist",
+                "approach_dir": "vertical",
+                "approach_m": 0.04,
+                "twist_deg": 400.0,
+                "twist_step_deg": 200.0,
+                "twist_lift_mm": 6.0,
+                "twist_release": False,
+            }],
+            no_return=True,
+        )
+        tw_wps = tw["waypoints"]
+        # Check gripper close duration on turn 1 is ~2.5s (not 0.6s).
+        g_closes = [i for i in range(1, len(tw_wps)) if tw_wps[i]["q"][5] < tw_wps[i - 1]["q"][5] - 1e-4]
+        self.assertTrue(g_closes)
+        # First contiguous close run duration:
+        c0 = g_closes[0]
+        c1 = c0
+        while c1 + 1 < len(tw_wps) and tw_wps[c1 + 1]["q"][5] < tw_wps[c1]["q"][5] - 1e-4:
+            c1 += 1
+        close_dur = tw_wps[c1]["t"] - tw_wps[c0 - 1]["t"]
+        self.assertGreaterEqual(close_dur, 2.0)
+        # Every waypoint stays within joint limits.
+        for wp in tw_wps:
+            for j, ang in enumerate(wp["q"]):
+                lo, hi = tw["limits"][j]
+                self.assertGreaterEqual(ang, lo - 1e-6)
+                self.assertLessEqual(ang, hi + 1e-6)
+
+        # 6. insert_dwell_at_grasp holds stationary after grasp_check and shifts subsequent markers.
+        fake_b601 = {
+            "control_hz": 50,
+            "duration_s": 4.0,
+            "waypoints": [
+                {"t": round(i * 0.02, 4), "q": [0.0, 1.0, 0.5, 0.2, 0.0, 0.0, 4.9 if i < 50 or i > 150 else 1.4], "tau": [0.0]*7}
+                for i in range(201)
+            ],
+            "grasp_checks": [{"marker": 1, "t_start": 1.8, "t_end": 2.0, "close_end_t": 1.5, "target_q": 1.4}],
+            "capture": {
+                "targets": [
+                    {"action": "grasp", "hold_t_start": 1.0, "hold_t_end": 2.0},
+                    {"action": "release", "hold_t_start": 3.0, "hold_t_end": 3.5},
+                ]
+            },
+        }
+        held = so101_ik.insert_dwell_at_grasp(fake_b601, 10.0)
+        self.assertAlmostEqual(held["duration_s"], 14.0, places=2)
+        # Marker-1 grasp check stays at [1.8, 2.0] (before the 10s dwell).
+        self.assertAlmostEqual(held["grasp_checks"][0]["t_end"], 2.0, places=3)
+        # Marker-1 hold_t_end extends to 12.0; marker-2 shifts to [13.0, 13.5].
+        self.assertAlmostEqual(held["capture"]["targets"][0]["hold_t_end"], 12.0, places=3)
+        self.assertAlmostEqual(held["capture"]["targets"][1]["hold_t_start"], 13.0, places=3)
+        # All inserted waypoints during [2.0, 12.0] have identical q and closed gripper 1.4.
+        mid_wps = [w for w in held["waypoints"] if 2.0 <= w["t"] <= 12.0]
+        self.assertGreater(len(mid_wps), 490)
+        for w in mid_wps:
+            self.assertAlmostEqual(w["q"][6], 1.4, places=4)
+
+    def test_partner_static_q_clearance_check(self):
+        # Single-arm SO-101 plan checked against a stationary B601 pose (two-stage closed-loop guard).
+        tip = so101_ik.forward([0.1, -0.35, 0.55, 0.4, 0.0])[:3, 3].tolist()
+        # Safe separation (bases 0.90 m apart): succeeds and returns inter_arm report.
+        safe_plan = planner_server.plan_targets({
+            "arm": "so101",
+            "targets": [{"tip": tip}],
+            "gripper": "none",
+            "options": {"hold_s": 0.1},
+            "partner_static_q": {
+                "arm": "b601",
+                "q": [0.0, 0.4, 0.6, -0.3, 0.0, 0.0, 4.9],
+                "min_clearance_m": 0.015,
+            },
+        })
+        self.assertTrue(safe_plan["ok"])
+        self.assertIn("inter_arm", safe_plan)
+        self.assertTrue(safe_plan["inter_arm"]["safe"])
+
+        # Overlapping base poses -> fails closed with HTTP 422.
+        with self.assertRaises(planner_server.GatewayError) as ctx:
+            planner_server.plan_targets({
+                "arm": "so101",
+                "targets": [{"tip": tip}],
+                "gripper": "none",
+                "options": {"hold_s": 0.1},
+                "partner_static_q": {
+                    "arm": "b601",
+                    "q": [0.0, 0.4, 0.6, -0.3, 0.0, 0.0, 4.9],
+                    "min_clearance_m": 0.015,
+                    "base_poses": {
+                        "b601": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        "so101": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    },
+                },
+            })
+        self.assertEqual(ctx.exception.status, 422)
+
+        # Invalid partner_static_q.q length -> fails closed with HTTP 400.
+        with self.assertRaises(planner_server.GatewayError) as ctx_bad:
+            planner_server.plan_targets({
+                "arm": "so101",
+                "targets": [{"tip": tip}],
+                "gripper": "none",
+                "partner_static_q": {"arm": "b601", "q": [0.0, 0.0]},
+            })
+        self.assertEqual(ctx_bad.exception.status, 400)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

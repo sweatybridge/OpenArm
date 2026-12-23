@@ -479,8 +479,8 @@ def plan_so101_trajectory(
             release = bool(True if tgt.get("twist_release") is None else tgt.get("twist_release"))
             if not math.isfinite(twist_deg) or not (5.0 <= abs(twist_deg) <= 1440.0):
                 raise ValueError(f"SO-101 marker {idx}: |twist_deg| must be in [5, 1440]")
-            if not math.isfinite(step_deg) or not (15.0 <= step_deg <= 180.0):
-                raise ValueError(f"SO-101 marker {idx}: twist_step_deg must be in [15, 180]")
+            if not math.isfinite(step_deg) or not (15.0 <= step_deg <= 240.0):
+                raise ValueError(f"SO-101 marker {idx}: twist_step_deg must be in [15, 240]")
             if not math.isfinite(lift_mm) or not (-20.0 <= lift_mm <= 40.0):
                 raise ValueError(f"SO-101 marker {idx}: twist_lift_mm must be in [-20, 40]")
             n_turns = max(1, int(math.ceil(abs(twist_deg) / step_deg)))
@@ -503,7 +503,7 @@ def plan_so101_trajectory(
             for k in range(n_turns):
                 q_close = q_cur.copy()
                 q_close[5] = GRIPPER["motor6_closed"]
-                _append_segment(waypoints, q_cur, q_close, 0.6, hz)
+                _append_segment(waypoints, q_cur, q_close, _grip_dur(q_close[5]), hz)
                 q_cur = q_close
                 _append_segment(waypoints, q_cur, q_cur, 0.35, hz)
                 if abs(lift_m) < 1e-6:
@@ -513,20 +513,26 @@ def plan_so101_trajectory(
                     z_k1 = float(tip[2]) + lift_m * (float(k + 1) / float(n_turns))
                     if z_k1 < min_z - 1e-4:
                         raise ValueError(f"SO-101 marker {idx} twist z={z_k1:.3f} m below min_z={min_z:.3f} m")
-                    q_k, err_k, ok_k = solve_ik([float(tip[0]), float(tip[1]), z_k1], q_cur[:5])
+                    q_k, err_k, ok_k = solve_ik(
+                        [float(tip[0]), float(tip[1]), z_k1],
+                        q_cur[:5],
+                        approach_dir=tgt_dir,
+                        wrist_roll_rad=tgt_roll,
+                        pitch_down_deg=tgt_pitch,
+                    )
                     if not ok_k:
                         raise ValueError(f"SO-101 IK failed on twist turn {k + 1}/{n_turns}")
                     worst_ik_m = max(worst_ik_m, err_k)
                     q_tw = np.append(q_k, q_cur[5])
                     q_tw[4] = j5_end
-                tw_s = max(0.6, float(np.max(np.abs(q_tw[:5] - q_cur[:5])) / 1.2))
+                tw_s = max(0.8, float(np.max(np.abs(q_tw[:5] - q_cur[:5])) / 1.0))
                 _append_segment(waypoints, q_cur, q_tw, tw_s, hz)
                 q_cur = q_tw
                 _append_segment(waypoints, q_cur, q_cur, 0.25, hz)
                 if k + 1 < n_turns:
                     q_rel = q_cur.copy()
                     q_rel[5] = GRIPPER["motor6_open"]
-                    _append_segment(waypoints, q_cur, q_rel, 0.6, hz)
+                    _append_segment(waypoints, q_cur, q_rel, _grip_dur(q_rel[5]), hz)
                     q_cur = q_rel
                     q_rew = q_cur.copy()
                     q_rew[4] = j5_start
@@ -536,7 +542,7 @@ def plan_so101_trajectory(
                 elif release:
                     q_rel = q_cur.copy()
                     q_rel[5] = GRIPPER["motor6_open"]
-                    _append_segment(waypoints, q_cur, q_rel, 0.6, hz)
+                    _append_segment(waypoints, q_cur, q_rel, _grip_dur(q_rel[5]), hz)
                     q_cur = q_rel
             hold_windows.append({"marker": idx, "t_start": t_in, "t_end": waypoints[-1]["t"]})
             continue
@@ -655,6 +661,15 @@ def prepend_dwell(traj: dict, delay_s: float) -> dict:
             }
             for hw in traj["hold_windows"]
         ]
+    if isinstance(traj.get("grasp_checks"), list):
+        new_gc = []
+        for gc in traj["grasp_checks"]:
+            ng = dict(gc)
+            for k in ("t_start", "t_end", "close_end_t"):
+                if ng.get(k) is not None:
+                    ng[k] = round(float(ng[k]) + delay, 6)
+            new_gc.append(ng)
+        out["grasp_checks"] = new_gc
     if isinstance(traj.get("capture"), dict):
         cap = dict(traj["capture"])
         if isinstance(cap.get("targets"), list):
@@ -668,6 +683,112 @@ def prepend_dwell(traj: dict, delay_s: float) -> dict:
                 new_tgts.append(nt)
             cap["targets"] = new_tgts
         out["capture"] = cap
+    return out
+
+
+def insert_dwell_at_grasp(traj: dict, dwell_s: float) -> dict:
+    """Insert a stationary hold of `dwell_s` seconds immediately after the first
+    grasp marker's settled close window so a holding arm can clamp an object
+    steady while a partner arm manipulates it (e.g., uncapping).
+
+    All waypoints are exact duplicates of the already-validated settled grasp
+    pose (zero motion, zero new IK/collision exposure), and subsequent
+    timestamps (`waypoints`, `hold_windows`, `grasp_checks`, `capture.targets`)
+    are shifted by `+dwell_s`.
+    """
+    if isinstance(dwell_s, bool):
+        raise ValueError(f"grasp_hold_s must be a finite number in [0, 120] (got {dwell_s!r})")
+    dwell = float(dwell_s)
+    if not math.isfinite(dwell) or not (0.0 <= dwell <= 120.0):
+        raise ValueError(f"grasp_hold_s must be finite in [0, 120] (got {dwell_s!r})")
+    if dwell <= 1e-6:
+        return traj
+    wps = traj.get("waypoints") or []
+    if len(wps) < 2:
+        return traj
+
+    # Locate the settled end of the first grasp hold (after motor-7 grasp_check).
+    t_hold: float | None = None
+    grasp_tgt_idx: int | None = None
+    cap = traj.get("capture") if isinstance(traj.get("capture"), dict) else None
+    if cap and isinstance(cap.get("targets"), list):
+        for i, t_item in enumerate(cap["targets"]):
+            act = str(t_item.get("action") or ("grasp" if (i % 2 == 0) else "release")).strip().lower()
+            if act == "grasp" and t_item.get("hold_t_end") is not None:
+                t_hold = float(t_item["hold_t_end"])
+                grasp_tgt_idx = i
+                break
+    if t_hold is None and isinstance(traj.get("grasp_checks"), list) and traj["grasp_checks"]:
+        gc0 = traj["grasp_checks"][0]
+        if gc0.get("t_end") is not None:
+            t_hold = float(gc0["t_end"])
+    if t_hold is None:
+        raise ValueError("grasp_hold_s requires a trajectory with a grasp hold window")
+
+    # Find the waypoint right at t_hold.
+    split_idx = min(range(len(wps)), key=lambda i: abs(float(wps[i]["t"]) - t_hold))
+    anchor = wps[split_idx]
+    t_anchor = float(anchor["t"])
+    hz = max(1, int(traj.get("control_hz") or 50))
+    steps = max(1, int(round(dwell * hz)))
+    inserted = []
+    for k in range(1, steps + 1):
+        item = {"t": round(t_anchor + (k / steps) * dwell, 6), "q": list(anchor["q"])}
+        if "v" in anchor and isinstance(anchor["v"], list):
+            item["v"] = [0.0 for _ in anchor["v"]]
+        if "tau" in anchor and isinstance(anchor["tau"], list):
+            item["tau"] = list(anchor["tau"])
+        inserted.append(item)
+
+    before = [dict(wp) for wp in wps[: split_idx + 1]]
+    after = []
+    for wp in wps[split_idx + 1 :]:
+        nw = dict(wp)
+        nw["t"] = round(float(wp["t"]) + dwell, 6)
+        after.append(nw)
+
+    out = dict(traj)
+    out["waypoints"] = before + inserted + after
+    out["duration_s"] = round(float(out["waypoints"][-1]["t"]), 4)
+    if isinstance(traj.get("hold_windows"), list):
+        new_hw = []
+        for hw in traj["hold_windows"]:
+            nh = dict(hw)
+            ts = float(nh["t_start"])
+            te = float(nh["t_end"])
+            if ts > t_anchor + 1e-6:
+                nh["t_start"] = round(ts + dwell, 6)
+                nh["t_end"] = round(te + dwell, 6)
+            elif te >= t_anchor - 1e-3:
+                nh["t_end"] = round(te + dwell, 6)
+            new_hw.append(nh)
+        out["hold_windows"] = new_hw
+    if isinstance(traj.get("grasp_checks"), list):
+        new_gc = []
+        for gc in traj["grasp_checks"]:
+            ng = dict(gc)
+            if ng.get("t_start") is not None and float(ng["t_start"]) > t_anchor + 1e-6:
+                for k in ("t_start", "t_end", "close_end_t"):
+                    if ng.get(k) is not None:
+                        ng[k] = round(float(ng[k]) + dwell, 6)
+            new_gc.append(ng)
+        out["grasp_checks"] = new_gc
+    if cap is not None:
+        new_cap = dict(cap)
+        if isinstance(cap.get("targets"), list):
+            new_tgts = []
+            for i, t_item in enumerate(cap["targets"]):
+                nt = dict(t_item)
+                if grasp_tgt_idx is not None and i == grasp_tgt_idx:
+                    if nt.get("hold_t_end") is not None:
+                        nt["hold_t_end"] = round(float(nt["hold_t_end"]) + dwell, 6)
+                elif nt.get("hold_t_start") is not None and float(nt["hold_t_start"]) > t_anchor + 1e-6:
+                    nt["hold_t_start"] = round(float(nt["hold_t_start"]) + dwell, 6)
+                    if nt.get("hold_t_end") is not None:
+                        nt["hold_t_end"] = round(float(nt["hold_t_end"]) + dwell, 6)
+                new_tgts.append(nt)
+            new_cap["targets"] = new_tgts
+        out["capture"] = new_cap
     return out
 
 

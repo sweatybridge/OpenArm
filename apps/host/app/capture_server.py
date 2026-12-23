@@ -2156,6 +2156,101 @@ async def handle_sequence_group(request: web.Request) -> web.Response:
     })
 
 
+def _video_duration_s(path: Path) -> float:
+    import cv2  # noqa: PLC0415
+    cap = cv2.VideoCapture(str(path))
+    try:
+        if not cap.isOpened():
+            return 0.0
+        fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
+        frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0
+        if fps > 0 and frames > 0:
+            return float(frames) / float(fps)
+    finally:
+        cap.release()
+    return 0.0
+
+
+def _start_group_recorders(app) -> tuple[list[tuple[str, object]], float | None]:
+    """Enable MediaMTX fMP4 recording for all configured RTSP cameras (Cam 1 + Cam 2)."""
+    api = app.get("mediamtx_api")
+    rec_dir = app.get("recordings")
+    if not api or rec_dir is None:
+        return [], None
+    recorders: list[tuple[str, object]] = []
+    seen: set[str] = set()
+    for cam_key in ("camera", "camera2"):
+        cam_url = app.get(cam_key) or ""
+        path_name = mediamtx.path_from_camera(cam_url) if cam_url else None
+        if not path_name or path_name in seen:
+            continue
+        seen.add(path_name)
+        rec = mediamtx.Recorder(api, path=path_name, recordings=rec_dir)
+        try:
+            rec.enable()
+            recorders.append((path_name, rec))
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("group recording enable failed for %s: %s", path_name, exc)
+    return recorders, (time.time() if recorders else None)
+
+
+def _stop_and_ingest_group_recorders(app, group_id: str, recorders: list[tuple[str, object]],
+                                     record_wall: float | None) -> dict:
+    """Disable MediaMTX recorders and ingest both cameras' fMP4 segments into Postgres."""
+    if not recorders:
+        return {}
+    for path_name, rec in recorders:
+        try:
+            rec.disable()
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("group recording disable failed for %s: %s", path_name, exc)
+    time.sleep(0.6)
+    pg_store = app.get("pg_store")
+    workspace = app.get("pg_workspace", "default")
+    summary: dict = {}
+    for path_name, rec in recorders:
+        try:
+            segs = rec.segments(since=record_wall) if record_wall else []
+        except Exception as exc:  # noqa: BLE001
+            summary[path_name] = {"error": str(exc)}
+            continue
+        if not segs:
+            summary[path_name] = {"segments": 0}
+            continue
+        if pg_store is not None:
+            blobs: list[bytes] = []
+            durations: list[float] = []
+            paths: list[Path] = []
+            for seg in segs:
+                p = Path(seg.path)
+                blobs.append(p.read_bytes())
+                dur = _video_duration_s(p)
+                durations.append(dur if dur > 0 else 10.0)
+                paths.append(p)
+            ep_id = f"group-{group_id}-{path_name}"
+            try:
+                res = pg_store.ingest_episode_segments(
+                    ep_id, workspace, "dual", blobs, durations, codec="mp4"
+                )
+                for p in paths:
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+                summary[path_name] = {
+                    "episode_id": ep_id,
+                    "segments": len(blobs),
+                    "duration_s": round(sum(durations), 2),
+                    "pg": res,
+                }
+            except Exception as exc:  # noqa: BLE001
+                logging.warning("group recording PG ingest failed for %s: %s", path_name, exc)
+                summary[path_name] = {"error": str(exc), "segments": len(blobs)}
+        else:
+            summary[path_name] = {"segments": len(segs), "files": [str(s.path) for s in segs]}
+    return summary
+
+
 async def handle_execute_group(request: web.Request) -> web.Response:
     """Execute a planned multi-arm group via `planner_server` `/execute_group`."""
     app = request.app
@@ -2172,12 +2267,22 @@ async def handle_execute_group(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="'group_id' is required")
 
     sid = request.headers.get("X-Rebot-Session", "")
-    status, payload = await planner_call(app, "/execute_group", body, timeout=360, sid=sid)
+    recorders, record_wall = await asyncio.to_thread(_start_group_recorders, app)
+    recordings: dict = {}
+    try:
+        status, payload = await planner_call(app, "/execute_group", body, timeout=360, sid=sid)
+    finally:
+        if recorders:
+            recordings = await asyncio.to_thread(
+                _stop_and_ingest_group_recorders, app, group_id, recorders, record_wall
+            )
     executed_ok = bool(status == 200 and payload.get("ok") and payload.get("executed"))
     effect = oracle_vision.summarize_effect(None)
     if isinstance(payload, dict):
         payload = dict(payload)
         payload.setdefault("effect", effect)
+        if recordings:
+            payload["recordings"] = recordings
     await trace_event(app, sid, "execute_group",
                       group_id=group_id,
                       sync=payload.get("sync") if isinstance(payload, dict) else None,
@@ -2185,6 +2290,7 @@ async def handle_execute_group(request: web.Request) -> web.Response:
                       ok=bool(payload.get("ok")) if isinstance(payload, dict) else False,
                       executed=executed_ok,
                       rendezvous_states=payload.get("rendezvous_states") if isinstance(payload, dict) else None,
+                      recordings=recordings or None,
                       error=payload.get("error") if isinstance(payload, dict) else None)
     _remember_execution(
         app, group_id,

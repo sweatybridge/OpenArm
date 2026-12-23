@@ -663,6 +663,87 @@ def _load_plan_payload(plan_id: str) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _check_partner_static_clearance(body, arm_id: str, traj_doc: dict):
+    """Optionally validate a single-arm plan against a stationary partner arm pose.
+
+    Used by two-stage closed-loop execution (e.g. SO-101 holds a workpiece while
+    cameras re-localize it and B601 plans a motion around the held pose). Fails
+    closed (HTTP 422) whenever clearance drops below `min_clearance_m`.
+    """
+    spec_req = body.get("partner_static_q")
+    if spec_req is None:
+        return None
+    if not isinstance(spec_req, dict):
+        raise GatewayError("'partner_static_q' must be an object {arm, q, min_clearance_m?}")
+    partner_arm = str(spec_req.get("arm") or "").strip().lower()
+    this_arm = (arm_id or "b601").strip().lower()
+    if {this_arm, partner_arm} != {"b601", "so101"}:
+        raise GatewayError(
+            "'partner_static_q.arm' must be the complementary arm ('so101' for b601, 'b601' for so101)"
+        )
+    raw_q = spec_req.get("q")
+    expected_len = (6,) if partner_arm == "so101" else (6, 7)
+    if not isinstance(raw_q, list) or len(raw_q) not in expected_len:
+        raise GatewayError(
+            "'partner_static_q.q' for %s must have %s joint angles"
+            % (partner_arm, "/".join(str(n) for n in expected_len))
+        )
+    partner_q = []
+    for idx, val in enumerate(raw_q):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise GatewayError("'partner_static_q.q[%d]' must be a finite number" % idx)
+        partner_q.append(float(val))
+    raw_min = spec_req.get("min_clearance_m", 0.015)
+    if isinstance(raw_min, bool) or not isinstance(raw_min, (int, float)):
+        raise GatewayError("'partner_static_q.min_clearance_m' must be a number")
+    min_clearance_m = float(raw_min)
+    if not math.isfinite(min_clearance_m) or min_clearance_m < 0.0:
+        raise GatewayError("'partner_static_q.min_clearance_m' must be a non-negative finite number")
+
+    wps = traj_doc.get("waypoints") or []
+    dur = float(wps[-1]["t"]) if wps else float(traj_doc.get("duration_s") or 1.0)
+    dur = max(0.1, dur)
+    partner_traj = {
+        "format": "rebot-joint-trajectory",
+        "arm_kind": partner_arm,
+        "duration_s": dur,
+        "waypoints": [
+            {"t": 0.0, "q": list(partner_q)},
+            {"t": dur, "q": list(partner_q)},
+        ],
+    }
+
+    reg = get_arm_registry()
+    poses = spec_req.get("base_poses") if isinstance(spec_req.get("base_poses"), dict) else {}
+    b_default = reg["b601"].base_pose if "b601" in reg else multi_arm.DEFAULT_B601_BASE_POSE
+    s_default = reg["so101"].base_pose if "so101" in reg else multi_arm.DEFAULT_SO101_BASE_POSE
+    b_pose = multi_arm.parse_base_pose(poses.get("b601"), b_default)
+    s_pose = multi_arm.parse_base_pose(poses.get("so101"), s_default)
+
+    b_traj = traj_doc if this_arm == "b601" else partner_traj
+    s_traj = traj_doc if this_arm == "so101" else partner_traj
+    store = pg_mirror().store if pg_mirror() is not None else None
+    report = multi_arm.check_inter_arm_trajectories(
+        b_traj, s_traj, b_pose, s_pose,
+        min_clearance_m=min_clearance_m,
+        pg_store=store,
+    )
+    if not report["safe"]:
+        raise GatewayError(
+            "inter-arm collision/clearance violation at t=%.2fs (%s <-> %s, clearance=%.1f mm < %.1f mm)"
+            % (
+                report["worst_t_s"],
+                report["b601_link"],
+                report["so101_link"],
+                report["min_clearance_m"] * 1000.0,
+                min_clearance_m * 1000.0,
+            ),
+            422,
+            extra={"inter_arm": report},
+        )
+    return report
+
+
 def plan_targets(body):
     """One planning route for one or many tip points (B601 or SO-101)."""
     arm_id = str(body.get("arm") or "").strip()
@@ -674,10 +755,11 @@ def plan_targets(body):
                 payload, summary = multi_arm.plan_so101_request(body, spec)
             except (ValueError, RuntimeError) as error:
                 raise GatewayError(str(error), 422) from error
+            inter_arm = _check_partner_static_clearance(body, spec.arm_id, payload)
             plan_id = new_id()
             summary["compute_s"] = round(time.time() - started, 3)
             location, size = _save_plan_payload(plan_id, spec.arm_id, payload, summary)
-            return {
+            resp = {
                 "ok": True,
                 "id": plan_id,
                 "arm": spec.arm_id,
@@ -686,6 +768,9 @@ def plan_targets(body):
                 "summary": summary,
                 "execute": EXECUTE,
             }
+            if inter_arm is not None:
+                resp["inter_arm"] = inter_arm
+            return resp
     targets, gripper = compact_targets(body)
     pose = body.get("pose")
     if pose is None:
@@ -719,13 +804,21 @@ def plan_targets(body):
             extra = {"advice": advice} if advice else None
             raise GatewayError(msg, status_code, extra=extra) from error
         plan_id = res["plan_id"]
+        inter_arm = None
+        if body.get("partner_static_q") is not None:
+            inter_arm = _check_partner_static_clearance(
+                body, "b601", _load_plan_payload(plan_id)
+            )
         summary = res["summary"]
         summary["compute_s"] = round(time.time() - started, 2)
         logging.info("plan %s (substrate): %d waypoints, %.2f s, %.2f s to compute",
                      plan_id, summary["waypoints"], summary["duration_s"],
                      time.time() - started)
-        return {"ok": True, "id": plan_id, "path": "pg:evidence.plan/%s" % plan_id,
+        resp = {"ok": True, "id": plan_id, "path": "pg:evidence.plan/%s" % plan_id,
                 "bytes": 0, "summary": summary, "execute": EXECUTE}
+        if inter_arm is not None:
+            resp["inter_arm"] = inter_arm
+        return resp
     options.calib_dir = str(CALIB_DIR)
     fp = _file_planner()
     try:
@@ -743,6 +836,7 @@ def plan_targets(body):
         extra = {"advice": advice} if advice else None
         raise GatewayError(msg, 422, extra=extra) from error
 
+    inter_arm = _check_partner_static_clearance(body, "b601", payload)
     plan_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
     raw = json.dumps(payload, separators=(",", ":"))
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -770,8 +864,11 @@ def plan_targets(body):
                      summary["duration_s"], time.time() - started)
 
     summary["compute_s"] = round(time.time() - started, 2)
-    return {"ok": True, "id": plan_id, "path": location, "bytes": size,
+    resp = {"ok": True, "id": plan_id, "path": location, "bytes": size,
             "summary": summary, "execute": EXECUTE}
+    if inter_arm is not None:
+        resp["inter_arm"] = inter_arm
+    return resp
 
 
 def move_one(body):
@@ -1213,29 +1310,60 @@ def plan_group_request(body):
 
         if spec.kind == "so101":
             req_copy = dict(arm_body)
-            req_copy.setdefault("frame", frame)
-            req_copy["base_pose"] = list(base_pose)
-            try:
-                traj_doc, summary = multi_arm.plan_so101_request(req_copy, spec)
-            except (ValueError, RuntimeError) as error:
-                raise GatewayError("so101 plan failed: %s" % error, 422) from error
-            planned_trajs[arm_id] = traj_doc
-            planned_summaries[arm_id] = summary
-        else:
-            req_copy = dict(arm_body)
             raw_delay = req_copy.pop("start_delay_s", 0.0)
+            if isinstance(raw_delay, bool):
+                raise GatewayError("arms.%s.start_delay_s must be a number" % arm_id)
             try:
                 delay_s = float(raw_delay or 0.0)
             except (TypeError, ValueError) as error:
                 raise GatewayError("arms.%s.start_delay_s must be a number" % arm_id) from error
             if not math.isfinite(delay_s) or not (0.0 <= delay_s <= 120.0):
                 raise GatewayError("arms.%s.start_delay_s must be in [0, 120]" % arm_id)
+            req_copy.setdefault("frame", frame)
+            req_copy["base_pose"] = list(base_pose)
+            try:
+                traj_doc, summary = multi_arm.plan_so101_request(req_copy, spec)
+            except (ValueError, RuntimeError) as error:
+                raise GatewayError("so101 plan failed: %s" % error, 422) from error
+            if delay_s > 0.0:
+                traj_doc = so101_ik.prepend_dwell(traj_doc, delay_s)
+                summary["duration_s"] = traj_doc.get("duration_s", summary.get("duration_s"))
+                summary["waypoints"] = len(traj_doc.get("waypoints") or [])
+            planned_trajs[arm_id] = traj_doc
+            planned_summaries[arm_id] = summary
+        else:
+            req_copy = dict(arm_body)
+            raw_delay = req_copy.pop("start_delay_s", 0.0)
+            raw_grasp_hold = req_copy.pop("grasp_hold_s", 0.0)
+            if isinstance(raw_delay, bool):
+                raise GatewayError("arms.%s.start_delay_s must be a number" % arm_id)
+            if isinstance(raw_grasp_hold, bool):
+                raise GatewayError("arms.%s.grasp_hold_s must be a number" % arm_id)
+            try:
+                delay_s = float(raw_delay or 0.0)
+            except (TypeError, ValueError) as error:
+                raise GatewayError("arms.%s.start_delay_s must be a number" % arm_id) from error
+            try:
+                grasp_hold_s = float(raw_grasp_hold or 0.0)
+            except (TypeError, ValueError) as error:
+                raise GatewayError("arms.%s.grasp_hold_s must be a number" % arm_id) from error
+            if not math.isfinite(delay_s) or not (0.0 <= delay_s <= 120.0):
+                raise GatewayError("arms.%s.start_delay_s must be in [0, 120]" % arm_id)
+            if not math.isfinite(grasp_hold_s) or not (0.0 <= grasp_hold_s <= 120.0):
+                raise GatewayError("arms.%s.grasp_hold_s must be in [0, 120]" % arm_id)
             req_copy["targets"] = multi_arm.convert_targets_frame(
                 arm_body.get("targets") or [], frame, base_pose
             )
             req_copy.setdefault("gripper", "none")
             res = plan_targets(req_copy)
             traj_doc = _load_plan_payload(res["id"])
+            if grasp_hold_s > 0.0:
+                try:
+                    traj_doc = so101_ik.insert_dwell_at_grasp(traj_doc, grasp_hold_s)
+                except ValueError as error:
+                    raise GatewayError("arms.%s.grasp_hold_s failed: %s" % (arm_id, error), 422) from error
+                res["summary"]["duration_s"] = traj_doc.get("duration_s", res["summary"].get("duration_s"))
+                res["summary"]["waypoints"] = len(traj_doc.get("waypoints") or [])
             if delay_s > 0.0:
                 traj_doc = so101_ik.prepend_dwell(traj_doc, delay_s)
                 res["summary"]["duration_s"] = traj_doc.get("duration_s", res["summary"].get("duration_s"))
