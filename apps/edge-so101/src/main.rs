@@ -239,11 +239,17 @@ fn build_feetech_config(hw: &HardwareArgs) -> anyhow::Result<FeetechConfig> {
         );
     }
     let settings = default_feetech_settings(&hw.port, hw.min_voltage, hw.max_voltage);
-    let make_motor = |joint: So101Joint, id: u8, cal: MotorCalibration| -> FeetechMotor {
+    let sign_i32 = |s: Sign| -> i32 {
+        match s {
+            Sign::Positive => 1,
+            Sign::Negative => -1,
+        }
+    };
+    let make_motor = |joint: So101Joint, id: u8, sign: i32, cal: MotorCalibration| -> FeetechMotor {
         let g = position_gains(joint);
         FeetechMotor {
             id,
-            sign: 1,
+            sign,
             offset_radians: 0.0,
             calibration: cal,
             expected_gains: Gains {
@@ -297,7 +303,8 @@ fn build_feetech_config(hw: &HardwareArgs) -> anyhow::Result<FeetechConfig> {
                 .get(&id)
                 .cloned()
                 .with_context(|| format!("missing calibration for motor {id}"))?;
-            Ok(make_motor(joint, id, cal))
+            let sign = sign_i32(settings.joint_signs[idx]);
+            Ok(make_motor(joint, id, sign, cal))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
@@ -305,7 +312,12 @@ fn build_feetech_config(hw: &HardwareArgs) -> anyhow::Result<FeetechConfig> {
         .get(&6)
         .cloned()
         .context("missing calibration for gripper motor 6")?;
-    let mut gripper_motor = make_motor(So101Joint::Gripper, 6, gripper_cal.clone());
+    let mut gripper_motor = make_motor(
+        So101Joint::Gripper,
+        6,
+        sign_i32(settings.gripper_sign),
+        gripper_cal.clone(),
+    );
     if hw.calibration.is_some() {
         gripper_motor.offset_radians = gripper_offset_from_calibration(&gripper_cal);
     }
@@ -2330,5 +2342,17 @@ mod tests {
         let (st_busy_pose, _) = route(&state, &req("GET", "/pose", Some("secret"), ""));
         assert_eq!(st_busy_pose, 409);
         state.playing.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn shoulder_pan_sign_matches_urdf_convention() {
+        let cfg = build_feetech_config(&HardwareArgs {
+            mock: true,
+            ..HardwareArgs::default()
+        })
+        .expect("mock config");
+        let signs: Vec<i32> = cfg.joints.iter().map(|m| m.sign).collect();
+        assert_eq!(signs, vec![1, 1, 1, 1, 1]);
+        assert_eq!(cfg.gripper.as_ref().unwrap().motor.sign, 1);
     }
 }

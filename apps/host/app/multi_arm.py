@@ -327,6 +327,16 @@ def plan_so101_request(body: dict, spec: ArmSpec, pose_override=None) -> tuple[d
         approach_dir=str(opts.get("approach_dir") or "auto"),
         wrist_roll_rad=wrist_roll_rad,
         start_delay_s=start_delay_s,
+        gripper_s=(
+            so101_ik.GRIPPER_STROKE_S
+            if opts.get("gripper_s") is None
+            else float(opts["gripper_s"])
+        ),
+        pitch_down_deg=(
+            0.0
+            if opts.get("pitch_down_deg") is None
+            else float(opts["pitch_down_deg"])
+        ),
     )
     traj["arm_id"] = spec.arm_id
     summary = {

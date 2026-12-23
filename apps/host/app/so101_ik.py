@@ -52,6 +52,12 @@ GRIPPER = {
     "lower": -0.174533,
     "upper": 1.74533,
 }
+# Observed SO-101 FinRay jaw speed under default gripper_force=0.15 is ~0.55 rad/s,
+# so a full 1.5 rad open/close stroke needs ~2.5 s to finish before advancing/holding.
+GRIPPER_STROKE_S = 2.5
+# Conservative mean arm joint speed (rad/s; cosine peak = pi/2 * 0.45 = 0.71 rad/s)
+# so 5V STS3215 servos track smoothly without simultaneous stall current drooping the 5V rail.
+MAX_ARM_MEAN_VEL_RAD_S = 0.45
 
 # Bounded start-pose tolerance beyond stock URDF limits for unpowered mechanical
 # park sag (e.g. shoulder_lift resting on its physical stop at -1.807 rad vs
@@ -165,6 +171,7 @@ def solve_ik(
     approach_dir: str = "auto",
     wrist_roll_rad: float | None = None,
     orient_tol: float = 0.25,
+    pitch_down_deg: float = 0.0,
 ):
     """Damped-least-squares 5-DOF IK for SO-101 reaching `target_tip = [x, y, z]` (m).
 
@@ -191,11 +198,19 @@ def solve_ik(
 
     des_z = None
     if mode in ("horizontal", "side"):
+        if (
+            isinstance(pitch_down_deg, bool)
+            or not math.isfinite(float(pitch_down_deg))
+            or not (-45.0 <= float(pitch_down_deg) <= 60.0)
+        ):
+            raise ValueError(f"pitch_down_deg must be in [-45, 60] (got {pitch_down_deg!r})")
+        pd = math.radians(float(pitch_down_deg))
         r_xy = math.hypot(float(target[0]), float(target[1]))
         if r_xy < 1e-4:
-            des_z = np.array([1.0, 0.0, 0.0], dtype=float)
+            des_z = np.array([math.cos(pd), 0.0, -math.sin(pd)], dtype=float)
         else:
-            des_z = np.array([float(target[0]) / r_xy, float(target[1]) / r_xy, 0.0], dtype=float)
+            ux, uy = float(target[0]) / r_xy, float(target[1]) / r_xy
+            des_z = np.array([ux * math.cos(pd), uy * math.cos(pd), -math.sin(pd)], dtype=float)
         if wrist_roll_rad is None:
             wrist_roll_rad = _default_horizontal_wrist_roll(q_seed)
     elif mode in ("top", "vertical"):
@@ -324,8 +339,16 @@ def plan_so101_trajectory(
     approach_dir: str = "auto",
     wrist_roll_rad: float | None = None,
     start_delay_s: float = 0.0,
+    gripper_s: float = GRIPPER_STROKE_S,
+    pitch_down_deg: float = 0.0,
 ):
     """Plan a `rebot-joint-trajectory` JSON for SO-101 visiting `targets` (`[{tip: [x,y,z]}]`)."""
+    if (
+        isinstance(gripper_s, bool)
+        or not math.isfinite(float(gripper_s))
+        or not (0.2 <= float(gripper_s) <= 15.0)
+    ):
+        raise ValueError(f"SO-101 gripper_s ({gripper_s!r}) must be finite in [0.2, 15.0] s")
     q_cur = np.asarray(start_q6, dtype=float)
     if q_cur.shape == (5,):
         q_cur = np.append(q_cur, GRIPPER["motor6_open"])
@@ -379,12 +402,21 @@ def plan_so101_trajectory(
             if tgt.get("hold_s") is not None
             else float(hold_s)
         )
+        tgt_pitch = (
+            float(tgt["pitch_down_deg"])
+            if tgt.get("pitch_down_deg") is not None
+            else float(pitch_down_deg)
+        )
+
+        def _grip_dur(target_g: float) -> float:
+            delta = abs(float(target_g) - float(q_cur[5]))
+            return max(0.5, float(gripper_s) * (delta / 1.5))
 
         # Ensure jaws are open before approaching for grasp or twist.
         if action in ("grasp", "twist") and abs(q_cur[5] - GRIPPER["motor6_open"]) > 1e-3:
             q_open = q_cur.copy()
             q_open[5] = GRIPPER["motor6_open"]
-            _append_segment(waypoints, q_cur, q_open, 0.5, hz)
+            _append_segment(waypoints, q_cur, q_open, _grip_dur(q_open[5]), hz)
             q_cur = q_open
 
         # Pre-approach: pull back horizontally toward SO-101's base in side/horizontal
@@ -400,17 +432,23 @@ def plan_so101_trajectory(
             else:
                 pre = tip + np.array([0.0, 0.0, tgt_approach_m], dtype=float)
             q_above, err_a, ok_a = solve_ik(
-                pre, q_cur[:5], approach_dir=tgt_dir, wrist_roll_rad=tgt_roll
+                pre, q_cur[:5], approach_dir=tgt_dir, wrist_roll_rad=tgt_roll,
+                pitch_down_deg=tgt_pitch,
             )
             if ok_a:
                 q_next = np.append(q_above, q_cur[5])
-                seg_s = max(0.5, float(np.max(np.abs(q_next[:5] - q_cur[:5])) / 1.2), move_s * 0.6)
+                seg_s = max(
+                    0.5,
+                    float(np.max(np.abs(q_next[:5] - q_cur[:5])) / MAX_ARM_MEAN_VEL_RAD_S),
+                    move_s * 0.6,
+                )
                 _append_segment(waypoints, q_cur, q_next, seg_s, hz)
                 q_cur = q_next
                 worst_ik_m = max(worst_ik_m, err_a)
 
         q_goal, err_m, ok = solve_ik(
-            tip, q_cur[:5], approach_dir=tgt_dir, wrist_roll_rad=tgt_roll
+            tip, q_cur[:5], approach_dir=tgt_dir, wrist_roll_rad=tgt_roll,
+            pitch_down_deg=tgt_pitch,
         )
         if not ok:
             raise ValueError(
@@ -438,7 +476,11 @@ def plan_so101_trajectory(
             j5_end = max(j5_lo, min(j5_hi, 0.5 * step_rad))
             q_next = np.append(q_goal, q_cur[5])
             q_next[4] = j5_start
-            seg_s = max(0.5, float(np.max(np.abs(q_next[:5] - q_cur[:5])) / 1.2), move_s * 0.5)
+            seg_s = max(
+                0.5,
+                float(np.max(np.abs(q_next[:5] - q_cur[:5])) / MAX_ARM_MEAN_VEL_RAD_S),
+                move_s * 0.5,
+            )
             _append_segment(waypoints, q_cur, q_next, seg_s, hz)
             q_cur = q_next
             t_in = waypoints[-1]["t"]
@@ -485,7 +527,11 @@ def plan_so101_trajectory(
             continue
 
         q_next = np.append(q_goal, q_cur[5])
-        seg_s = max(0.5, float(np.max(np.abs(q_next[:5] - q_cur[:5])) / 1.2), move_s * 0.5)
+        seg_s = max(
+            0.5,
+            float(np.max(np.abs(q_next[:5] - q_cur[:5])) / MAX_ARM_MEAN_VEL_RAD_S),
+            move_s * 0.5,
+        )
         _append_segment(waypoints, q_cur, q_next, seg_s, hz)
         q_cur = q_next
 
@@ -493,12 +539,12 @@ def plan_so101_trajectory(
         if action == "grasp":
             q_grip = q_cur.copy()
             q_grip[5] = GRIPPER["motor6_closed"]
-            _append_segment(waypoints, q_cur, q_grip, 0.6, hz)
+            _append_segment(waypoints, q_cur, q_grip, _grip_dur(q_grip[5]), hz)
             q_cur = q_grip
         elif action == "release":
             q_grip = q_cur.copy()
             q_grip[5] = GRIPPER["motor6_open"]
-            _append_segment(waypoints, q_cur, q_grip, 0.6, hz)
+            _append_segment(waypoints, q_cur, q_grip, _grip_dur(q_grip[5]), hz)
             q_cur = q_grip
         elif action in ("keep", "hover", "slide_to"):
             pass
@@ -506,17 +552,17 @@ def plan_so101_trajectory(
             want_grip = GRIPPER["motor6_closed"] if (idx % 2 == 1) else GRIPPER["motor6_open"]
             q_grip = q_cur.copy()
             q_grip[5] = want_grip
-            _append_segment(waypoints, q_cur, q_grip, 0.6, hz)
+            _append_segment(waypoints, q_cur, q_grip, _grip_dur(want_grip), hz)
             q_cur = q_grip
         elif gripper_mode == "close":
             q_grip = q_cur.copy()
             q_grip[5] = GRIPPER["motor6_closed"]
-            _append_segment(waypoints, q_cur, q_grip, 0.6, hz)
+            _append_segment(waypoints, q_cur, q_grip, _grip_dur(q_grip[5]), hz)
             q_cur = q_grip
         elif gripper_mode == "open":
             q_grip = q_cur.copy()
             q_grip[5] = GRIPPER["motor6_open"]
-            _append_segment(waypoints, q_cur, q_grip, 0.6, hz)
+            _append_segment(waypoints, q_cur, q_grip, _grip_dur(q_grip[5]), hz)
             q_cur = q_grip
 
         if tgt_hold_s > 0.0:
@@ -525,7 +571,11 @@ def plan_so101_trajectory(
             hold_windows.append({"marker": idx, "t_start": t_in, "t_end": waypoints[-1]["t"]})
 
     if not no_return:
-        _append_segment(waypoints, q_cur, q_start, move_s, hz)
+        ret_s = max(
+            float(move_s),
+            float(np.max(np.abs(q_start[:5] - q_cur[:5])) / MAX_ARM_MEAN_VEL_RAD_S),
+        )
+        _append_segment(waypoints, q_cur, q_start, ret_s, hz)
 
     start_tcp = forward(q_start[:5])[:3, 3].tolist()
     end_tcp = forward(q_cur[:5])[:3, 3].tolist()

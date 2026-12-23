@@ -628,6 +628,7 @@ def _save_plan_payload(plan_id: str, arm_id: str, payload: dict, summary: dict) 
     mirror = pg_mirror()
     if mirror is not None:
         try:
+            mirror.store.create_episode(plan_id, PG_WORKSPACE, [arm_id], kind="execution")
             mirror.mirror_plan(plan_id, plan_id, arm_id, raw.encode("utf-8"), summary)
             return "pg:evidence.plan/%s" % plan_id, len(raw)
         except Exception as exc:  # noqa: BLE001

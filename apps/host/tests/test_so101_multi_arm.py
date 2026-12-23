@@ -563,6 +563,63 @@ class TestDualArmOrchestration(unittest.TestCase):
         self.assertIsInstance(seen.get("target_arg"), list)
         self.assertEqual(seen["target_arg"][0]["action"], "twist")
 
+    def test_pitch_down_gripper_pacing_vel_cap_and_pg_episode_persist(self):
+        # 1. pitch_down_deg tilts horizontal tool +Z downward and rejects invalid values.
+        q_p, err_p, ok_p = so101_ik.solve_ik(
+            [0.31, 0.0, 0.02], approach_dir="horizontal", pitch_down_deg=14.0
+        )
+        self.assertTrue(ok_p, f"horizontal pitch_down IK failed (err={err_p})")
+        T_p = so101_ik.forward(q_p)
+        pitch_deg = math.degrees(math.asin(max(-1.0, min(1.0, -float(T_p[2, 2])))))
+        self.assertAlmostEqual(pitch_deg, 14.0, delta=3.0)
+        for bad in (float("nan"), 90.0, -60.0, True):
+            with self.assertRaises(ValueError):
+                so101_ik.solve_ik([0.31, 0.0, 0.02], approach_dir="horizontal", pitch_down_deg=bad)
+
+        # 2. gripper_s bounds and arm velocity cap (including return_home).
+        for bad_gs in (float("nan"), 0.05, 30.0, True):
+            with self.assertRaises(ValueError):
+                so101_ik.plan_so101_trajectory(
+                    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    [{"tip": [0.31, 0.0, 0.03], "action": "grasp"}],
+                    gripper_s=bad_gs,
+                )
+        q_start = [0.0, -1.6, 1.5, 1.2, -1.57, 0.0]
+        traj = so101_ik.plan_so101_trajectory(
+            q_start,
+            [{"tip": [0.31, 0.0, 0.03], "action": "grasp", "approach_dir": "horizontal", "pitch_down_deg": 14.0, "approach_m": 0.0, "hold_s": 0.2}],
+            no_return=False,
+        )
+        # Peak arm velocity across entire trajectory (incl. return) respects cosine peak pi/2 * MAX_ARM_MEAN_VEL_RAD_S.
+        wps = traj["waypoints"]
+        max_vel = 0.0
+        for a, b in zip(wps, wps[1:]):
+            dt = b["t"] - a["t"]
+            if dt > 1e-6:
+                dq = max(abs(b["q"][j] - a["q"][j]) for j in range(5))
+                max_vel = max(max_vel, dq / dt)
+        self.assertLessEqual(max_vel, (math.pi / 2.0) * so101_ik.MAX_ARM_MEAN_VEL_RAD_S + 0.05)
+
+        # 3. _save_plan_payload creates parent PG episode before mirroring plan (avoids FK error on SO-101).
+        order = []
+        class _FakeStore:
+            def create_episode(self, eid, ws, arms, kind="execution"):
+                order.append(("create_episode", eid, ws, list(arms), kind))
+        class _FakeMirror:
+            store = _FakeStore()
+            def mirror_plan(self, pid, eid, arm_id, raw, summary):
+                order.append(("mirror_plan", pid, eid, arm_id))
+
+        orig_pg = planner_server.pg_mirror
+        try:
+            planner_server.pg_mirror = lambda: _FakeMirror()
+            loc, _ = planner_server._save_plan_payload("20261223T100000Z-abc123", "so101", traj, {})
+        finally:
+            planner_server.pg_mirror = orig_pg
+        self.assertEqual(loc, "pg:evidence.plan/20261223T100000Z-abc123")
+        self.assertEqual([c[0] for c in order], ["create_episode", "mirror_plan"])
+        self.assertEqual(order[0][3], ["so101"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

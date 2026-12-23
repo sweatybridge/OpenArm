@@ -1623,6 +1623,13 @@ def compact_target(tip, source=None):
             if not (-3.15 <= float(raw_wr) <= 3.15):
                 raise web.HTTPBadRequest(text="marker 'wrist_roll_rad' must be in [-3.15, 3.15] rad")
             result["wrist_roll_rad"] = float(raw_wr)
+        if source.get("pitch_down_deg") is not None:
+            raw_pd = source["pitch_down_deg"]
+            if isinstance(raw_pd, bool) or not isinstance(raw_pd, (int, float)) or not math.isfinite(float(raw_pd)):
+                raise web.HTTPBadRequest(text="marker 'pitch_down_deg' must be a finite number")
+            if not (-45.0 <= float(raw_pd) <= 60.0):
+                raise web.HTTPBadRequest(text="marker 'pitch_down_deg' must be in [-45, 60] deg")
+            result["pitch_down_deg"] = float(raw_pd)
         # Via points are validated tip triples by handle_sequence before this
         # runs; they ride to the planner on the marker they belong to.
         if source.get("via") is not None:
