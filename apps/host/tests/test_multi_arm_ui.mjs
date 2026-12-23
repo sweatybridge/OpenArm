@@ -133,3 +133,110 @@ test("live.html contains multi-arm UI controls, valid inline JS, and move_group 
     new Function(m[1]);
   }
 });
+
+test("cad-renderer.js SO-101 URDF link transforms match so101-model.js (even in raw reverse XML order)", () => {
+  const geomPath = path.join(WEB_DIR, "geometry.js");
+  const cadPath = path.join(WEB_DIR, "cad-renderer.js");
+  globalThis.window = {};
+  delete require.cache[require.resolve(geomPath)];
+  require(geomPath);
+  delete require.cache[require.resolve(cadPath)];
+  const CadRenderer = require(cadPath);
+
+  const urdfText = fs.readFileSync(path.resolve(__dirname, "../app/cad/SO101_Arm.urdf"), "utf8");
+  const parseVec = (s, def) => (s ? s.trim().split(/\s+/).map(Number) : def.slice());
+  const joints = [];
+  for (const m of urdfText.matchAll(/<joint\s+name="([^"]+)"\s+type="([^"]+)">([\s\S]*?)<\/joint>/g)) {
+    const [, name, type, body] = m;
+    const orig = body.match(/<origin\s+([^>]*)\/>/);
+    const parent = body.match(/<parent\s+link="([^"]+)"\s*\/>/);
+    const child = body.match(/<child\s+link="([^"]+)"\s*\/>/);
+    const axis = body.match(/<axis\s+xyz="([^"]+)"\s*\/>/);
+    const xyzM = orig && orig[1].match(/xyz="([^"]+)"/);
+    const rpyM = orig && orig[1].match(/rpy="([^"]+)"/);
+    joints.push({
+      name,
+      type,
+      parent: parent ? parent[1] : "",
+      child: child ? child[1] : "",
+      xyz: parseVec(xyzM && xyzM[1], [0, 0, 0]),
+      rpy: parseVec(rpyM && rpyM[1], [0, 0, 0]),
+      axis: parseVec(axis && axis[1], [0, 0, 1]),
+    });
+  }
+  assert.ok(joints.length >= 6);
+  // Raw XML order starts at gripper_frame_joint (child of gripper_link), not shoulder_pan.
+  assert.equal(joints[0].name, "gripper_frame_joint");
+
+  const order = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"];
+  const gripperCfg = { mode: "revolute", default_rad: 0.2 };
+  const bp = [0.55, -0.1, 0.02, 0.0, 0.0, Math.PI];
+  const q6 = [0.35, -0.45, 0.72, 0.55, -0.4, 0.6];
+
+  const { frames } = CadRenderer.computeLinkTransforms(joints, q6, gripperCfg, bp, order);
+  const expected = So101Model.forwardWorld(q6.slice(0, 5), bp).tool.t;
+  assert.ok(frames.gripper_frame_link, "gripper_frame_link frame missing");
+  for (let i = 0; i < 3; i += 1) {
+    assert.ok(
+      Math.abs(frames.gripper_frame_link.t[i] - expected[i]) < 1e-5,
+      `axis ${i} mismatch: ${frames.gripper_frame_link.t[i]} vs ${expected[i]}`
+    );
+  }
+  assert.ok(frames.moving_jaw_so101_v1_link, "moving_jaw_so101_v1_link frame missing");
+
+  // Forward topological order must also resolve every distal wrist/gripper link.
+  const fwdRes = CadRenderer.computeLinkTransforms(joints.slice().reverse(), q6, gripperCfg, bp, order);
+  for (const link of [
+    "base_link", "shoulder_link", "upper_arm_link", "lower_arm_link",
+    "wrist_link", "gripper_link", "gripper_frame_link", "moving_jaw_so101_v1_link",
+  ]) {
+    assert.ok(fwdRes.frames[link] && fwdRes.matrices[link], `forward-order SO-101 missing ${link}`);
+  }
+  for (let i = 0; i < 3; i += 1) {
+    assert.ok(Math.abs(fwdRes.frames.gripper_frame_link.t[i] - expected[i]) < 1e-5);
+  }
+
+  // B601-RS forward-ordered URDF must resolve link6, gripper_end, and both prismatic fingers.
+  const b601Text = fs.readFileSync(path.resolve(__dirname, "../app/cad/ReBot_Arm_RS.urdf"), "utf8");
+  const b601Joints = [];
+  for (const m of b601Text.matchAll(/<joint\s+name="([^"]+)"\s+type="([^"]+)">([\s\S]*?)<\/joint>/g)) {
+    const [, name, type, body] = m;
+    const orig = body.match(/<origin[\s\S]*?\/>/);
+    const parent = body.match(/<parent[\s\S]*?link="([^"]+)"[\s\S]*?\/>/);
+    const child = body.match(/<child[\s\S]*?link="([^"]+)"[\s\S]*?\/>/);
+    const axis = body.match(/<axis[\s\S]*?xyz="([^"]+)"[\s\S]*?\/>/);
+    const xyzM = orig && orig[0].match(/xyz="([^"]+)"/);
+    const rpyM = orig && orig[0].match(/rpy="([^"]+)"/);
+    b601Joints.push({
+      name,
+      type,
+      parent: parent ? parent[1] : "",
+      child: child ? child[1] : "",
+      xyz: parseVec(xyzM && xyzM[1], [0, 0, 0]),
+      rpy: parseVec(rpyM && rpyM[1], [0, 0, 0]),
+      axis: parseVec(axis && axis[1], [0, 0, 1]),
+    });
+  }
+  assert.equal(b601Joints.length, 9);
+  const b601Res = CadRenderer.computeLinkTransforms(
+    b601Joints, [0, 0, 0, 0, 0, 0, 2.0], { motor7_closed: 0.0, rad_per_mm: 0.0412 }
+  );
+  for (const link of [
+    "base_link", "link1", "link2", "link3", "link4", "link5",
+    "link6", "gripper_end", "gripper_left", "gripper_right",
+  ]) {
+    assert.ok(b601Res.frames[link] && b601Res.matrices[link], `forward-order B601 missing ${link}`);
+  }
+
+  const { frames: framesClosed } = CadRenderer.computeLinkTransforms(
+    joints, [0.35, -0.45, 0.72, 0.55, -0.4, 0.0], gripperCfg, bp, order
+  );
+  const jawMoved = Math.hypot(
+    frames.moving_jaw_so101_v1_link.R[0][0] - framesClosed.moving_jaw_so101_v1_link.R[0][0],
+    frames.moving_jaw_so101_v1_link.R[1][0] - framesClosed.moving_jaw_so101_v1_link.R[1][0],
+    frames.moving_jaw_so101_v1_link.R[2][0] - framesClosed.moving_jaw_so101_v1_link.R[2][0]
+  );
+  assert.ok(jawMoved > 0.1, "moving jaw did not rotate when gripper angle changed");
+
+  delete globalThis.window;
+});

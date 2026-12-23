@@ -148,7 +148,12 @@ class CadModel:
         for visual in manifest["visuals"]:
             name = Path(visual["mesh"]).name
             if name not in seen:
-                seen[name] = load_stl(Path(directory) / manifest["mesh_dir"] / name)
+                mesh_path = Path(directory) / manifest["mesh_dir"] / name
+                if not mesh_path.is_file():
+                    fallback = Path(os.environ.get("REBOT_CAD_MESH_DIR") or "/opt/rebot-cad/meshes") / name
+                    if fallback.is_file():
+                        mesh_path = fallback
+                seen[name] = load_stl(mesh_path)
             link = visual["link"]
             if link not in LINK_FRAME and link != "base_link":
                 continue                     # gripper fingers: not green, skip

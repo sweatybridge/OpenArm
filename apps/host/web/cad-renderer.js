@@ -115,41 +115,66 @@
     return clamp((widthMm * 0.001) * 0.5, 0.0, 0.05);
   }
 
-  function computeLinkTransforms(joints, q, gripperCfg) {
+  function computeLinkTransforms(joints, q, gripperCfg, basePose, jointOrder) {
     const qArr = Array.isArray(q) ? q : [0, 0, 0, 0, 0, 0];
-    const jointAngle = {
-      joint1: Number(qArr[0]) || 0,
-      joint2: Number(qArr[1]) || 0,
-      joint3: Number(qArr[2]) || 0,
-      joint4: Number(qArr[3]) || 0,
-      joint5: Number(qArr[4]) || 0,
-      joint6: Number(qArr[5]) || 0,
-    };
+    const order = (Array.isArray(jointOrder) && jointOrder.length)
+      ? jointOrder
+      : ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"];
+    const jointAngle = {};
+    for (let i = 0; i < order.length; i += 1) {
+      const name = order[i];
+      if (i < qArr.length && Number.isFinite(Number(qArr[i]))) {
+        jointAngle[name] = Number(qArr[i]);
+      } else if (name === "gripper" && gripperCfg && Number.isFinite(Number(gripperCfg.default_rad))) {
+        jointAngle[name] = Number(gripperCfg.default_rad);
+      } else {
+        jointAngle[name] = 0;
+      }
+    }
     const slide = gripperSlideFromQ(qArr, gripperCfg);
 
+    const hasBasePose = Array.isArray(basePose) && basePose.length >= 6;
     const frames = {
-      base_link: { R: G.identity(), t: [0, 0, 0] },
+      base_link: hasBasePose
+        ? {
+          R: G.rpyToMatrix([Number(basePose[3]) || 0, Number(basePose[4]) || 0, Number(basePose[5]) || 0]),
+          t: [Number(basePose[0]) || 0, Number(basePose[1]) || 0, Number(basePose[2]) || 0],
+        }
+        : { R: G.identity(), t: [0, 0, 0] },
     };
-    for (const j of (joints || [])) {
-      const parent = frames[j.parent];
-      if (!parent) continue;
-      const offset = G.matVec(parent.R, j.xyz || [0, 0, 0]);
-      let t = [
-        parent.t[0] + offset[0],
-        parent.t[1] + offset[1],
-        parent.t[2] + offset[2],
-      ];
-      let R = G.matMul(parent.R, G.rpyToMatrix(j.rpy || [0, 0, 0]));
-      if (j.type === "revolute" || j.type === "continuous") {
-        const angle = Object.prototype.hasOwnProperty.call(jointAngle, j.name)
-          ? jointAngle[j.name] : 0;
-        R = G.matMul(R, G.axisAngle(j.axis || [0, 0, 1], angle));
-      } else if (j.type === "prismatic") {
-        const ax = j.axis || [0, 0, 1];
-        const disp = G.matVec(R, [ax[0] * slide, ax[1] * slide, ax[2] * slide]);
-        t = [t[0] + disp[0], t[1] + disp[1], t[2] + disp[2]];
+    let pending = Array.isArray(joints) ? joints.slice() : [];
+    const maxPasses = pending.length;
+    for (let pass = 0; pass < maxPasses && pending.length > 0; pass += 1) {
+      let progressed = false;
+      const nextPending = [];
+      for (let i = 0; i < pending.length; i += 1) {
+        const j = pending[i];
+        const parent = frames[j.parent];
+        if (!parent) {
+          nextPending.push(j);
+          continue;
+        }
+        const offset = G.matVec(parent.R, j.xyz || [0, 0, 0]);
+        let t = [
+          parent.t[0] + offset[0],
+          parent.t[1] + offset[1],
+          parent.t[2] + offset[2],
+        ];
+        let R = G.matMul(parent.R, G.rpyToMatrix(j.rpy || [0, 0, 0]));
+        if (j.type === "revolute" || j.type === "continuous") {
+          const angle = Object.prototype.hasOwnProperty.call(jointAngle, j.name)
+            ? jointAngle[j.name] : 0;
+          R = G.matMul(R, G.axisAngle(j.axis || [0, 0, 1], angle));
+        } else if (j.type === "prismatic") {
+          const ax = j.axis || [0, 0, 1];
+          const disp = G.matVec(R, [ax[0] * slide, ax[1] * slide, ax[2] * slide]);
+          t = [t[0] + disp[0], t[1] + disp[1], t[2] + disp[2]];
+        }
+        frames[j.child] = { R: R, t: t };
+        progressed = true;
       }
-      frames[j.child] = { R: R, t: t };
+      pending = nextPending;
+      if (!progressed) break;
     }
     const matrices = {};
     for (const name of Object.keys(frames)) {
@@ -436,12 +461,19 @@
     if (name.includes("green")) {
       return { rgba: color, spec: 0.24, shininess: 24.0 };
     }
+    if (name.includes("sts3215")) {
+      return { rgba: color, spec: 0.28, shininess: 32.0 };
+    }
+    if (name.includes("3d_printed")) {
+      return { rgba: color, spec: 0.22, shininess: 22.0 };
+    }
     return { rgba: color, spec: 0.22, shininess: 28.0 };
   }
 
   function create(options) {
     const opts = options || {};
     const onProgress = typeof opts.onProgress === "function" ? opts.onProgress : function () {};
+    const onArmProgress = typeof opts.onArmProgress === "function" ? opts.onArmProgress : function () {};
     const token = typeof opts.token === "function" ? opts.token : (() => "");
 
     const glCanvas = document.createElement("canvas");
@@ -522,23 +554,44 @@
       }
     }
 
-    let state = gl && program ? "idle" : "unavailable";
-    let errorMsg = gl && program ? "" : "WebGL unavailable";
-    let manifest = null;
-    let parts = [];       // { link, buffer, vertexCount, rgba, spec, shininess, localMat }
-    let loadedCount = 0;
-    let totalCount = 0;
-    let totalTriangles = 0;
-    let loadPromise = null;
+    const models = {};
+    const vboCache = new Map(); // url -> Promise<{ buffer, vertexCount, triCount } | null>
 
-    function statusObj() {
+    function getModel(kind) {
+      const k = String(kind || "b601").toLowerCase();
+      if (!models[k]) {
+        models[k] = {
+          kind: k,
+          state: gl && program ? "idle" : "unavailable",
+          errorMsg: gl && program ? "" : "WebGL unavailable",
+          manifest: null,
+          parts: [], // { link, mesh, buffer, vertexCount, rgba, spec, shininess, localMat }
+          loadedCount: 0,
+          totalCount: 0,
+          totalTriangles: 0,
+          loadPromise: null,
+        };
+      }
+      return models[k];
+    }
+    // Ensure primary slot exists immediately.
+    getModel("b601");
+
+    function statusObj(kind) {
+      const m = getModel(kind);
       return {
-        state: state,
-        loaded: loadedCount,
-        total: totalCount,
-        triangles: totalTriangles,
-        error: errorMsg,
+        state: m.state,
+        loaded: m.loadedCount,
+        total: m.totalCount,
+        triangles: m.totalTriangles,
+        error: m.errorMsg,
       };
+    }
+
+    function emitProgress(kind) {
+      const st = statusObj(kind);
+      if (String(kind || "b601").toLowerCase() === "b601") onProgress(st);
+      onArmProgress(String(kind || "b601").toLowerCase(), st);
     }
 
     async function fetchAuth(url) {
@@ -548,78 +601,102 @@
       return fetch(url, { headers: headers });
     }
 
-    async function load() {
-      if (state === "unavailable") return statusObj();
-      if (loadPromise) return loadPromise;
-      state = "loading";
-      errorMsg = "";
-      onProgress(statusObj());
+    function fetchVbo(url) {
+      if (vboCache.has(url)) return vboCache.get(url);
+      const p = (async () => {
+        const r = await fetchAuth(url);
+        if (!r.ok) return null;
+        const buf = await r.arrayBuffer();
+        const parsed = parseBinaryStl(buf);
+        const vbo = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+        gl.bufferData(gl.ARRAY_BUFFER, parsed.interleaved, gl.STATIC_DRAW);
+        return { buffer: vbo, vertexCount: parsed.vertexCount, triCount: parsed.triCount };
+      })();
+      vboCache.set(url, p);
+      return p;
+    }
 
-      loadPromise = (async () => {
+    async function loadArm(kind) {
+      const k = String(kind || "b601").toLowerCase();
+      const m = getModel(k);
+      if (m.state === "unavailable") return statusObj(k);
+      if (m.loadPromise) return m.loadPromise;
+      m.state = "loading";
+      m.errorMsg = "";
+      emitProgress(k);
+
+      m.loadPromise = (async () => {
         try {
-          const resp = await fetchAuth("/cad/manifest.json");
+          const manifestUrl = k === "b601"
+            ? "/cad/manifest.json"
+            : ("/cad/manifest.json?arm=" + encodeURIComponent(k));
+          const resp = await fetchAuth(manifestUrl);
           if (!resp.ok) throw new Error("manifest " + resp.status);
-          manifest = await resp.json();
-          if (!manifest || !manifest.available) {
-            state = "unavailable";
-            errorMsg = (manifest && manifest.error) || "CAD STL meshes not installed on host";
-            onProgress(statusObj());
-            return statusObj();
+          m.manifest = await resp.json();
+          if (!m.manifest || !m.manifest.available) {
+            m.state = "unavailable";
+            m.errorMsg = (m.manifest && m.manifest.error) || "CAD STL meshes not installed on host";
+            emitProgress(k);
+            return statusObj(k);
           }
-          const visuals = (manifest.visuals || []).filter((v) => v && v.available && v.url);
-          totalCount = visuals.length;
-          loadedCount = 0;
-          totalTriangles = 0;
-          parts = [];
-          onProgress(statusObj());
+          const visuals = (m.manifest.visuals || []).filter((v) => v && v.available && v.url);
+          m.totalCount = visuals.length;
+          m.loadedCount = 0;
+          m.totalTriangles = 0;
+          m.parts = [];
+          emitProgress(k);
 
-          // Fetch in small concurrent batches so meshes stream smoothly without
-          // stalling WebRTC or blocking the UI thread.
+          // Deduplicate unique STL URLs so repeated meshes (e.g. 5x STS3215 servos)
+          // are fetched and uploaded to WebGL only once.
+          const uniqueUrls = [];
+          const seenUrls = new Set();
+          for (const vis of visuals) {
+            if (!seenUrls.has(vis.url)) {
+              seenUrls.add(vis.url);
+              uniqueUrls.push(vis.url);
+            }
+          }
           const BATCH = 4;
-          for (let i = 0; i < visuals.length; i += BATCH) {
-            const slice = visuals.slice(i, i + BATCH);
-            await Promise.all(slice.map(async (vis) => {
-              const r = await fetchAuth(vis.url);
-              if (!r.ok) return;
-              const buf = await r.arrayBuffer();
-              const parsed = parseBinaryStl(buf);
-              const vbo = gl.createBuffer();
-              gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-              gl.bufferData(gl.ARRAY_BUFFER, parsed.interleaved, gl.STATIC_DRAW);
-
-              const mat = materialParams(vis.material, vis.rgba);
-              const hasOrigin = (vis.xyz && (vis.xyz[0] || vis.xyz[1] || vis.xyz[2]))
-                || (vis.rpy && (vis.rpy[0] || vis.rpy[1] || vis.rpy[2]));
-              const localMat = hasOrigin
-                ? mat4FromRt(G.rpyToMatrix(vis.rpy || [0, 0, 0]), vis.xyz || [0, 0, 0])
-                : null;
-              parts.push({
-                link: vis.link,
-                mesh: vis.mesh,
-                buffer: vbo,
-                vertexCount: parsed.vertexCount,
-                rgba: mat.rgba,
-                spec: mat.spec,
-                shininess: mat.shininess,
-                localMat: localMat,
-              });
-              loadedCount += 1;
-              totalTriangles += parsed.triCount;
-              onProgress(statusObj());
-            }));
+          for (let i = 0; i < uniqueUrls.length; i += BATCH) {
+            await Promise.all(uniqueUrls.slice(i, i + BATCH).map((u) => fetchVbo(u)));
           }
-          state = parts.length > 0 ? "ready" : "unavailable";
-          onProgress(statusObj());
-          return statusObj();
+          for (const vis of visuals) {
+            const gpu = await fetchVbo(vis.url);
+            if (!gpu) continue;
+            const mat = materialParams(vis.material, vis.rgba);
+            const hasOrigin = (vis.xyz && (vis.xyz[0] || vis.xyz[1] || vis.xyz[2]))
+              || (vis.rpy && (vis.rpy[0] || vis.rpy[1] || vis.rpy[2]));
+            const localMat = hasOrigin
+              ? mat4FromRt(G.rpyToMatrix(vis.rpy || [0, 0, 0]), vis.xyz || [0, 0, 0])
+              : null;
+            m.parts.push({
+              link: vis.link,
+              mesh: vis.mesh,
+              buffer: gpu.buffer,
+              vertexCount: gpu.vertexCount,
+              rgba: mat.rgba,
+              spec: mat.spec,
+              shininess: mat.shininess,
+              localMat: localMat,
+            });
+            m.loadedCount += 1;
+            m.totalTriangles += gpu.triCount;
+          }
+          m.state = m.parts.length > 0 ? "ready" : "unavailable";
+          emitProgress(k);
+          return statusObj(k);
         } catch (err) {
-          state = "error";
-          errorMsg = String((err && err.message) || err);
-          onProgress(statusObj());
-          return statusObj();
+          m.state = "error";
+          m.errorMsg = String((err && err.message) || err);
+          emitProgress(k);
+          return statusObj(k);
         }
       })();
-      return loadPromise;
+      return m.loadPromise;
     }
+
+    function load() { return loadArm("b601"); }
 
     function setObjectMeshes(meshes) {
       if (!gl || !objProgram || !objVbo) return;
@@ -632,12 +709,47 @@
       }
     }
 
+    function drawModelParts(model, q, alpha, basePose) {
+      const { matrices } = computeLinkTransforms(
+        model.manifest.joints, q, model.manifest.gripper, basePose, model.manifest.joint_order
+      );
+      const stride = 6 * 4; // 6 floats = 24 bytes
+      const aMul = Number.isFinite(Number(alpha)) ? Number(alpha) : 1.0;
+
+      for (let i = 0; i < model.parts.length; i += 1) {
+        const part = model.parts[i];
+        const linkMat = matrices[part.link];
+        if (!linkMat) continue;
+        const modelMat = part.localMat ? mat4Mul(linkMat, part.localMat) : linkMat;
+        gl.uniformMatrix4fv(loc.uModel, false, modelMat);
+        gl.uniform4f(loc.uColor, part.rgba[0], part.rgba[1], part.rgba[2], part.rgba[3] * aMul);
+        gl.uniform1f(loc.uSpec, part.spec);
+        gl.uniform1f(loc.uShininess, part.shininess);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, part.buffer);
+        gl.enableVertexAttribArray(loc.aPos);
+        gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, stride, 0);
+        gl.enableVertexAttribArray(loc.aNorm);
+        gl.vertexAttribPointer(loc.aNorm, 3, gl.FLOAT, false, stride, 12);
+        gl.drawArrays(gl.TRIANGLES, 0, part.vertexCount);
+      }
+    }
+
     function render(viewProj, eyePos, q, widthPx, heightPx, alpha, renderOpts) {
       const wantArm = !renderOpts || renderOpts.drawArm !== false;
       const wantObjects = Boolean(renderOpts && renderOpts.drawObjects);
-      const canArm = Boolean(wantArm && gl && program && manifest && parts.length);
+      const primary = getModel("b601");
+      const canArm = Boolean(wantArm && gl && program && primary.manifest && primary.parts.length);
+      const extraArms = Array.isArray(renderOpts && renderOpts.extraArms) ? renderOpts.extraArms : [];
+      const readyExtras = (gl && program)
+        ? extraArms.filter((e) => {
+          if (!e || !e.kind) return false;
+          const m = models[String(e.kind).toLowerCase()];
+          return Boolean(m && m.manifest && m.parts.length);
+        })
+        : [];
       const canObj = Boolean(wantObjects && gl && objProgram && objVbo && objVertexCount > 0);
-      if (!canArm && !canObj) return null;
+      if (!canArm && !readyExtras.length && !canObj) return null;
 
       const w = Math.max(1, Math.round(widthPx));
       const h = Math.max(1, Math.round(heightPx));
@@ -668,31 +780,17 @@
         gl.disableVertexAttribArray(objLoc.aCol);
       }
 
-      if (canArm) {
+      if (canArm || readyExtras.length) {
         gl.useProgram(program);
         gl.uniformMatrix4fv(loc.uViewProj, false, viewProj);
         gl.uniform3f(loc.uEye, eyePos[0], eyePos[1], eyePos[2]);
-
-        const { matrices } = computeLinkTransforms(manifest.joints, q, manifest.gripper);
-        const stride = 6 * 4; // 6 floats = 24 bytes
-        const aMul = Number.isFinite(Number(alpha)) ? Number(alpha) : 1.0;
-
-        for (let i = 0; i < parts.length; i += 1) {
-          const part = parts[i];
-          const linkMat = matrices[part.link];
-          if (!linkMat) continue;
-          const model = part.localMat ? mat4Mul(linkMat, part.localMat) : linkMat;
-          gl.uniformMatrix4fv(loc.uModel, false, model);
-          gl.uniform4f(loc.uColor, part.rgba[0], part.rgba[1], part.rgba[2], part.rgba[3] * aMul);
-          gl.uniform1f(loc.uSpec, part.spec);
-          gl.uniform1f(loc.uShininess, part.shininess);
-
-          gl.bindBuffer(gl.ARRAY_BUFFER, part.buffer);
-          gl.enableVertexAttribArray(loc.aPos);
-          gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, stride, 0);
-          gl.enableVertexAttribArray(loc.aNorm);
-          gl.vertexAttribPointer(loc.aNorm, 3, gl.FLOAT, false, stride, 12);
-          gl.drawArrays(gl.TRIANGLES, 0, part.vertexCount);
+        if (canArm) {
+          drawModelParts(primary, q, alpha, null);
+        }
+        for (let i = 0; i < readyExtras.length; i += 1) {
+          const entry = readyExtras[i];
+          const m = models[String(entry.kind).toLowerCase()];
+          drawModelParts(m, entry.q, entry.alpha, entry.basePose);
         }
       }
       return glCanvas;
@@ -700,14 +798,20 @@
 
     return {
       load: load,
+      loadArm: loadArm,
       render: render,
       setObjectMeshes: setObjectMeshes,
-      getStatus: statusObj,
+      getStatus: () => statusObj("b601"),
+      getArmStatus: (kind) => statusObj(kind),
+      isArmReady: (kind) => {
+        const m = models[String(kind || "b601").toLowerCase()];
+        return Boolean(m && m.parts.length > 0);
+      },
       get hasWebGL() { return Boolean(gl && objProgram); },
       get hasObjectMesh() { return objVertexCount > 0; },
       get objectTriangles() { return objTriCount; },
-      get ready() { return parts.length > 0; },
-      get manifest() { return manifest; },
+      get ready() { return getModel("b601").parts.length > 0; },
+      get manifest() { return getModel("b601").manifest; },
     };
   }
 

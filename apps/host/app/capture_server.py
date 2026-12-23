@@ -350,7 +350,69 @@ WEB_JS_ASSETS = frozenset({
 
 CAD_DIR = HERE / "cad"
 CAD_MESH_DIR = CAD_DIR / "meshes"
-_CAD_MANIFEST_CACHE = None
+CAD_FALLBACK_MESH_DIR = Path(os.environ.get("REBOT_CAD_MESH_DIR") or "/opt/rebot-cad/meshes")
+CAD_SPECS = {
+    "b601": {
+        "urdf": "ReBot_Arm_RS.urdf",
+        "mesh_dir": CAD_MESH_DIR,
+        "mesh_subdir": "",
+        "url_prefix": "/cad/meshes/",
+        "joint_order": ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"],
+    },
+    "so101": {
+        "urdf": "SO101_Arm.urdf",
+        "mesh_dir": CAD_MESH_DIR / "so101",
+        "mesh_subdir": "so101",
+        "url_prefix": "/cad/meshes/so101/",
+        "joint_order": ["shoulder_pan", "shoulder_lift", "elbow_flex",
+                        "wrist_flex", "wrist_roll", "gripper"],
+    },
+}
+_CAD_MANIFEST_CACHE: dict = {}
+
+
+def _cad_mesh_dirs(arm_kind: str) -> list:
+    spec = CAD_SPECS.get(arm_kind)
+    if spec is None:
+        return []
+    sub = spec.get("mesh_subdir", "")
+    local = (CAD_MESH_DIR / sub) if sub else CAD_MESH_DIR
+    fallback = (CAD_FALLBACK_MESH_DIR / sub) if sub else CAD_FALLBACK_MESH_DIR
+    dirs = [local]
+    if fallback != local:
+        dirs.append(fallback)
+    return dirs
+
+
+def _find_cad_mesh(arm_kind: str, fname: str):
+    for d in _cad_mesh_dirs(arm_kind):
+        target = resolve_contained_file(d, fname)
+        if target is not None:
+            return target
+    return None
+
+
+def _topo_sort_joints(joints: list, root_link: str = "base_link") -> list:
+    """Order URDF joints parent-before-child starting from root_link."""
+    ordered = []
+    seen_links = {root_link}
+    remaining = list(joints)
+    while remaining:
+        progressed = False
+        next_remaining = []
+        for j in remaining:
+            if j.get("parent") in seen_links:
+                ordered.append(j)
+                if j.get("child"):
+                    seen_links.add(j["child"])
+                progressed = True
+            else:
+                next_remaining.append(j)
+        remaining = next_remaining
+        if not progressed:
+            ordered.extend(remaining)
+            break
+    return ordered
 
 
 def _parse_floats(text, default):
@@ -365,18 +427,26 @@ def _parse_floats(text, default):
         return list(default)
 
 
-def _build_cad_manifest() -> dict:
-    """Parse ReBot_Arm_RS.urdf into a browser-ready JSON manifest (materials, joints, visuals)."""
-    global _CAD_MANIFEST_CACHE
-    if _CAD_MANIFEST_CACHE is not None:
-        return _CAD_MANIFEST_CACHE
+def _build_cad_manifest(arm_kind: str = "b601") -> dict:
+    """Parse an arm URDF into a browser-ready JSON manifest (materials, joints, visuals)."""
+    kind = (arm_kind or "b601").strip().lower()
+    spec = CAD_SPECS.get(kind)
+    if spec is None:
+        return {"ok": False, "available": False, "arm": kind,
+                "error": f"unknown arm kind {kind!r}",
+                "materials": {}, "joints": [], "visuals": []}
+    cached = _CAD_MANIFEST_CACHE.get(kind)
+    if cached is not None:
+        return cached
     import xml.etree.ElementTree as ET
 
-    urdf_path = CAD_DIR / "ReBot_Arm_RS.urdf"
+    urdf_path = CAD_DIR / spec["urdf"]
+    mesh_dir = spec["mesh_dir"]
+    url_prefix = spec["url_prefix"]
     if not urdf_path.is_file():
-        return {"ok": True, "available": False, "robot": "ReBot_Arm_RS",
+        return {"ok": True, "available": False, "arm": kind, "robot": spec["urdf"],
                 "materials": {}, "joints": [], "visuals": [],
-                "error": "ReBot_Arm_RS.urdf not found"}
+                "error": f"{spec['urdf']} not found"}
 
     root = ET.parse(urdf_path).getroot()
     materials = {}
@@ -404,6 +474,7 @@ def _build_cad_manifest() -> dict:
             "lower": float(limit.get("lower")) if (limit is not None and limit.get("lower") is not None) else None,
             "upper": float(limit.get("upper")) if (limit is not None and limit.get("upper") is not None) else None,
         })
+    joints = _topo_sort_joints(joints)
 
     visuals = []
     available_meshes = 0
@@ -425,14 +496,14 @@ def _build_cad_manifest() -> dict:
                     rgba = _parse_floats(c_el.get("rgba"), [0.7, 0.7, 0.7, 1.0])
             if rgba is None:
                 rgba = [0.7, 0.7, 0.7, 1.0]
-            mesh_file = CAD_MESH_DIR / fname
-            present = mesh_file.is_file()
+            mesh_file = _find_cad_mesh(kind, fname)
+            present = mesh_file is not None
             if present:
                 available_meshes += 1
             visuals.append({
                 "link": link_name,
                 "mesh": fname,
-                "url": "/cad/meshes/" + fname,
+                "url": url_prefix + fname,
                 "bytes": mesh_file.stat().st_size if present else 0,
                 "available": present,
                 "xyz": _parse_floats(origin.get("xyz") if origin is not None else None, [0.0, 0.0, 0.0]),
@@ -441,35 +512,53 @@ def _build_cad_manifest() -> dict:
                 "rgba": rgba,
             })
 
-    manifest = {
-        "ok": True,
-        "available": available_meshes > 0,
-        "available_meshes": available_meshes,
-        "total_meshes": len(visuals),
-        "robot": root.get("name", "ReBot_Arm_RS"),
-        "materials": materials,
-        "gripper": {
+    if kind == "so101":
+        gripper = {
+            "mode": "revolute",
+            "motor6_closed": 0.0,
+            "motor6_open": 1.5,
+            "default_rad": 0.2,
+        }
+    else:
+        gripper = {
             "motor7_closed": float(b601_ik.GRIPPER.get("motor7_closed", 0.0)),
             "motor7_open": float(b601_ik.GRIPPER.get("motor7_open", 2.0)),
             "rad_per_mm": float(b601_ik.GRIPPER.get("rad_per_mm", 0.0412)),
-        },
+        }
+
+    manifest = {
+        "ok": True,
+        "available": available_meshes > 0,
+        "arm": kind,
+        "available_meshes": available_meshes,
+        "total_meshes": len(visuals),
+        "robot": root.get("name", spec["urdf"]),
+        "joint_order": list(spec["joint_order"]),
+        "materials": materials,
+        "gripper": gripper,
         "joints": joints,
         "visuals": visuals,
     }
-    _CAD_MANIFEST_CACHE = manifest
+    if available_meshes > 0 and available_meshes == len(visuals):
+        _CAD_MANIFEST_CACHE[kind] = manifest
     return manifest
 
 
 async def handle_cad_manifest(request: web.Request) -> web.Response:
-    return web.json_response(_build_cad_manifest(),
+    arm = request.query.get("arm", "b601")
+    return web.json_response(_build_cad_manifest(arm),
                              headers={"Cache-Control": "no-store"})
 
 
 async def handle_cad_mesh(request: web.Request) -> web.StreamResponse:
+    arm = (request.match_info.get("arm") or "b601").strip().lower()
+    spec = CAD_SPECS.get(arm)
+    if spec is None:
+        raise web.HTTPNotFound()
     name = request.match_info.get("name", "")
     if not SAFE_NAME.match(name) or not name.lower().endswith(".stl"):
         raise web.HTTPNotFound()
-    target = resolve_contained_file(CAD_MESH_DIR, name)
+    target = _find_cad_mesh(arm, name)
     if target is None:
         raise web.HTTPNotFound()
     return web.FileResponse(target, headers={
@@ -6519,6 +6608,7 @@ def build_app(args) -> web.Application:
     for _asset in WEB_JS_ASSETS:
         app.router.add_get("/" + _asset, handle_web_js)
     app.router.add_get("/cad/manifest.json", handle_cad_manifest)
+    app.router.add_get("/cad/meshes/{arm}/{name}", handle_cad_mesh)
     app.router.add_get("/cad/meshes/{name}", handle_cad_mesh)
     app.router.add_get("/captures/{id}/{name}", handle_file)
     app.router.add_get("/favicon.ico", handle_favicon)

@@ -12,5 +12,6 @@ tests/.e2e-*
 substrate/rebot_kinematics/target/
 docs/
 deploy/
+app/cad/meshes/
 __pycache__/
 *.pyc

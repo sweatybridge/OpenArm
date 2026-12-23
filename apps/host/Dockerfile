@@ -24,6 +24,12 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install -r requirements.txt
 
+# Pre-fetch pinned B601-RS + SO-101 CAD visual meshes outside /app/app so
+# compose's ./app:/app/app:ro bind mount never shadows them on a fresh clone.
+ENV REBOT_CAD_MESH_DIR=/opt/rebot-cad/meshes
+COPY app/cad/fetch.py app/cad/ReBot_Arm_RS.urdf app/cad/SO101_Arm.urdf ./app/cad/
+RUN python app/cad/fetch.py --arm all --meshes-only --mesh-dir /opt/rebot-cad/meshes
+
 COPY app ./app
 COPY web ./web
 COPY tests ./tests

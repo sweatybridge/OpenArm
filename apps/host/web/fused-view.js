@@ -1216,6 +1216,51 @@
       }
     }
 
+    function collectSecondaryArms() {
+      const armsMap = getArms();
+      if (!armsMap || typeof armsMap !== "object" || !window.So101Model) return [];
+      const posesMap = getArmPoses() || {};
+      const out = [];
+      Object.keys(armsMap).forEach((armId) => {
+        if (armId === "b601") return;
+        const spec = armsMap[armId];
+        if (!spec || spec.kind !== "so101") return;
+        const bp = window.So101Model.parseBasePose(spec.base_pose);
+        const liveQ = Array.isArray(posesMap[armId]) && posesMap[armId].length >= 5
+          ? posesMap[armId] : null;
+        out.push({
+          armId: armId,
+          kind: spec.kind,
+          basePose: bp,
+          q: liveQ || SO101_STANDBY_Q,
+          isLive: Boolean(liveQ),
+        });
+      });
+      return out;
+    }
+
+    function drawSecondaryFootprint(proj, bp, planeZ) {
+      const disc = [];
+      for (let i = 0; i <= 20; i += 1) {
+        const a = (i / 20) * Math.PI * 2;
+        const sp = proj.project([bp[0] + 0.036 * Math.cos(a), bp[1] + 0.036 * Math.sin(a), planeZ + 0.002]);
+        if (sp) disc.push(sp);
+      }
+      if (disc.length > 2) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(disc[0].x, disc[0].y);
+        for (let i = 1; i < disc.length; i += 1) ctx.lineTo(disc[i].x, disc[i].y);
+        ctx.closePath();
+        ctx.fillStyle = "rgba(30, 27, 75, 0.78)";
+        ctx.strokeStyle = "rgba(167, 139, 250, 0.85)";
+        ctx.lineWidth = 1.5;
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
     function drawRobotArm(proj, rawQ, planeZ, size) {
       const isLive = Array.isArray(rawQ) && rawQ.length >= 6;
       const q = isLive ? rawQ : STANDBY_Q;
@@ -1223,13 +1268,33 @@
       if (wantCad && cadRenderer.getStatus().state === "idle") {
         cadRenderer.load();
       }
+      const secArms = collectSecondaryArms();
+      if (wantCad && secArms.length && typeof cadRenderer.loadArm === "function") {
+        const seenKinds = new Set();
+        secArms.forEach((sa) => {
+          if (seenKinds.has(sa.kind)) return;
+          seenKinds.add(sa.kind);
+          if (cadRenderer.getArmStatus(sa.kind).state === "idle") {
+            cadRenderer.loadArm(sa.kind);
+          }
+        });
+      }
       const drawWebglArm = Boolean(wantCad && cadRenderer.ready);
+      const cadSecArms = (wantCad && typeof cadRenderer.isArmReady === "function")
+        ? secArms.filter((sa) => cadRenderer.isArmReady(sa.kind))
+        : [];
+      const extraArms = cadSecArms.map((sa) => ({
+        kind: sa.kind,
+        q: sa.q,
+        basePose: sa.basePose,
+        alpha: sa.isLive ? 1.0 : 0.72,
+      }));
       const drawWebglObjects = Boolean(
         proj.mode === "3d" && showHeightfield && cadRenderer && window.CadRenderer
         && cadRenderer.hasWebGL && cadRenderer.hasObjectMesh
       );
 
-      if (drawWebglArm || drawWebglObjects) {
+      if (drawWebglArm || extraArms.length > 0 || drawWebglObjects) {
         const q6 = q.slice(0, 6).map(Number);
         const fk = (drawWebglArm && q6.every(Number.isFinite)) ? A.forward(q6, true) : null;
         if (drawWebglArm && proj.mode === "3d" && fk && Array.isArray(fk.frames)) {
@@ -1244,13 +1309,25 @@
               "rgba(0, 0, 0, 0.35)", 5);
           }
         }
+        cadSecArms.forEach((sa) => {
+          drawSecondaryFootprint(proj, sa.basePose, planeZ);
+          if (proj.mode === "3d") {
+            const sPts = window.So101Model.forwardWorld(sa.q.slice(0, 5), sa.basePose).links;
+            for (let i = 0; i < sPts.length - 1; i += 1) {
+              drawLine3D(proj,
+                [sPts[i][0], sPts[i][1], planeZ + 0.001],
+                [sPts[i + 1][0], sPts[i + 1][1], planeZ + 0.001],
+                "rgba(0, 0, 0, 0.36)", 2.5);
+            }
+          }
+        });
         const viewProj = proj.mode === "3d"
           ? window.CadRenderer.makeOrbitViewProj(proj.cam, 0.03, 8.0)
           : window.CadRenderer.makeTopDownViewProj(proj.view, size.width, size.height);
         const eyePos = proj.mode === "3d" ? proj.cam.eye : [0.22, 0.0, 2.0];
         const glCanvas = cadRenderer.render(
           viewProj, eyePos, q, canvas.width, canvas.height, isLive ? 1.0 : 0.72,
-          { drawArm: drawWebglArm, drawObjects: drawWebglObjects }
+          { drawArm: drawWebglArm, drawObjects: drawWebglObjects, extraArms: extraArms }
         );
         if (glCanvas) {
           ctx.drawImage(glCanvas, 0, 0, size.width, size.height);
@@ -1267,78 +1344,61 @@
     }
 
     function drawSecondaryArms(proj, planeZ) {
-      const armsMap = getArms();
-      if (!armsMap || typeof armsMap !== "object" || !window.So101Model) return;
-      const posesMap = getArmPoses() || {};
-      Object.keys(armsMap).forEach((armId) => {
-        if (armId === "b601") return;
-        const spec = armsMap[armId];
-        if (!spec || spec.kind !== "so101") return;
-        const bp = window.So101Model.parseBasePose(spec.base_pose);
-        const liveQ = Array.isArray(posesMap[armId]) && posesMap[armId].length >= 5
-          ? posesMap[armId] : null;
-        const q = liveQ || SO101_STANDBY_Q;
-        const isLive = Boolean(liveQ);
+      const secArms = collectSecondaryArms();
+      secArms.forEach((sa) => {
+        const bp = sa.basePose;
+        const q = sa.q;
+        const isLive = sa.isLive;
+        const renderedByCad = Boolean(
+          armStyle === "cad" && cadRenderer
+          && typeof cadRenderer.isArmReady === "function"
+          && cadRenderer.isArmReady(sa.kind)
+        );
 
-        // Base footprint disc + label
         const baseCenter = [bp[0], bp[1], planeZ + 0.002];
-        const disc = [];
-        for (let i = 0; i <= 20; i += 1) {
-          const a = (i / 20) * Math.PI * 2;
-          const sp = proj.project([bp[0] + 0.036 * Math.cos(a), bp[1] + 0.036 * Math.sin(a), planeZ + 0.002]);
-          if (sp) disc.push(sp);
-        }
-        if (disc.length > 2) {
-          ctx.save();
-          ctx.beginPath();
-          ctx.moveTo(disc[0].x, disc[0].y);
-          for (let i = 1; i < disc.length; i += 1) ctx.lineTo(disc[i].x, disc[i].y);
-          ctx.closePath();
-          ctx.fillStyle = "rgba(30, 27, 75, 0.78)";
-          ctx.strokeStyle = "rgba(167, 139, 250, 0.85)";
-          ctx.lineWidth = 1.5;
-          ctx.fill();
-          ctx.stroke();
-          ctx.restore();
+        if (!renderedByCad) {
+          drawSecondaryFootprint(proj, bp, planeZ);
         }
         const baseSp = proj.project(baseCenter);
         if (baseSp) {
           ctx.save();
           ctx.font = "700 10px ui-monospace, SFMono-Regular, Consolas, monospace";
           ctx.fillStyle = "#c4b5fd";
-          ctx.fillText(armId.toUpperCase(), baseSp.x + 8, baseSp.y + 4);
+          ctx.fillText(sa.armId.toUpperCase(), baseSp.x + 8, baseSp.y + 4);
           ctx.restore();
         }
 
         const fk = window.So101Model.forwardWorld(q.slice(0, 5), bp);
         const pts = fk.links;
-        if (proj.mode === "3d") {
-          for (let i = 0; i < pts.length - 1; i += 1) {
-            drawLine3D(proj,
-              [pts[i][0], pts[i][1], planeZ + 0.001],
-              [pts[i + 1][0], pts[i + 1][1], planeZ + 0.001],
-              "rgba(0, 0, 0, 0.36)", 2.5);
+        if (!renderedByCad) {
+          if (proj.mode === "3d") {
+            for (let i = 0; i < pts.length - 1; i += 1) {
+              drawLine3D(proj,
+                [pts[i][0], pts[i][1], planeZ + 0.001],
+                [pts[i + 1][0], pts[i + 1][1], planeZ + 0.001],
+                "rgba(0, 0, 0, 0.36)", 2.5);
+            }
           }
-        }
-        const dash = isLive ? null : [4, 4];
-        for (let i = 0; i < pts.length - 1; i += 1) {
-          const w = i < 2 ? 4.0 : (i < 4 ? 3.2 : 2.4);
-          drawLine3D(proj, pts[i], pts[i + 1], "#0b1220", w + 2.0, dash);
-          drawLine3D(proj, pts[i], pts[i + 1],
-            i === pts.length - 2 ? "#38bdf8" : (isLive ? "#c4b5fd" : "#8b7fb8"), w, dash);
-        }
-        for (let i = 1; i < pts.length; i += 1) {
-          const sp = proj.project(pts[i]);
-          if (!sp) continue;
-          ctx.save();
-          ctx.beginPath();
-          ctx.arc(sp.x, sp.y, i === pts.length - 1 ? 4.2 : 3.2, 0, Math.PI * 2);
-          ctx.fillStyle = i === pts.length - 1 ? "#38bdf8" : "#ddd6fe";
-          ctx.strokeStyle = "#0f172a";
-          ctx.lineWidth = 1.3;
-          ctx.fill();
-          ctx.stroke();
-          ctx.restore();
+          const dash = isLive ? null : [4, 4];
+          for (let i = 0; i < pts.length - 1; i += 1) {
+            const w = i < 2 ? 4.0 : (i < 4 ? 3.2 : 2.4);
+            drawLine3D(proj, pts[i], pts[i + 1], "#0b1220", w + 2.0, dash);
+            drawLine3D(proj, pts[i], pts[i + 1],
+              i === pts.length - 2 ? "#38bdf8" : (isLive ? "#c4b5fd" : "#8b7fb8"), w, dash);
+          }
+          for (let i = 1; i < pts.length; i += 1) {
+            const sp = proj.project(pts[i]);
+            if (!sp) continue;
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(sp.x, sp.y, i === pts.length - 1 ? 4.2 : 3.2, 0, Math.PI * 2);
+            ctx.fillStyle = i === pts.length - 1 ? "#38bdf8" : "#ddd6fe";
+            ctx.strokeStyle = "#0f172a";
+            ctx.lineWidth = 1.3;
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+          }
         }
         if (proj.mode === "3d") {
           const tip = pts[pts.length - 1];
@@ -1575,9 +1635,21 @@
         : (sourceFilter === "fused"
           ? ("fused " + fusedCount + " cam" + (fusedCount === 1 ? "" : "s"))
           : (sourceFilter + " only"));
-      const armTag = armStyle === "cad"
-        ? (cadRenderer && cadRenderer.ready ? "CAD" : "CAD loading…")
-        : "URDF";
+      let armTag = "URDF";
+      if (armStyle === "cad") {
+        const cadSt = cadRenderer ? cadRenderer.getStatus() : { state: "unavailable" };
+        if (cadRenderer && cadRenderer.ready) {
+          armTag = "CAD";
+        } else if (cadSt.state === "unavailable") {
+          armTag = "URDF (no STL)";
+        } else if (cadSt.state === "error") {
+          armTag = "CAD err";
+        } else if (cadSt.state === "loading" && cadSt.total > 0) {
+          armTag = "CAD loading (" + cadSt.loaded + "/" + cadSt.total + ")…";
+        } else {
+          armTag = "CAD loading…";
+        }
+      }
       const resTag = (heightfield && heightfield.meshes && heightfield.meshes.length)
         ? (" (" + (heightfield.meshes[0].step * 1000).toFixed(1) + "mm GL)")
         : "";
@@ -1717,8 +1789,16 @@
       },
       setArmStyle: function (style) {
         armStyle = style === "urdf" ? "urdf" : "cad";
-        if (armStyle === "cad" && cadRenderer && cadRenderer.getStatus().state === "idle") {
-          cadRenderer.load();
+        if (armStyle === "cad" && cadRenderer) {
+          if (cadRenderer.getStatus().state === "idle") {
+            cadRenderer.load();
+          }
+          if (typeof cadRenderer.loadArm === "function") {
+            const secArms = collectSecondaryArms();
+            if (secArms.length && cadRenderer.getArmStatus("so101").state === "idle") {
+              cadRenderer.loadArm("so101");
+            }
+          }
         }
       },
       setHeightfield: function (doc) {
