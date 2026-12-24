@@ -66,6 +66,15 @@ MAX_ARM_MEAN_VEL_RAD_S = 0.45
 START_PARK_SAG_MAX_RAD = 0.15
 START_GRIPPER_MARGIN_RAD = 0.30
 
+# Canonical folded resting pose for SO-101: strictly inside stock URDF LIMITS
+# (just above the unpowered shoulder_lift mechanical rest stop at -1.81 rad),
+# with horizontal wrist_roll (-pi/2) so jaw motion never presses into the table.
+HOME_Q6 = (0.0, -1.74, 1.67, 1.35, -1.5708, 0.0)
+# High-clearance retract-lift transit pose (j2..j5) used before folding home
+# from an outstretched working pose (lifts TCP monotonically to z ~ +0.136 m
+# without dipping toward the worktop or extending forward).
+RETURN_LIFT_Q4 = (-0.80, 1.20, -0.20, -1.5708)
+
 # Approximate per-link capsule radii (m) for offline fallback inter-arm clearance
 SO101_LINK_RADII = (0.045, 0.038, 0.032, 0.030, 0.028, 0.032)
 
@@ -325,35 +334,13 @@ def _append_segment(waypoints: list[dict], q_from: np.ndarray, q_to: np.ndarray,
         })
 
 
-def plan_so101_trajectory(
-    start_q6,
-    targets: list[dict],
-    *,
-    hz: int = 50,
-    approach_m: float = 0.04,
-    move_s: float = 1.5,
-    hold_s: float = 0.4,
-    gripper_mode: str = "none",
-    no_return: bool = True,
-    min_z: float = 0.01,
-    approach_dir: str = "auto",
-    wrist_roll_rad: float | None = None,
-    start_delay_s: float = 0.0,
-    gripper_s: float = GRIPPER_STROKE_S,
-    pitch_down_deg: float = 0.0,
-):
-    """Plan a `rebot-joint-trajectory` JSON for SO-101 visiting `targets` (`[{tip: [x,y,z]}]`)."""
-    if (
-        isinstance(gripper_s, bool)
-        or not math.isfinite(float(gripper_s))
-        or not (0.2 <= float(gripper_s) <= 15.0)
-    ):
-        raise ValueError(f"SO-101 gripper_s ({gripper_s!r}) must be finite in [0.2, 15.0] s")
+def _validate_start_q6(start_q6: Iterable[float]) -> tuple[np.ndarray, list[list[float]]]:
+    """Validate SO-101 start pose (allowing bounded mechanical park sag) and return `(q6, limits)`."""
     q_cur = np.asarray(start_q6, dtype=float)
     if q_cur.shape == (5,):
         q_cur = np.append(q_cur, GRIPPER["motor6_open"])
     if q_cur.shape != (6,):
-        raise ValueError(f"SO-101 start pose must have 5 or 6 angles, got {len(start_q6)}")
+        raise ValueError(f"SO-101 start pose must have 5 or 6 angles, got {len(q_cur)}")
     if not np.all(np.isfinite(q_cur)):
         raise ValueError("SO-101 start pose contains non-finite joint angles")
 
@@ -373,6 +360,156 @@ def plan_so101_trajectory(
             limits_list[j][0] = val
         elif val > hi:
             limits_list[j][1] = val
+    return q_cur, limits_list
+
+
+def _append_return_home(
+    waypoints: list[dict],
+    q_cur: np.ndarray,
+    q_target: Iterable[float],
+    move_s: float,
+    gripper_s: float,
+    hz: int,
+) -> np.ndarray:
+    """Append a collision-aware lift -> fold -> gripper-settle return-home sequence.
+
+    - Clamps the arm & gripper target strictly inside stock URDF LIMITS so returning
+      to a sagged unpowered start pose never drives servos into mechanical stops.
+    - When outstretched (shoulder_lift > -1.0 rad and >0.35 rad from target), lifts
+      monotonically to a high-clearance transit pose (`RETURN_LIFT_Q4`) first so the
+      jaws never drag across tabletop objects.
+    - Keeps gripper state unchanged while arm joints move, then settles motor 6 at
+      `gripper_s` pacing once safely parked.
+    """
+    q_raw = np.asarray(list(q_target), dtype=float)
+    if q_raw.shape == (5,):
+        q_raw = np.append(q_raw, float(HOME_Q6[5]))
+    if q_raw.shape != (6,) or not np.all(np.isfinite(q_raw)):
+        raise ValueError("SO-101 return home target must be 5 or 6 finite joint angles")
+
+    q_goal = q_raw.copy()
+    q_goal[:5] = np.clip(q_goal[:5], LIMITS[:, 0], LIMITS[:, 1])
+    q_goal[5] = float(np.clip(q_goal[5], GRIPPER["lower"], GRIPPER["upper"]))
+
+    q_now = q_cur.copy()
+    arm_delta = float(np.max(np.abs(q_goal[:5] - q_now[:5])))
+    if arm_delta > 1e-3:
+        if float(q_now[1]) > -1.0 and arm_delta > 0.35:
+            q_lift = np.array(
+                [float(np.clip(q_now[0], LIMITS[0, 0], LIMITS[0, 1])), *RETURN_LIFT_Q4, float(q_now[5])],
+                dtype=float,
+            )
+            lift_delta = float(np.max(np.abs(q_lift[:5] - q_now[:5])))
+            if lift_delta > 1e-3:
+                lift_s = max(0.6, float(move_s) * 0.7, lift_delta / MAX_ARM_MEAN_VEL_RAD_S)
+                _append_segment(waypoints, q_now, q_lift, lift_s, hz)
+                q_now = q_lift
+
+        q_arm = np.append(q_goal[:5], float(q_now[5]))
+        fold_delta = float(np.max(np.abs(q_arm[:5] - q_now[:5])))
+        if fold_delta > 1e-3:
+            ret_s = max(float(move_s), fold_delta / MAX_ARM_MEAN_VEL_RAD_S)
+            _append_segment(waypoints, q_now, q_arm, ret_s, hz)
+            q_now = q_arm
+
+    grip_delta = abs(float(q_goal[5]) - float(q_now[5]))
+    if grip_delta > 1e-3:
+        g_dur = max(0.5, float(gripper_s) * (grip_delta / 1.5))
+        _append_segment(waypoints, q_now, q_goal, g_dur, hz)
+        q_now = q_goal.copy()
+    return q_now
+
+
+def plan_so101_home(
+    start_q6: Iterable[float],
+    *,
+    home_q6: Iterable[float] = HOME_Q6,
+    hz: int = 50,
+    move_s: float = 1.5,
+    gripper_s: float = GRIPPER_STROKE_S,
+    start_delay_s: float = 0.0,
+) -> dict:
+    """Plan a safe lift-then-fold return-to-home trajectory for SO-101 from any start pose."""
+    if (
+        isinstance(gripper_s, bool)
+        or not isinstance(gripper_s, (int, float))
+        or not math.isfinite(float(gripper_s))
+        or not (0.2 <= float(gripper_s) <= 15.0)
+    ):
+        raise ValueError(f"SO-101 gripper_s ({gripper_s!r}) must be finite in [0.2, 15.0] s")
+    q_cur, limits_list = _validate_start_q6(start_q6)
+    q_home = np.asarray(list(home_q6), dtype=float)
+    if q_home.shape == (5,):
+        q_home = np.append(q_home, float(HOME_Q6[5]))
+    if q_home.shape != (6,) or not np.all(np.isfinite(q_home)):
+        raise ValueError(f"SO-101 home pose must have 5 or 6 finite angles, got {home_q6!r}")
+    for j in range(5):
+        lo, hi = float(LIMITS[j, 0]), float(LIMITS[j, 1])
+        if q_home[j] < lo - 1e-6 or q_home[j] > hi + 1e-6:
+            raise ValueError(
+                f"SO-101 home pose motor {j + 1} ({q_home[j]:.4f} rad) outside URDF [{lo:.3f}, {hi:.3f}]"
+            )
+    if q_home[5] < GRIPPER["lower"] - 1e-6 or q_home[5] > GRIPPER["upper"] + 1e-6:
+        raise ValueError(
+            f"SO-101 home gripper ({q_home[5]:.4f} rad) outside [{GRIPPER['lower']:.3f}, {GRIPPER['upper']:.3f}]"
+        )
+
+    q_start = q_cur.copy()
+    waypoints: list[dict] = [{"t": 0.0, "q": [round(float(v), 6) for v in q_cur]}]
+    q_cur = _append_return_home(waypoints, q_cur, q_home, move_s, gripper_s, hz)
+    if len(waypoints) < 2:
+        _append_segment(waypoints, q_cur, q_cur, 0.2, hz)
+
+    start_tcp = forward(q_start[:5])[:3, 3].tolist()
+    end_tcp = forward(q_cur[:5])[:3, 3].tolist()
+    duration_s = waypoints[-1]["t"]
+    traj = {
+        "format": "rebot-joint-trajectory",
+        "arm_kind": "so101",
+        "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "ids": [1, 2, 3, 4, 5, 6],
+        "control_hz": int(hz),
+        "limits": limits_list,
+        "start_tcp": [round(v, 5) for v in start_tcp],
+        "end_tcp": [round(v, 5) for v in end_tcp],
+        "worst_ik_residual_m": 0.0,
+        "duration_s": round(duration_s, 4),
+        "hold_windows": [],
+        "waypoints": waypoints,
+    }
+    if start_delay_s > 0.0:
+        traj = prepend_dwell(traj, float(start_delay_s))
+    return traj
+
+
+def plan_so101_trajectory(
+    start_q6,
+    targets: list[dict],
+    *,
+    hz: int = 50,
+    approach_m: float = 0.04,
+    move_s: float = 1.5,
+    hold_s: float = 0.4,
+    gripper_mode: str = "none",
+    no_return: bool = False,
+    return_home_q: Iterable[float] | None = None,
+    min_z: float = 0.01,
+    approach_dir: str = "auto",
+    wrist_roll_rad: float | None = None,
+    start_delay_s: float = 0.0,
+    gripper_s: float = GRIPPER_STROKE_S,
+    pitch_down_deg: float = 0.0,
+):
+    """Plan a `rebot-joint-trajectory` JSON for SO-101 visiting `targets` (`[{tip: [x,y,z]}]`)."""
+    if not targets:
+        raise ValueError("SO-101 plan requires at least one target")
+    if (
+        isinstance(gripper_s, bool)
+        or not math.isfinite(float(gripper_s))
+        or not (0.2 <= float(gripper_s) <= 15.0)
+    ):
+        raise ValueError(f"SO-101 gripper_s ({gripper_s!r}) must be finite in [0.2, 15.0] s")
+    q_cur, limits_list = _validate_start_q6(start_q6)
 
     waypoints: list[dict] = [{"t": 0.0, "q": [round(float(v), 6) for v in q_cur]}]
     hold_windows: list[dict] = []
@@ -592,11 +729,8 @@ def plan_so101_trajectory(
             hold_windows.append({"marker": idx, "t_start": t_in, "t_end": waypoints[-1]["t"]})
 
     if not no_return:
-        ret_s = max(
-            float(move_s),
-            float(np.max(np.abs(q_start[:5] - q_cur[:5])) / MAX_ARM_MEAN_VEL_RAD_S),
-        )
-        _append_segment(waypoints, q_cur, q_start, ret_s, hz)
+        q_ret_target = q_start if return_home_q is None else return_home_q
+        q_cur = _append_return_home(waypoints, q_cur, q_ret_target, move_s, gripper_s, hz)
 
     start_tcp = forward(q_start[:5])[:3, 3].tolist()
     end_tcp = forward(q_cur[:5])[:3, 3].tolist()

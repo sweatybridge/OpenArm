@@ -761,6 +761,94 @@ class TestDualArmOrchestration(unittest.TestCase):
             })
         self.assertEqual(ctx_bad.exception.status, 400)
 
+    def test_so101_return_home_planner_and_http_route(self):
+        # 1. plan_so101_home from outstretched hover lifts clear before folding,
+        # ends strictly inside stock URDF limits at HOME_Q6, and closes gripper last.
+        q_out = [0.603, 0.911, 1.304, -1.772, -1.569, 1.493]
+        traj = so101_ik.plan_so101_home(q_out)
+        wps = traj["waypoints"]
+        self.assertGreater(len(wps), 100)
+        q_end = np.asarray(wps[-1]["q"], dtype=float)
+        np.testing.assert_allclose(q_end, so101_ik.HOME_Q6, atol=1e-4)
+
+        # Verify monotonic lift above +0.10 m without dipping below start Z - 2 mm.
+        z0 = float(so101_ik.forward(q_out[:5])[:3, 3][2])
+        zs = [float(so101_ik.forward(w["q"][:5])[:3, 3][2]) for w in wps[::5]]
+        self.assertGreater(max(zs), 0.10)
+        self.assertGreaterEqual(min(zs), min(z0, float(so101_ik.forward(so101_ik.HOME_Q6[:5])[:3, 3][2])) - 0.002)
+
+        # Gripper stays open while arm moves, then closes over >= 2.0 s after arm arrives at home.
+        grip_starts = [i for i in range(1, len(wps)) if abs(wps[i]["q"][5] - wps[i - 1]["q"][5]) > 1e-4]
+        self.assertTrue(grip_starts)
+        first_g = grip_starts[0]
+        np.testing.assert_allclose(wps[first_g - 1]["q"][:5], so101_ik.HOME_Q6[:5], atol=1e-3)
+        grip_dur = wps[-1]["t"] - wps[first_g - 1]["t"]
+        self.assertGreaterEqual(grip_dur, 2.0)
+
+        # 2. Returning from sagged park pose clamps return target inside stock LIMITS
+        # (never driving shoulder_lift back past -1.745 into the mechanical stop).
+        q_sagged = [0.127, -1.812, 1.677, 1.359, -1.566, 0.02]
+        tip = so101_ik.forward([0.2, -0.4, 0.6, 0.5, 0.0])[:3, 3].tolist()
+        t_ret = so101_ik.plan_so101_trajectory(q_sagged, [{"tip": tip, "action": "hover"}])
+        q_ret_end = np.asarray(t_ret["waypoints"][-1]["q"][:5], dtype=float)
+        self.assertTrue(np.all(q_ret_end >= so101_ik.LIMITS[:, 0] - 1e-6))
+        self.assertTrue(np.all(q_ret_end <= so101_ik.LIMITS[:, 1] + 1e-6))
+
+        # 3. Already-home start pose does not needlessly unfold high.
+        t_already = so101_ik.plan_so101_home(so101_ik.HOME_Q6)
+        self.assertLess(t_already["duration_s"], 1.0)
+
+        # 4. Out-of-bounds custom home_q6 fails closed.
+        with self.assertRaises(ValueError):
+            so101_ik.plan_so101_home(so101_ik.HOME_Q6, home_q6=[0.0, -2.5, 0.0, 0.0, 0.0, 0.0])
+
+        # 5. planner_server.home_arm_request: dry_run, execute, REBOT_EXECUTE=0 -> 403, and parry3d 422.
+        self.so101_state.q = list(q_out)
+        dry = planner_server.home_arm_request({"arm": "so101", "dry_run": True})
+        self.assertTrue(dry["ok"])
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(dry["summary"]["action"], "home")
+
+        ran = planner_server.home_arm_request({
+            "arm": "so101",
+            "fast": True,
+            "partner_static_q": {
+                "arm": "b601",
+                "q": [0.0, 0.4, 0.6, -0.3, 0.0, 0.0, 4.9],
+                "min_clearance_m": 0.015,
+            },
+        })
+        self.assertTrue(ran["ok"])
+        self.assertTrue(ran["executed"])
+        self.assertTrue(ran["inter_arm"]["safe"])
+
+        # Colliding static partner -> fail closed 422.
+        with self.assertRaises(planner_server.GatewayError) as ctx_col:
+            planner_server.home_arm_request({
+                "arm": "so101",
+                "dry_run": True,
+                "partner_static_q": {
+                    "arm": "b601",
+                    "q": [0.0, 0.4, 0.6, -0.3, 0.0, 0.0, 4.9],
+                    "min_clearance_m": 0.015,
+                    "base_poses": {
+                        "b601": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        "so101": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    },
+                },
+            })
+        self.assertEqual(ctx_col.exception.status, 422)
+
+        # Disabled execution -> fail closed 403.
+        saved_exec = planner_server.EXECUTE
+        try:
+            planner_server.EXECUTE = False
+            with self.assertRaises(planner_server.GatewayError) as ctx_403:
+                planner_server.home_arm_request({"arm": "so101"})
+            self.assertEqual(ctx_403.exception.status, 403)
+        finally:
+            planner_server.EXECUTE = saved_exec
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

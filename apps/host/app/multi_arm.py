@@ -314,6 +314,7 @@ def plan_so101_request(body: dict, spec: ArmSpec, pose_override=None) -> tuple[d
         raw_delay = opts.get("start_delay_s", 0.0)
     start_delay_s = float(raw_delay or 0.0)
 
+    raw_home = opts.get("home_q") if opts.get("home_q") is not None else opts.get("return_home_q")
     traj = so101_ik.plan_so101_trajectory(
         q,
         local_targets,
@@ -322,7 +323,8 @@ def plan_so101_request(body: dict, spec: ArmSpec, pose_override=None) -> tuple[d
         move_s=float(opts.get("move_s", 1.5)),
         hold_s=float(opts.get("hold_s", 0.4)),
         gripper_mode=gripper,
-        no_return=bool(opts.get("no_return", True)),
+        no_return=bool(opts.get("no_return", False)),
+        return_home_q=raw_home,
         min_z=float(opts.get("min_z", 0.01)),
         approach_dir=str(opts.get("approach_dir") or "auto"),
         wrist_roll_rad=wrist_roll_rad,
@@ -346,6 +348,45 @@ def plan_so101_request(body: dict, spec: ArmSpec, pose_override=None) -> tuple[d
         "waypoints": len(traj["waypoints"]),
         "duration_s": traj["duration_s"],
         "worst_ik_m": traj["worst_ik_residual_m"],
+        "peak_tau": 0.0,
+    }
+    return traj, summary
+
+
+def plan_so101_home_request(body: dict, spec: ArmSpec, pose_override=None) -> tuple[dict, dict]:
+    """Plan a safe lift-then-fold return-to-home trajectory for SO-101."""
+    pose = pose_override or body.get("pose")
+    if pose is None:
+        pose = dump_arm_pose(spec)
+    q = pose["q"] if isinstance(pose, dict) else pose
+    opts = body.get("options") if isinstance(body.get("options"), dict) else {}
+    home_q = body.get("home_q")
+    if home_q is None:
+        home_q = opts.get("home_q", so101_ik.HOME_Q6)
+    raw_delay = body.get("start_delay_s")
+    if raw_delay is None:
+        raw_delay = opts.get("start_delay_s", 0.0)
+    traj = so101_ik.plan_so101_home(
+        q,
+        home_q6=home_q,
+        hz=int(opts.get("hz", 50)),
+        move_s=float(opts.get("move_s", 1.5)),
+        gripper_s=(
+            so101_ik.GRIPPER_STROKE_S
+            if opts.get("gripper_s") is None
+            else float(opts["gripper_s"])
+        ),
+        start_delay_s=float(raw_delay or 0.0),
+    )
+    traj["arm_id"] = spec.arm_id
+    summary = {
+        "arm": spec.arm_id,
+        "arm_kind": "so101",
+        "action": "home",
+        "target_q": [round(float(v), 5) for v in traj["waypoints"][-1]["q"]],
+        "waypoints": len(traj["waypoints"]),
+        "duration_s": traj["duration_s"],
+        "worst_ik_m": 0.0,
         "peak_tau": 0.0,
     }
     return traj, summary

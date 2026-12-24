@@ -5936,6 +5936,23 @@ async def _replay_group_spec(
     }
 
 
+async def handle_home(request: web.Request) -> web.Response:
+    """`POST /home` -- safely lift and fold SO-101 back to its resting home pose."""
+    app = request.app
+    body = {}
+    try:
+        raw = await request.text()
+        if raw.strip():
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                body = parsed
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
+    sid = request.headers.get("X-Rebot-Session", "")
+    status, payload = await planner_call(app, "/home", body, timeout=120, sid=sid)
+    return web.json_response(payload, status=status)
+
+
 async def handle_stop(request: web.Request) -> web.Response:
     """Abort any active library task runner AND forward `/stop` to planner/edge."""
     app = request.app
@@ -6758,6 +6775,7 @@ def build_app(args) -> web.Application:
     app.router.add_post("/execute", handle_execute)
     app.router.add_post("/execute_group", handle_execute_group)
     app.router.add_post("/check_inter_arm", handle_check_inter_arm)
+    app.router.add_post("/home", handle_home)
     app.router.add_post("/stop", handle_stop)
     app.router.add_get("/library/skills", handle_library_skills_list)
     app.router.add_post("/library/skills", handle_library_skill_create)

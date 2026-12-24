@@ -1114,6 +1114,55 @@ def move_one(body):
     return answer
 
 
+def home_arm_request(body):
+    """Plan (and optionally execute) a safe lift-then-fold return-home move for SO-101."""
+    arm_id = str(body.get("arm") or "so101").strip().lower()
+    spec = get_arm_spec(arm_id)
+    if spec.kind != "so101":
+        raise GatewayError(
+            "POST /home is currently implemented for SO-101 arms (B601 returns home automatically at end of /play)",
+            400,
+        )
+    started = time.time()
+    try:
+        payload, summary = multi_arm.plan_so101_home_request(body, spec)
+    except (ValueError, RuntimeError) as error:
+        raise GatewayError(str(error), 422) from error
+    inter_arm = _check_partner_static_clearance(body, spec.arm_id, payload)
+    plan_id = new_id()
+    summary["compute_s"] = round(time.time() - started, 3)
+    location, size = _save_plan_payload(plan_id, spec.arm_id, payload, summary)
+
+    if body.get("dry_run") or body.get("plan_only"):
+        resp = {
+            "ok": True,
+            "id": plan_id,
+            "arm": spec.arm_id,
+            "dry_run": True,
+            "path": location,
+            "bytes": size,
+            "summary": summary,
+            "execute": EXECUTE,
+        }
+        if inter_arm is not None:
+            resp["inter_arm"] = inter_arm
+        return resp
+
+    if not EXECUTE:
+        raise GatewayError("execution is disabled on this host (REBOT_EXECUTE=1 to allow it)", 403)
+    exec_body = {"id": plan_id}
+    if body.get("fast"):
+        exec_body["fast"] = True
+    if body.get("speed") is not None:
+        exec_body["speed"] = body["speed"]
+    answer = execute_one(exec_body)
+    answer["arm"] = spec.arm_id
+    answer["summary"] = summary
+    if inter_arm is not None:
+        answer["inter_arm"] = inter_arm
+    return answer
+
+
 def stop_playback(body=None):
     """Interrupt in-progress edge playback (one arm, or arm='all' to stop every configured arm)."""
     arm = str((body or {}).get("arm") or "").strip()
@@ -1626,6 +1675,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, check_inter_arm_request(self._body()))
             elif path == "/stop":
                 self._send(200, stop_playback(self._body()))
+            elif path == "/home":
+                self._send(200, home_arm_request(self._body()))
             elif path == "/move":
                 self._send(200, move_one(self._body()))
             elif path == "/fk":
