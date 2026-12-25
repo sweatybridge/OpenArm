@@ -635,6 +635,32 @@ class TestBatchValidationHardening(unittest.TestCase):
         parsed = vlm_boundary.strict_json_loads(self.mod.dump_strict_json(motion))
         self.assertEqual(parsed["measurable_step_count"], 0)
 
+    def test_analyze_motion_skips_startup_breakaway_and_reports_diagnostics(self):
+        # 1.0 s smooth trajectory (51 samples @ 50 Hz) with a large stiction
+        # breakaway impulse at t=0.04 s that must be excluded from steady-state
+        # acc_meas_max / jerk_meas_max, plus per-joint vel and rx_t diagnostics.
+        samples = []
+        for i in range(51):
+            t = i * 0.02
+            q0 = 0.2 * t
+            meas0 = q0 + (0.04 if i == 2 else 0.0)  # breakaway spike at t=0.04s
+            rx_jitter = 0.002 if (i % 2 == 1) else 0.0
+            samples.append({
+                "t": t,
+                "cmd": [q0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.9],
+                "meas": [meas0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.9],
+                "vel": [0.25 if i == 10 else 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "rx_t": [t + rx_jitter] * 7,
+            })
+        motion = self.mod.analyze_motion({"samples": samples})
+        self.assertEqual(motion.get("startup_skip_s"), 0.20)
+        self.assertGreaterEqual(motion["acc_meas_max_t"], 0.20)
+        self.assertGreaterEqual(motion["jerk_meas_max_t"], 0.20)
+        self.assertLess(motion["acc_meas_max_rads2"], 1.0)
+        self.assertLess(motion["jerk_meas_max_rads3"], 10.0)
+        self.assertAlmostEqual(motion["vel_hw_max_rads"], 0.25, places=3)
+        self.assertAlmostEqual(motion["rx_dt_jitter_max_ms"], 2.0, places=2)
+
     def test_batch_gate_three_state_outcomes(self):
         # Smooth 50 Hz trajectory -> ok + accepted
         smooth_samples = [

@@ -529,6 +529,11 @@ def inspect_frame(R0, p0):
     print("\npick the axis that points at the table as --tool-axis, then replan")
 
 
+INNER_HORIZONTAL_WARN_RADIUS_M = sweep.INNER_HORIZONTAL_WARN_RADIUS_M
+INNER_HORIZONTAL_WARN_PITCH_DEG = sweep.INNER_HORIZONTAL_WARN_PITCH_DEG
+_inner_horizontal_pitch_warning = sweep.inner_horizontal_pitch_warning
+
+
 def _ik_refusal_advice(ik_to_fn, n_arm, tip_point, tip_offset_m, R0, requested_axis,
                        requested_yaw, approach, min_z, max_z, max_reach,
                        seed, fallback_seed, worst):
@@ -1023,6 +1028,9 @@ def plan(dump, target, options: Options, log: Callable[[str], None] = print):
         "max_step_rad": stats["max_step_rad"],
         "unparked": unparked,
     }
+    pitch_warn = _inner_horizontal_pitch_warning("target", radius, report_entry, report_pitch)
+    if pitch_warn:
+        summary["warnings"] = [pitch_warn]
     return payload, summary
 
 
@@ -1727,6 +1735,7 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
         extra=extra,
     )
     stats = traj.validate(payload)
+    radii = [float(np.linalg.norm(point[:2])) for point in points]
     summary = {
         "markers": len(points),
         "targets": [[float(v) for v in point] for point in points],
@@ -1735,7 +1744,7 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
         "via_counts": [len(marker_vias) for marker_vias in vias],
         "via_points": total_vias,
         "via_q_ik": via_q_ik,
-        "radii": [float(np.linalg.norm(point[:2])) for point in points],
+        "radii": radii,
         "hover_m": float(options.hover_m),
         "hovers_m": [float(value) for value in hovers],
         "tap_heights_m": [target.get("tap_height_m") for target in targets],
@@ -1752,6 +1761,13 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
         "max_step_rad": stats["max_step_rad"],
         "unparked": unparked,
     }
+    plan_warnings = []
+    for idx, (r, p_deg) in enumerate(zip(radii, pitch_degrees), start=1):
+        w = _inner_horizontal_pitch_warning("target %d" % idx, r, effective_entry, p_deg)
+        if w:
+            plan_warnings.append(w)
+    if plan_warnings:
+        summary["warnings"] = plan_warnings
     return payload, summary
 
 

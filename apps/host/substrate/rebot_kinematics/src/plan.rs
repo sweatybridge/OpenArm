@@ -702,8 +702,30 @@ fn park_sag_taper(q: &[f64]) -> f64 {
     }
     let u2 = ((q[1] - PARK_J2_LO_RAD) / (PARK_J2_HI_RAD - PARK_J2_LO_RAD)).clamp(0.0, 1.0);
     let u3 = ((q[2] - PARK_J3_LO_RAD) / (PARK_J3_HI_RAD - PARK_J3_LO_RAD)).clamp(0.0, 1.0);
-    let u = u2.max(u3);
-    u * u * u * (10.0 - 15.0 * u + 6.0 * u * u)
+    let s2 = u2 * u2 * u2 * (10.0 - 15.0 * u2 + 6.0 * u2 * u2);
+    let s3 = u3 * u3 * u3 * (10.0 - 15.0 * u3 + 6.0 * u3 * u3);
+    1.0 - (1.0 - s2) * (1.0 - s3)
+}
+
+const INNER_HORIZONTAL_WARN_RADIUS_M: f64 = 0.43;
+const INNER_HORIZONTAL_WARN_PITCH_DEG: f64 = 25.0;
+
+fn inner_horizontal_pitch_warning(
+    label: &str,
+    radius_m: f64,
+    entry: &str,
+    pitch_deg: f64,
+) -> Option<String> {
+    if entry == "front"
+        && radius_m < INNER_HORIZONTAL_WARN_RADIUS_M
+        && pitch_deg >= INNER_HORIZONTAL_WARN_PITCH_DEG
+    {
+        Some(format!(
+            "{label}: horizontal entry at r={radius_m:.2} m fell back to {pitch_deg:.0} deg pitch (inner workspace < {INNER_HORIZONTAL_WARN_RADIUS_M:.2} m); prefer entry=\"vertical\" (top-down) for level grasps at inner radii"
+        ))
+    } else {
+        None
+    }
 }
 
 fn soft_clamp_sag(q: &[f64], cmd: &[f64; 6], limits: &[[f64; 2]; 6]) -> [f64; 6] {
@@ -2194,7 +2216,7 @@ fn rebot_plan(
         &cfg,
     );
 
-    let summary = json!({
+    let mut summary = json!({
         "start_tcp": arr3(&p_start),
         "unpark_tcp": if unparked { arr3(&p0) } else { Value::Null },
         "target": arr3(&tip_point),
@@ -2216,6 +2238,9 @@ fn rebot_plan(
         "max_step_rad": stats["max_step_rad"],
         "unparked": unparked,
     });
+    if let Some(w) = inner_horizontal_pitch_warning("target", radius, report_entry, report_pitch) {
+        summary["warnings"] = json!([w]);
+    }
     pgrx::JsonB(json!({ "payload": payload, "summary": summary }))
 }
 
@@ -2993,7 +3018,18 @@ fn rebot_plan_sequence(
     } else {
         Value::Null
     };
-    let summary = json!({
+    let radii: Vec<f64> = points
+        .iter()
+        .map(|p| (p.x * p.x + p.y * p.y).sqrt())
+        .collect();
+    let mut plan_warnings: Vec<String> = Vec::new();
+    for (idx, (&r, &p_deg)) in radii.iter().zip(pitch_degrees.iter()).enumerate() {
+        let label = format!("target {}", idx + 1);
+        if let Some(w) = inner_horizontal_pitch_warning(&label, r, effective_entry, p_deg) {
+            plan_warnings.push(w);
+        }
+    }
+    let mut summary = json!({
         "markers": points.len(),
         "targets": points.iter().map(arr3).collect::<Vec<_>>(),
         "flange_points": flange_points.iter().map(arr3).collect::<Vec<_>>(),
@@ -3001,7 +3037,7 @@ fn rebot_plan_sequence(
         "via_counts": vias.iter().map(|v| v.len()).collect::<Vec<_>>(),
         "via_points": total_vias,
         "via_q_ik": via_q_ik.iter().map(|qs| qs.iter().map(|q| q.to_vec()).collect::<Vec<_>>()).collect::<Vec<_>>(),
-        "radii": points.iter().map(|p| (p.x * p.x + p.y * p.y).sqrt()).collect::<Vec<_>>(),
+        "radii": radii,
         "hover_m": opt_hover,
         "hovers_m": hovers,
         "tap_heights_m": tarr.iter().map(|t| t.get("tap_height_m").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>(),
@@ -3016,6 +3052,9 @@ fn rebot_plan_sequence(
         "max_step_rad": stats["max_step_rad"],
         "unparked": unparked,
     });
+    if !plan_warnings.is_empty() {
+        summary["warnings"] = json!(plan_warnings);
+    }
     pgrx::JsonB(json!({ "payload": payload, "summary": summary }))
 }
 

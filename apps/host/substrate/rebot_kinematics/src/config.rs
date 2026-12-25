@@ -359,7 +359,7 @@ impl Config {
             vertical_sag_scale: motion
                 .get("vertical_sag_scale")
                 .map(|v| nonneg(f(v, "motion.vertical_sag_scale"), "motion.vertical_sag_scale"))
-                .unwrap_or(0.20),
+                .unwrap_or(0.50),
             limit_tol: nonneg(mf("limit_tol"), "motion.limit_tol"),
             max_joint_step: pos(mf("max_joint_step"), "motion.max_joint_step"),
             ramp_s: nonneg(mf("ramp_s"), "motion.ramp_s"),

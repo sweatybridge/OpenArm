@@ -437,8 +437,27 @@ def park_sag_taper(q) -> float:
         return 1.0
     u2 = max(0.0, min(1.0, (float(q[1]) - PARK_J2_LO_RAD) / (PARK_J2_HI_RAD - PARK_J2_LO_RAD)))
     u3 = max(0.0, min(1.0, (float(q[2]) - PARK_J3_LO_RAD) / (PARK_J3_HI_RAD - PARK_J3_LO_RAD)))
-    u = max(u2, u3)
-    return float(u * u * u * (10.0 - 15.0 * u + 6.0 * u * u))
+    s2 = u2 * u2 * u2 * (10.0 - 15.0 * u2 + 6.0 * u2 * u2)
+    s3 = u3 * u3 * u3 * (10.0 - 15.0 * u3 + 6.0 * u3 * u3)
+    return float(1.0 - (1.0 - s2) * (1.0 - s3))
+
+
+INNER_HORIZONTAL_WARN_RADIUS_M = 0.43
+INNER_HORIZONTAL_WARN_PITCH_DEG = 25.0
+
+
+def inner_horizontal_pitch_warning(label: str, radius_m: float, entry: str, pitch_deg: float):
+    """Non-blocking advice when inner-workspace horizontal entry falls back to steep pitch."""
+    if (entry == "front"
+            and float(radius_m) < INNER_HORIZONTAL_WARN_RADIUS_M
+            and float(pitch_deg) >= INNER_HORIZONTAL_WARN_PITCH_DEG):
+        return (
+            "%s: horizontal entry at r=%.2f m fell back to %.0f deg pitch "
+            "(inner workspace < %.2f m); prefer entry=\"vertical\" (top-down) "
+            "for level grasps at inner radii"
+            % (label, float(radius_m), float(pitch_deg), INNER_HORIZONTAL_WARN_RADIUS_M)
+        )
+    return None
 
 
 def is_parked_hold(q) -> bool:

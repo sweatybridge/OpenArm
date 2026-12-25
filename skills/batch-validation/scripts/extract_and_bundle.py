@@ -174,12 +174,52 @@ def analyze_motion(tel_doc: dict | None, t_offset: float = 0.0) -> dict:
     if v_meas_max is not None:
         out["vel_meas_max_rads"] = round(v_meas_max, 3)
 
-    i_am = _safe_nanargmax(a_meas_norm)
+    v_hw = _mat("vel")
+    if v_hw is not None:
+        v_hw_max = _safe_nanstat(np.max, np.linalg.norm(v_hw[:, :n_arm], axis=1))
+        if v_hw_max is not None:
+            out["vel_hw_max_rads"] = round(v_hw_max, 3)
+
+    rx_mat = _mat("rx_t")
+    if rx_mat is not None:
+        drx = np.diff(rx_mat[:, :n_arm], axis=0)
+    else:
+        rx_t = np.array([
+            float(s["rx_t"]) if isinstance(s.get("rx_t"), (int, float)) and not isinstance(s.get("rx_t"), bool) else np.nan
+            for s in samples
+        ], dtype=float)
+        drx = np.diff(rx_t)
+    drx_valid = drx[np.isfinite(drx) & (drx > 1e-4)]
+    if len(drx_valid) and len(dt_valid):
+        nom_dt = float(np.median(dt_valid))
+        out["rx_dt_jitter_max_ms"] = round(float(np.max(np.abs(drx_valid - nom_dt)) * 1000.0), 2)
+
+    # Skip the initial servo-enable / stiction breakaway transient (< 0.20 s) when
+    # scoring steady-state measured acceleration and jerk on full-length trajectories.
+    startup_skip_s = 0.20
+    a_meas_eval = a_meas_norm
+    j_meas_eval = j_meas_norm
+    t_finite = t[np.isfinite(t)]
+    if len(t_finite) >= 2 and float(t_finite[-1] - t_finite[0]) >= 0.40:
+        t0 = float(t_finite[0])
+        a_mask = np.isfinite(t[1:-1]) & ((t[1:-1] - t0) >= startup_skip_s)
+        j_mask = np.isfinite(t[2:-1]) & ((t[2:-1] - t0) >= startup_skip_s)
+        masked_any = False
+        if np.any(np.isfinite(a_meas_norm) & a_mask):
+            a_meas_eval = np.where(a_mask, a_meas_norm, np.nan)
+            masked_any = True
+        if np.any(np.isfinite(j_meas_norm) & j_mask):
+            j_meas_eval = np.where(j_mask, j_meas_norm, np.nan)
+            masked_any = True
+        if masked_any:
+            out["startup_skip_s"] = startup_skip_s
+
+    i_am = _safe_nanargmax(a_meas_eval)
     if i_am is not None:
-        a_p95 = _safe_nanstat(np.percentile, a_meas_norm, 95)
+        a_p95 = _safe_nanstat(np.percentile, a_meas_eval, 95)
         if a_p95 is not None:
             out["acc_meas_p95_rads2"] = round(a_p95, 2)
-        out["acc_meas_max_rads2"] = round(float(a_meas_norm[i_am]), 2)
+        out["acc_meas_max_rads2"] = round(float(a_meas_eval[i_am]), 2)
         if math.isfinite(float(t[i_am + 1])):
             out["acc_meas_max_t"] = round(float(t[i_am + 1]), 2)
             out["acc_meas_max_vid_t"] = round(float(t[i_am + 1] + t_offset), 2)
@@ -200,15 +240,15 @@ def analyze_motion(tel_doc: dict | None, t_offset: float = 0.0) -> dict:
             round(float(v), 0) if math.isfinite(float(v)) else None for v in j_cmd[i_jc]
         ]
 
-    i_jm = _safe_nanargmax(j_meas_norm)
+    i_jm = _safe_nanargmax(j_meas_eval)
     if i_jm is not None:
-        jm_rms = _safe_nanstat(lambda a: float(np.sqrt(np.mean(a ** 2))), j_meas_norm)
-        jm_p95 = _safe_nanstat(np.percentile, j_meas_norm, 95)
+        jm_rms = _safe_nanstat(lambda a: float(np.sqrt(np.mean(a ** 2))), j_meas_eval)
+        jm_p95 = _safe_nanstat(np.percentile, j_meas_eval, 95)
         if jm_rms is not None:
             out["jerk_meas_rms_rads3"] = round(jm_rms, 1)
         if jm_p95 is not None:
             out["jerk_meas_p95_rads3"] = round(jm_p95, 1)
-        out["jerk_meas_max_rads3"] = round(float(j_meas_norm[i_jm]), 1)
+        out["jerk_meas_max_rads3"] = round(float(j_meas_eval[i_jm]), 1)
         if math.isfinite(float(t[i_jm + 2])):
             out["jerk_meas_max_t"] = round(float(t[i_jm + 2]), 2)
             out["jerk_meas_max_vid_t"] = round(float(t[i_jm + 2] + t_offset), 2)

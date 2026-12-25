@@ -4988,6 +4988,26 @@ def test_sag_map(workdir: Path):
         check("park_sag_taper is 0 at parked HOME and ~1 once unparked at j3=8 deg",
               sweep.park_sag_taper(sweep.HOME) == 0.0
               and sweep.park_sag_taper([0.0, 0.0, math.radians(8.0), 0.0, 0.0, 0.0]) > 0.99)
+        # Issue #17 P1/P2/P3 regressions: vertical_sag_scale=0.50, strictly C2
+        # park_sag_taper across u2==u3 crossover, and inner-radius horizontal pitch advice.
+        check("vertical_sag_scale default is 0.50 (Issue #17 P1)",
+              abs(sweep.VERTICAL_SAG_SCALE - 0.50) < 1e-9
+              and abs(b601_ik.MOTION["vertical_sag_scale"] - 0.50) < 1e-9)
+        _taper_w = np.array([
+            sweep.park_sag_taper([0.0, float(j2), float(j3), 0.0, 0.0, 0.0])
+            for j2, j3 in zip(np.linspace(0.02, 0.14, 100), np.linspace(0.18, 0.05, 100))
+        ])
+        _taper_j3 = float(np.max(np.abs(np.diff(_taper_w, 3))) / (0.02 ** 3))
+        check("park_sag_taper is C2 smooth across u2==u3 crossover (no V-kink bump)",
+              _taper_j3 < 50.0, f"max |d3w/dt3|={_taper_j3:.1f}")
+        _w_hit = sweep.inner_horizontal_pitch_warning("target 1", 0.38, "front", 30.0)
+        check("inner-radius horizontal 30-deg pitch fallback emits vertical-entry warning",
+              _w_hit is not None and 'entry="vertical"' in _w_hit and "r=0.38 m" in _w_hit,
+              str(_w_hit))
+        check("inner-radius warning stays silent for vertical entry, outer radius, or level pitch",
+              sweep.inner_horizontal_pitch_warning("target 1", 0.38, "vertical", 30.0) is None
+              and sweep.inner_horizontal_pitch_warning("target 1", 0.48, "front", 30.0) is None
+              and sweep.inner_horizontal_pitch_warning("target 1", 0.38, "front", 0.0) is None)
         park_doc = {"samples": [
             {"t": k * 0.1, "cmd": [0.0, 0.0, 0.028, 0.0, 0.0, 0.0, 4.9],
              "meas": [0.0, 0.0, 0.014, 0.0, 0.0, 0.0, 4.9]} for k in range(15)
@@ -6139,6 +6159,22 @@ def test_oracle_detect(workdir: Path):
           and v_knocked_off.get("place_arrived") is False
           and v_knocked_off.get("reason") == "object_missing_at_place",
           str(v_knocked_off))
+    # Issue #17 P0: short transfer (105 px, comparable to shift_r=95 px) must mask
+    # place_uv during pick-departure verification so the placed object does not
+    # trigger a false empty-grasp, while a genuine 30 px nudge still fails.
+    short_placed = table.copy()
+    cv2.circle(short_placed, (425, 240), 38, (30, 30, 220), -1)
+    cv2.circle(short_placed, (415, 232), 9, (250, 250, 250), -1)
+    v_short_ok = ov.verify_grasp(pre_g, short_placed, (320, 240), place_uv=(425, 240))
+    check("verify_grasp confirms short 105 px transfer without self-matching placed object",
+          v_short_ok["grasped"] is True and v_short_ok.get("place_arrived") is True,
+          str(v_short_ok))
+    short_nudged = table.copy()
+    cv2.circle(short_nudged, (350, 240), 38, (30, 30, 220), -1)
+    cv2.circle(short_nudged, (340, 232), 9, (250, 250, 250), -1)
+    v_short_nudge = ov.verify_grasp(pre_g, short_nudged, (320, 240), place_uv=(425, 240))
+    check("verify_grasp still catches 30 px nudge toward nearby place_uv as grasped=False",
+          v_short_nudge["grasped"] is False, str(v_short_nudge))
 
 
 def test_uniform_rescale(workdir: Path, geometry):
