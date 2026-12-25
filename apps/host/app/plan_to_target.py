@@ -360,6 +360,11 @@ TWIST_MIN_STEP_DEG = 15.0
 TWIST_MAX_STEP_DEG = 180.0
 TWIST_MIN_LIFT_MM = -20.0
 TWIST_MAX_LIFT_MM = 40.0
+TWIST_DEFAULT_REWIND_LIFT_MM = 30.0
+TWIST_MAX_REWIND_LIFT_MM = 80.0
+TWIST_MIN_OPEN_WIDTH_MM = 10.0
+TWIST_MAX_OPEN_WIDTH_MM = 120.0
+TWIST_MAX_PROBE_LIFT_MM = 35.0
 
 
 def resolve_twist_params(target_meta, index_1based):
@@ -398,6 +403,39 @@ def resolve_twist_params(target_meta, index_1based):
             raise PlanError("marker %d: twist_lift_mm must be in [%.0f, %.0f] mm, got %r"
                             % (index_1based, TWIST_MIN_LIFT_MM, TWIST_MAX_LIFT_MM, raw_lift))
 
+    raw_rlift = meta.get("twist_rewind_lift_mm")
+    if raw_rlift is None:
+        rewind_lift_mm = TWIST_DEFAULT_REWIND_LIFT_MM
+    else:
+        if isinstance(raw_rlift, bool) or not isinstance(raw_rlift, (int, float)):
+            raise PlanError("marker %d: twist_rewind_lift_mm must be a finite number" % index_1based)
+        rewind_lift_mm = float(raw_rlift)
+        if not math.isfinite(rewind_lift_mm) or not (0.0 <= rewind_lift_mm <= TWIST_MAX_REWIND_LIFT_MM):
+            raise PlanError("marker %d: twist_rewind_lift_mm must be in [0, %.0f] mm, got %r"
+                            % (index_1based, TWIST_MAX_REWIND_LIFT_MM, raw_rlift))
+
+    raw_ow = meta.get("twist_open_width_mm")
+    if raw_ow is None:
+        open_width_mm = None
+    else:
+        if isinstance(raw_ow, bool) or not isinstance(raw_ow, (int, float)):
+            raise PlanError("marker %d: twist_open_width_mm must be a finite number" % index_1based)
+        open_width_mm = float(raw_ow)
+        if not math.isfinite(open_width_mm) or not (TWIST_MIN_OPEN_WIDTH_MM <= open_width_mm <= TWIST_MAX_OPEN_WIDTH_MM):
+            raise PlanError("marker %d: twist_open_width_mm must be in [%.0f, %.0f] mm, got %r"
+                            % (index_1based, TWIST_MIN_OPEN_WIDTH_MM, TWIST_MAX_OPEN_WIDTH_MM, raw_ow))
+
+    raw_plift = meta.get("twist_probe_lift_mm")
+    if raw_plift is None:
+        probe_lift_mm = 0.0
+    else:
+        if isinstance(raw_plift, bool) or not isinstance(raw_plift, (int, float)):
+            raise PlanError("marker %d: twist_probe_lift_mm must be a finite number" % index_1based)
+        probe_lift_mm = float(raw_plift)
+        if not math.isfinite(probe_lift_mm) or not (0.0 <= probe_lift_mm <= TWIST_MAX_PROBE_LIFT_MM):
+            raise PlanError("marker %d: twist_probe_lift_mm must be in [0, %.0f] mm, got %r"
+                            % (index_1based, TWIST_MAX_PROBE_LIFT_MM, raw_plift))
+
     raw_rel = meta.get("twist_release")
     if raw_rel is None:
         release = True
@@ -412,6 +450,9 @@ def resolve_twist_params(target_meta, index_1based):
         "twist_deg": twist_deg,
         "twist_step_deg": step_deg,
         "twist_lift_mm": lift_mm,
+        "twist_rewind_lift_mm": rewind_lift_mm,
+        "twist_open_width_mm": open_width_mm,
+        "twist_probe_lift_mm": probe_lift_mm,
         "twist_release": release,
         "n_turns": n_turns,
         "step_rad": step_rad,
@@ -1335,6 +1376,19 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
         needs_stage = use_above or use_front
         retract_above = use_above
         twist_cfg = resolve_twist_params(target_meta, index) if action == "twist" else None
+        if twist_cfg is not None:
+            twist_open_q = close_angle_for_width(
+                twist_cfg["twist_open_width_mm"],
+                MOTOR7_OPEN,
+                "marker %d twist_open_width_mm" % index,
+            )
+            if twist_open_q <= marker_close + 0.15:
+                raise PlanError(
+                    "marker %d: twist_open_width_mm (%.3f rad) must be wider than close target (%.3f rad)"
+                    % (index, twist_open_q, marker_close)
+                )
+        else:
+            twist_open_q = MOTOR7_OPEN
         stage_place_opt = None
         stage_label = ""
         if use_above:
@@ -1481,14 +1535,17 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
                 gripper_leg(marker_close, max(0.8, options.hold_s))
                 gripper = marker_close
                 hold(0.25, gripper)
-        elif action in ("grasp", "twist") and abs(MOTOR7_OPEN - gripper) > 1e-6:
+        elif action in ("grasp", "twist"):
             # Ensure open jaws at the stage point before sliding/descending in
-            # (e.g., if the previous marker was a closed-gripper press).
-            if MOTOR7_OPEN > gripper + 1e-6:
-                open_starts.append(float(state["t"]))
-            gripper_leg(MOTOR7_OPEN, max(0.8, options.hold_s))
-            gripper = MOTOR7_OPEN
-            hold(0.25, gripper)
+            # (e.g., if the previous marker was a closed-gripper press, or narrow
+            # to twist_open_width_mm before descending beside a partner arm).
+            stage_open_q = twist_open_q if action == "twist" else MOTOR7_OPEN
+            if abs(stage_open_q - gripper) > 1e-6:
+                if stage_open_q > gripper + 1e-6:
+                    open_starts.append(float(state["t"]))
+                gripper_leg(stage_open_q, max(0.8, options.hold_s))
+                gripper = stage_open_q
+                hold(0.25, gripper)
         if needs_stage:
             current_q = np.array(waypoints[-1]["q"][:n_arm], dtype=float)
             if not sweep.path_safe(current_q, target[:n_arm]):
@@ -1543,30 +1600,100 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
                     "twist %d.%d" % (index, k + 1), gripper)
                 hold(0.25, gripper)
                 if k + 1 < n_turns:
-                    if abs(MOTOR7_OPEN - gripper) > 1e-6:
-                        if MOTOR7_OPEN > gripper + 1e-6:
+                    if abs(twist_open_q - gripper) > 1e-6:
+                        if twist_open_q > gripper + 1e-6:
                             open_starts.append(float(state["t"]))
-                        gripper_leg(MOTOR7_OPEN, max(0.8, options.hold_s))
-                        gripper = MOTOR7_OPEN
+                        gripper_leg(twist_open_q, max(0.8, options.hold_s))
+                        gripper = twist_open_q
                     hold(0.25, gripper)
                     q_rewind = q_turn_end.copy()
                     q_rewind[5] = twist_j6_start
-                    if not sweep.pose_safe(q_rewind) or not sweep.path_safe(q_turn_end, q_rewind):
-                        raise PlanError("marker %d twist rewind %d/%d violates worktop clearance"
-                                        % (index, k + 1, n_turns))
-                    seed = joint_leg(
-                        q_turn_end,
-                        {joint: q_rewind[joint] - q_turn_end[joint] for joint in range(n_arm)},
-                        sweep.seconds_for(q_turn_end, q_rewind),
-                        "rewind %d.%d" % (index, k + 1), gripper)
+                    rewind_lift_mm = twist_cfg["twist_rewind_lift_mm"]
+                    if rewind_lift_mm > 1e-6:
+                        z_curr = float(point[2]) + lift_m * (float(k + 1) / float(n_turns))
+                        z_lift = z_curr + rewind_lift_mm * 0.001
+                        if z_lift < options.min_z - 1e-4 or z_lift > options.max_z + 1e-4:
+                            raise PlanError(
+                                "marker %d twist rewind lift %d/%d z=%.3f m is outside [%.3f, %.3f] m"
+                                % (index, k + 1, n_turns, z_lift, options.min_z, options.max_z))
+                        lift_place = np.array([float(point[0]), float(point[1]),
+                                               z_lift + float(tip_offsets[index - 1])], dtype=float)
+                        q_lift_sol = _try_ik_pair(
+                            lift_place, chosen_R,
+                            pad_q_for_model(model, q_turn_end, n_arm),
+                            start_seed,
+                            "twist rewind lift %d.%d" % (index, k + 1),
+                        )
+                        q_lift_end = np.array(q_lift_sol[:n_arm], dtype=float)
+                        q_lift_end[5] = twist_j6_end
+                        q_lift_start = q_lift_end.copy()
+                        q_lift_start[5] = twist_j6_start
+                        if (not sweep.pose_safe(q_lift_end)
+                                or not sweep.pose_safe(q_lift_start)
+                                or not sweep.pose_safe(q_rewind)
+                                or not sweep.path_safe(q_turn_end, q_lift_end)
+                                or not sweep.path_safe(q_lift_end, q_lift_start)
+                                or not sweep.path_safe(q_lift_start, q_rewind)):
+                            raise PlanError("marker %d lifted twist rewind %d/%d violates worktop clearance"
+                                            % (index, k + 1, n_turns))
+                        seed = joint_leg(
+                            q_turn_end,
+                            {joint: q_lift_end[joint] - q_turn_end[joint] for joint in range(n_arm)},
+                            sweep.seconds_for(q_turn_end, q_lift_end),
+                            "rewind_lift %d.%d" % (index, k + 1), gripper)
+                        seed = joint_leg(
+                            q_lift_end,
+                            {joint: q_lift_start[joint] - q_lift_end[joint] for joint in range(n_arm)},
+                            sweep.seconds_for(q_lift_end, q_lift_start),
+                            "rewind %d.%d" % (index, k + 1), gripper)
+                        seed = joint_leg(
+                            q_lift_start,
+                            {joint: q_rewind[joint] - q_lift_start[joint] for joint in range(n_arm)},
+                            sweep.seconds_for(q_lift_start, q_rewind),
+                            "rewind_descend %d.%d" % (index, k + 1), gripper)
+                    else:
+                        if not sweep.pose_safe(q_rewind) or not sweep.path_safe(q_turn_end, q_rewind):
+                            raise PlanError("marker %d twist rewind %d/%d violates worktop clearance"
+                                            % (index, k + 1, n_turns))
+                        seed = joint_leg(
+                            q_turn_end,
+                            {joint: q_rewind[joint] - q_turn_end[joint] for joint in range(n_arm)},
+                            sweep.seconds_for(q_turn_end, q_rewind),
+                            "rewind %d.%d" % (index, k + 1), gripper)
                     q_turn_start = q_rewind
-                elif twist_cfg["twist_release"]:
-                    if abs(MOTOR7_OPEN - gripper) > 1e-6:
-                        if MOTOR7_OPEN > gripper + 1e-6:
-                            open_starts.append(float(state["t"]))
-                        gripper_leg(MOTOR7_OPEN, max(0.8, options.hold_s))
-                        gripper = MOTOR7_OPEN
-                    hold(0.25, gripper)
+                else:
+                    probe_lift_mm = twist_cfg["twist_probe_lift_mm"]
+                    if probe_lift_mm > 1e-6:
+                        z_probe = float(point[2]) + lift_m + probe_lift_mm * 0.001
+                        if z_probe < options.min_z - 1e-4 or z_probe > options.max_z + 1e-4:
+                            raise PlanError(
+                                "marker %d twist probe lift z=%.3f m is outside [%.3f, %.3f] m"
+                                % (index, z_probe, options.min_z, options.max_z))
+                        probe_place = np.array([float(point[0]), float(point[1]),
+                                                z_probe + float(tip_offsets[index - 1])], dtype=float)
+                        q_probe_sol = _try_ik_pair(
+                            probe_place, chosen_R,
+                            pad_q_for_model(model, q_turn_end, n_arm),
+                            start_seed,
+                            "twist probe %d" % index,
+                        )
+                        q_probe = np.array(q_probe_sol[:n_arm], dtype=float)
+                        q_probe[5] = twist_j6_end
+                        if not sweep.pose_safe(q_probe) or not sweep.path_safe(q_turn_end, q_probe):
+                            raise PlanError("marker %d twist probe lift violates worktop clearance" % index)
+                        seed = joint_leg(
+                            q_turn_end,
+                            {joint: q_probe[joint] - q_turn_end[joint] for joint in range(n_arm)},
+                            max(0.8, sweep.seconds_for(q_turn_end, q_probe)),
+                            "probe_lift %d" % index, gripper)
+                        hold(0.40, gripper)
+                    if twist_cfg["twist_release"]:
+                        if abs(twist_open_q - gripper) > 1e-6:
+                            if twist_open_q > gripper + 1e-6:
+                                open_starts.append(float(state["t"]))
+                            gripper_leg(twist_open_q, max(0.8, options.hold_s))
+                            gripper = twist_open_q
+                        hold(0.25, gripper)
         else:
             hold(0.25, gripper)
             if action == "grasp":
@@ -1589,9 +1716,10 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
         if retract_above:
             current_q = np.array(waypoints[-1]["q"][:n_arm], dtype=float)
             if action == "twist":
-                if twist_cfg["twist_lift_mm"] > 1e-6:
+                end_lift_m = (twist_cfg["twist_lift_mm"] + twist_cfg["twist_probe_lift_mm"]) * 0.001
+                if end_lift_m > max(1e-6, options.approach - 0.02):
                     end_pt = np.array([float(point[0]), float(point[1]),
-                                       float(point[2]) + twist_cfg["twist_lift_mm"] * 0.001], dtype=float)
+                                       float(point[2]) + end_lift_m], dtype=float)
                     ret_stage = stage_above(end_pt, options.approach, options.max_z)
                     ret_place = ret_stage + np.array([0.0, 0.0, tip_offsets[index - 1]])
                     ret_sol = _try_ik_pair(ret_place, chosen_R,

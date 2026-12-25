@@ -69,6 +69,7 @@ import multi_arm  # noqa: E402
 import so101_ik  # noqa: E402
 import sweep  # noqa: E402
 import traj  # noqa: E402
+import uncap_probe  # noqa: E402
 
 _planner_mod = None
 
@@ -610,6 +611,27 @@ def compact_targets(body):
             if not (-20.0 <= float(raw_tl) <= 40.0):
                 raise GatewayError("target %d 'twist_lift_mm' must be in [-20, 40] mm" % index)
             target["twist_lift_mm"] = float(raw_tl)
+        if item.get("twist_rewind_lift_mm") is not None:
+            raw_rl = item["twist_rewind_lift_mm"]
+            if isinstance(raw_rl, bool) or not isinstance(raw_rl, (int, float)) or not math.isfinite(float(raw_rl)):
+                raise GatewayError("target %d 'twist_rewind_lift_mm' must be a finite number in mm" % index)
+            if not (0.0 <= float(raw_rl) <= 80.0):
+                raise GatewayError("target %d 'twist_rewind_lift_mm' must be in [0, 80] mm" % index)
+            target["twist_rewind_lift_mm"] = float(raw_rl)
+        if item.get("twist_open_width_mm") is not None:
+            raw_ow = item["twist_open_width_mm"]
+            if isinstance(raw_ow, bool) or not isinstance(raw_ow, (int, float)) or not math.isfinite(float(raw_ow)):
+                raise GatewayError("target %d 'twist_open_width_mm' must be a finite number in mm" % index)
+            if not (10.0 <= float(raw_ow) <= 120.0):
+                raise GatewayError("target %d 'twist_open_width_mm' must be in [10, 120] mm" % index)
+            target["twist_open_width_mm"] = float(raw_ow)
+        if item.get("twist_probe_lift_mm") is not None:
+            raw_pl = item["twist_probe_lift_mm"]
+            if isinstance(raw_pl, bool) or not isinstance(raw_pl, (int, float)) or not math.isfinite(float(raw_pl)):
+                raise GatewayError("target %d 'twist_probe_lift_mm' must be a finite number in mm" % index)
+            if not (0.0 <= float(raw_pl) <= 35.0):
+                raise GatewayError("target %d 'twist_probe_lift_mm' must be in [0, 35] mm" % index)
+            target["twist_probe_lift_mm"] = float(raw_pl)
         if item.get("twist_release") is not None:
             if not isinstance(item["twist_release"], bool):
                 raise GatewayError("target %d 'twist_release' must be a boolean" % index)
@@ -1598,6 +1620,25 @@ def execute_group_request(body):
     return result
 
 
+def uncap_probe_request(body):
+    """Run closed-loop incremental twist + gentle lift-probe uncapping calibration."""
+    reg = get_arm_registry()
+    read_partner = (lambda: dump_pose(arm="so101")) if "so101" in reg else None
+    try:
+        return uncap_probe.run_uncap_probe(
+            body,
+            plan_fn=plan_targets,
+            load_traj_fn=_load_plan_payload,
+            execute_fn=execute_one,
+            read_partner_pose_fn=read_partner,
+            execute_enabled=EXECUTE,
+        )
+    except ValueError as error:
+        raise GatewayError(str(error), 400) from error
+    except PermissionError as error:
+        raise GatewayError(str(error), 403) from error
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "rebot-arm-gateway/1"
 
@@ -1708,6 +1749,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, execute_one(self._body()))
             elif path == "/execute_group":
                 self._send(200, execute_group_request(self._body()))
+            elif path == "/uncap_probe":
+                self._send(200, uncap_probe_request(self._body()))
             elif path == "/check_inter_arm":
                 self._send(200, check_inter_arm_request(self._body()))
             elif path == "/stop":

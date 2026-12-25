@@ -874,6 +874,280 @@ class TestDualArmOrchestration(unittest.TestCase):
                 planner_server._b601_play_query({"gripper_max_torque": bad})
             self.assertEqual(ctx.exception.status, 400, f"expected 400 for {bad!r}")
 
+    def test_twist_rewind_lift_open_width_and_probe_lift_planning(self):
+        # Validate compact_targets fail-closed rules for the new twist fields.
+        for bad_target in (
+            {"tip": [0.35, 0.0, 0.14], "action": "twist", "twist_rewind_lift_mm": -5.0},
+            {"tip": [0.35, 0.0, 0.14], "action": "twist", "twist_rewind_lift_mm": 95.0},
+            {"tip": [0.35, 0.0, 0.14], "action": "twist", "twist_open_width_mm": 5.0},
+            {"tip": [0.35, 0.0, 0.14], "action": "twist", "twist_probe_lift_mm": 45.0},
+        ):
+            with self.assertRaises(planner_server.GatewayError) as ctx:
+                planner_server.compact_targets({"targets": [bad_target], "gripper": "alternate"})
+            self.assertEqual(ctx.exception.status, 400)
+
+        try:
+            import plan_to_target as ptt
+        except ImportError:
+            self.skipTest("pinocchio/plan_to_target not installed in this container")
+
+        import b601_ik
+        import uncap_probe
+
+        pose = {"ids": [1, 2, 3, 4, 5, 6, 7], "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.9]}
+        opts = ptt.Options(tool_axis="x+", approach=0.06, tip_m=0.165, hold_s=0.4)
+        tip = [0.40, 0.0, 0.06]
+
+        # 1. Multi-turn twist (270 deg in 150 deg steps -> 2 turns) with compact open width (55 mm)
+        #    and lifted rewind (30 mm): jaw stays <= 55 mm during work, and j6 rewind occurs >= 25 mm
+        #    above the cap height!
+        traj_doc, _summary = ptt.plan_sequence(
+            pose,
+            [{
+                "format": "rebot-target",
+                "version": 1,
+                "point": tip,
+                "point_frame": "tip",
+                "action": "twist",
+                "close_width_mm": 20.0,
+                "twist_deg": 270.0,
+                "twist_step_deg": 150.0,
+                "twist_open_width_mm": 55.0,
+                "twist_rewind_lift_mm": 30.0,
+                "twist_release": True,
+            }],
+            opts,
+        )
+        wps = traj_doc["waypoints"]
+        qs = np.array([wp["q"] for wp in wps], dtype=float)
+        open_55_rad = ptt.MOTOR7_CLOSED + 55.0 * ptt.GRIPPER_RAD_PER_MM
+        # After descending near the cap (within 50 mm XY and < +45 mm Z of cap), jaws never exceed 55 mm.
+        ee_pts = np.array([b601_ik.forward(q[:6])[:3, 3] for q in qs], dtype=float)
+        tip_zs = ee_pts[:, 2] - opts.tip_m
+        xy_dist = np.hypot(ee_pts[:, 0] - tip[0], ee_pts[:, 1] - tip[1])
+        near_cap = (xy_dist < 0.05) & (tip_zs < (tip[2] + 0.045))
+        self.assertTrue(np.any(near_cap))
+        self.assertLessEqual(float(np.max(qs[near_cap, 6])), open_55_rad + 0.02)
+
+        # Locate the j6 rewind leg (negative dq6 while jaws are open between the two positive strokes).
+        dq6 = np.diff(qs[:, 5])
+        rewind_idx = np.flatnonzero((dq6 < -0.01) & (qs[:-1, 6] > (ptt.MOTOR7_CLOSED + 30.0 * ptt.GRIPPER_RAD_PER_MM)))
+        self.assertGreater(rewind_idx.size, 3, "expected a multi-turn j6 rewind segment")
+        min_rewind_z = float(np.min(tip_zs[rewind_idx]))
+        self.assertGreaterEqual(
+            min_rewind_z - tip[2],
+            0.024,
+            f"expected lifted rewind >= 24 mm above cap, got {(min_rewind_z - tip[2]) * 1000:.1f} mm",
+        )
+
+        # 2. Single-turn twist with twist_probe_lift_mm=12.0 produces valid closed-jaw probe windows.
+        probe_doc, _ = ptt.plan_sequence(
+            pose,
+            [{
+                "format": "rebot-target",
+                "version": 1,
+                "point": tip,
+                "point_frame": "tip",
+                "action": "twist",
+                "close_width_mm": 20.0,
+                "twist_deg": 90.0,
+                "twist_step_deg": 90.0,
+                "twist_open_width_mm": 55.0,
+                "twist_probe_lift_mm": 12.0,
+                "twist_release": True,
+            }],
+            opts,
+        )
+        win = uncap_probe.extract_twist_probe_windows(probe_doc)
+        self.assertGreaterEqual(win["probe_lift_mm"], 10.0)
+        self.assertLess(win["twist"][1], win["probe_lift"][0])
+        self.assertLessEqual(win["probe_hold"][0], win["probe_hold"][1])
+
+        # 3. twist_open_width_mm narrower than close_width_mm fails closed.
+        with self.assertRaises(ptt.PlanError):
+            ptt.plan_sequence(
+                pose,
+                [{
+                    "format": "rebot-target",
+                    "version": 1,
+                    "point": tip,
+                    "point_frame": "tip",
+                    "action": "twist",
+                    "close_width_mm": 40.0,
+                    "twist_deg": 90.0,
+                    "twist_open_width_mm": 35.0,
+                }],
+                opts,
+            )
+
+    def test_uncap_probe_closed_loop_detection_and_safety_gates(self):
+        import b601_ik
+        import uncap_probe
+
+        # Build a synthetic single-stroke twist + 12 mm closed-jaw probe trajectory (no Pinocchio needed).
+        # Compute two poses that differ by +12 mm in tip z using b601_ik.
+        q_base = np.array([0.0, 0.70, 1.35, -0.48, 0.0, -0.785], dtype=float)
+        # Small shoulder/elbow adjustment producing ~+15 mm vertical rise at tool tip.
+        q_lift = q_base.copy()
+        q_lift[1] -= 0.045
+        q_lift[2] -= 0.020
+        q_lift[3] += 0.065
+        q_lift[5] = 0.785
+        dz_mm = (float(b601_ik.forward(q_lift)[2, 3]) - float(b601_ik.forward(q_base)[2, 3])) * 1000.0
+        self.assertGreater(dz_mm, 5.0, f"synthetic lift too small: {dz_mm:.1f} mm")
+
+        q_tw_end = q_base.copy()
+        q_tw_end[5] = 0.785
+        tau_nom = [0.0, 4.0, 3.0, 1.0, 0.2, 0.0, 0.0]
+
+        def make_traj():
+            wps = []
+            # t=0.0..0.5: open at cap
+            for i in range(6):
+                wps.append({"t": round(0.1 * i, 3), "q": list(q_base) + [2.25], "tau": tau_nom})
+            # t=0.6..1.0: closed settle (pre-twist baseline)
+            for i in range(5):
+                wps.append({"t": round(0.6 + 0.1 * i, 3), "q": list(q_base) + [0.80], "tau": tau_nom})
+            # t=1.1..2.0: twist j6 from -0.785 -> +0.785
+            for i in range(1, 11):
+                q = q_base.copy()
+                q[5] = -0.785 + (1.57 * i / 10.0)
+                wps.append({"t": round(1.0 + 0.1 * i, 3), "q": list(q) + [0.80], "tau": tau_nom})
+            # t=2.1..2.8: closed-jaw probe lift to q_lift
+            for i in range(1, 9):
+                q = q_tw_end + (q_lift - q_tw_end) * (i / 8.0)
+                wps.append({"t": round(2.0 + 0.1 * i, 3), "q": list(q) + [0.80], "tau": tau_nom})
+            # t=2.9..3.3: stationary lifted probe hold (still closed!)
+            for i in range(1, 6):
+                wps.append({"t": round(2.8 + 0.1 * i, 3), "q": list(q_lift) + [0.80], "tau": tau_nom})
+            # t=3.4..3.8: open jaws to 55 mm
+            for i in range(1, 6):
+                wps.append({"t": round(3.3 + 0.1 * i, 3), "q": list(q_lift) + [2.25], "tau": tau_nom})
+            return {"format": "rebot-joint-trajectory", "ids": [1, 2, 3, 4, 5, 6, 7], "waypoints": wps}
+
+        traj_doc = make_traj()
+        win = uncap_probe.extract_twist_probe_windows(traj_doc)
+        self.assertGreater(win["probe_lift_mm"], 5.0)
+
+        def synth_telemetry(mode: str) -> dict:
+            samples = []
+            for wp in traj_doc["waypoints"]:
+                t = wp["t"]
+                cmd = list(wp["q"])
+                meas = list(cmd)
+                # Static +0.6 Nm gravity-model offset on j2 (should cancel against pre-twist baseline!).
+                tau = [0.0, 4.6, 3.0, 1.0, 0.2, 0.0, 0.0]
+                in_tw = win["twist"][0] <= t <= win["twist"][1]
+                in_lift = win["probe_lift"][0] <= t <= win["probe_lift"][1]
+                in_hold = win["probe_hold"][0] <= t <= win["probe_hold"][1]
+                if cmd[6] < 1.5:
+                    meas[6] = 1.15  # cap held at 28 mm
+                    tau[6] = -1.85  # closing torque holding cap
+                if in_tw:
+                    tau[5] = 0.45 if mode == "resisted" else (0.20 if mode == "slip" else 0.05)
+                if mode == "resisted" and (in_lift or in_hold):
+                    tau[1] += 2.40  # strong upward pull resistance on j2
+                    meas[1] += 0.09
+                elif mode == "slip" and (in_lift or in_hold):
+                    meas[6] = 0.04  # jaws slipped off cap and closed onto empty air!
+                    tau[6] = -0.05
+                samples.append({"t": t, "cmd": cmd, "meas": meas, "tau": tau})
+            return {"samples": samples, "grasp_slips": []}
+
+        # 1. Fail-closed when execute_enabled=False and dry_run=False.
+        with self.assertRaises(PermissionError):
+            uncap_probe.run_uncap_probe(
+                {"tip": [0.36, 0.0, 0.14], "dry_run": False},
+                plan_fn=lambda req: {"id": "20261225T000000Z-aaaaaa"},
+                load_traj_fn=lambda pid: traj_doc,
+                execute_fn=lambda req: {"ok": True},
+                execute_enabled=False,
+            )
+
+        # 2. Dry-run plans 1 cycle, validates windows, executes 0 times.
+        exec_calls = []
+        dry = uncap_probe.run_uncap_probe(
+            {"tip": [0.36, 0.0, 0.14], "dry_run": True, "step_deg": 90.0, "max_turns": 2.0},
+            plan_fn=lambda req: {"id": "20261225T000000Z-000001"},
+            load_traj_fn=lambda pid: traj_doc,
+            execute_fn=lambda req: exec_calls.append(req) or {"ok": True},
+            execute_enabled=False,
+        )
+        self.assertTrue(dry["ok"])
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(len(exec_calls), 0)
+        self.assertEqual(dry["max_steps"], 8)
+
+        # 3. Full 3-cycle closed-loop probe:
+        #    Cycle 1: resisted -> continue; Cycle 2: jaw slip -> continue (NO false positive!);
+        #    Cycle 3: clean lift with cap held -> detached at 270 deg (0.75 turns), halts immediately!
+        plan_reqs = []
+        exec_reqs = []
+        cycle_modes = ["resisted", "slip", "detached", "detached"]
+
+        def fake_plan(req):
+            plan_reqs.append(req)
+            return {"id": f"20261225T00000{len(plan_reqs)}Z-abcdef"}
+
+        def fake_exec(req):
+            exec_reqs.append(req)
+            mode = cycle_modes[len(exec_reqs) - 1]
+            return {"ok": True, "executed": True, "stopped": False, "grasp_missed": False,
+                    "telemetry": synth_telemetry(mode)}
+
+        probe_res = uncap_probe.run_uncap_probe(
+            {
+                "tip": [0.36, 0.0, 0.14],
+                "step_deg": 90.0,
+                "max_turns": 2.0,
+                "pitch_mm_per_rev": 2.4,
+                "probe_lift_mm": 12.0,
+                "gripper_force_profile": "standard",
+                "monitor_partner": False,
+            },
+            plan_fn=fake_plan,
+            load_traj_fn=lambda pid: traj_doc,
+            execute_fn=fake_exec,
+            execute_enabled=True,
+        )
+        self.assertTrue(probe_res["ok"])
+        self.assertTrue(probe_res["detached"])
+        self.assertEqual(probe_res["cycles_completed"], 3)
+        self.assertAlmostEqual(probe_res["cumulative_deg"], 270.0, places=3)
+        self.assertAlmostEqual(probe_res["uncap_turns"], 0.75, places=3)
+        self.assertEqual(probe_res["cycles"][0]["verdict"], "still_threaded_resistance")
+        self.assertEqual(probe_res["cycles"][1]["verdict"], "still_threaded_jaw_slip")
+        self.assertEqual(probe_res["cycles"][2]["verdict"], "detached")
+        self.assertTrue(probe_res["cycles"][2]["free_spin_tq6"])
+        # Verify axial climb lead advanced z across cycles (+0.6 mm per 90 deg at 2.4 mm/rev).
+        self.assertAlmostEqual(plan_reqs[1]["targets"][0]["tip"][2] - plan_reqs[0]["targets"][0]["tip"][2], 0.0006, places=5)
+        self.assertEqual(exec_reqs[0]["gripper_force_profile"], "standard")
+
+        # 4. SO-101 partner load spike alone prevents false-positive detachment.
+        so101_res = uncap_probe.evaluate_uncap_cycle(
+            traj_doc,
+            synth_telemetry("detached"),
+            windows=win,
+            so101_baseline_loads=[1.0, 2.0, 2.0, 1.5, 1.0, 12.0],
+            so101_probe_samples=[{"t": win["probe_hold"][0], "load_pct": [1.2, 16.5, 3.0, 2.0, 1.0, 12.0]}],
+        )
+        self.assertFalse(so101_res["detached"])
+        self.assertEqual(so101_res["verdict"], "still_threaded_resistance")
+        self.assertAlmostEqual(so101_res["so101_load_delta_pct"], 14.5, places=1)
+
+        # 5. Execution abort/stop halts the probe loop immediately.
+        abort_res = uncap_probe.run_uncap_probe(
+            {"tip": [0.36, 0.0, 0.14], "step_deg": 90.0, "max_turns": 2.0, "monitor_partner": False},
+            plan_fn=lambda req: {"id": "20261225T000001Z-111111"},
+            load_traj_fn=lambda pid: traj_doc,
+            execute_fn=lambda req: {"ok": False, "stopped": True, "error": "operator /stop"},
+            execute_enabled=True,
+        )
+        self.assertFalse(abort_res["ok"])
+        self.assertTrue(abort_res["aborted"])
+        self.assertFalse(abort_res["detached"])
+        self.assertEqual(abort_res["cycles_completed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
