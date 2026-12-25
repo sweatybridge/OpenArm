@@ -82,6 +82,22 @@ const GRIPPER_MAX_TORQUE_CEILING_NM: f64 = 6.0;
 const DEFAULT_GRIPPER_MAX_TORQUE_NM: f64 = 3.5;
 const GRIPPER_TORQUE_DEBOUNCE_TICKS: u32 = 2; // 2 consecutive ticks (~40 ms at 50 Hz)
 const GRIPPER_TORQUE_PRELOAD_MIN_RAD: f64 = 0.015;
+// Adaptive object-stiffness & deformation cap: bounds inward jaw crush travel
+// past first touch so soft/hollow/fragile objects (paper cups, thin caps, sponges)
+// latch gently even under a higher torque ceiling.
+const GRIPPER_TOUCH_TORQUE_NM: f64 = 0.50;
+const GRIPPER_SOFT_STIFFNESS_NM_PER_RAD: f64 = 12.0;
+const GRIPPER_MAX_DEFORMATION_RAD: f64 = 0.16;       // ~3.8 mm max inward crush past touch
+const GRIPPER_STIFFNESS_MIN_TRAVEL_RAD: f64 = 0.03;  // ~0.7 mm travel before estimating k_obj
+// Slip-triggered grip escalation: if a gently latched object starts slipping
+// during carry/twist, tighten latched_q in bounded steps up to gripper_max_torque.
+const GRIPPER_SLIP_ESCALATE_STEP_NM: f64 = 0.40;
+const GRIPPER_SLIP_ESCALATE_SOFT_STEP_NM: f64 = 0.25;
+const GRIPPER_SLIP_ESCALATE_MAX_STEPS: u32 = 4;
+const GRIPPER_SLIP_ESCALATE_SOFT_MAX_STEPS: u32 = 1;
+const GRIPPER_SLIP_ESCALATE_COOLDOWN_S: f64 = 0.25;
+const GRIPPER_SLIP_DIP_FRAC: f64 = 0.55;
+const GRIPPER_SLIP_INWARD_DRIFT_RAD: f64 = 0.025;    // ~0.6 mm inward slip drift
 // Motor-7 proprioceptive grasp verification (replaces camera-based mid-transit
 // guard): checks settled jaw compliance + hardware motor torque after close so
 // both soft compliant bodies and hard rigid objects pass while empty air aborts
@@ -3420,6 +3436,10 @@ struct LogGripperContact {
     torque_nm: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stiffness_nm_per_rad: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deformation_rad: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3630,6 +3650,44 @@ fn effective_contact_preload(kp: f64, max_torque_nm: f64) -> f64 {
     } else {
         base
     }
+}
+
+/// Estimate object stiffness (Nm/rad) from first-touch to current jaw state once
+/// the jaws have compressed at least `GRIPPER_STIFFNESS_MIN_TRAVEL_RAD`.
+fn estimate_object_stiffness(
+    touch: Option<(f64, f64)>,
+    measured_q: f64,
+    closing_torque_nm: f64,
+) -> (Option<f64>, Option<f64>) {
+    let Some((q_touch, tau_touch)) = touch else {
+        return (None, None);
+    };
+    let deform = (q_touch - measured_q).max(0.0);
+    if deform < GRIPPER_STIFFNESS_MIN_TRAVEL_RAD {
+        return (None, Some(deform));
+    }
+    let delta_tau = (closing_torque_nm - tau_touch).max(0.0);
+    (Some(delta_tau / deform), Some(deform))
+}
+
+/// Compute a single bounded slip-escalation tightening step for a latched grasp,
+/// strictly respecting `max_torque_nm`, soft-object crush limits, and the closed stop.
+fn next_slip_escalated_latched_q(
+    latched_q: f64,
+    measured_q: f64,
+    kp: f64,
+    max_torque_nm: f64,
+    is_soft: bool,
+) -> f64 {
+    let step_nm = if is_soft {
+        GRIPPER_SLIP_ESCALATE_SOFT_STEP_NM
+    } else {
+        GRIPPER_SLIP_ESCALATE_STEP_NM
+    };
+    let delta_q = (step_nm / kp.max(1.0)).clamp(0.005, 0.04);
+    let max_preload = effective_contact_preload(kp, max_torque_nm);
+    let floor_q = (measured_q - max_preload).max(GRASP_CLOSED_STOP_FLOOR_RAD);
+    (latched_q - delta_q).max(floor_q)
 }
 
 fn median_f64(values: &mut [f64]) -> f64 {
@@ -3948,7 +4006,14 @@ fn play_with_stop<T: Transport>(
         arm.hold_gripper_on_shutdown = false;
         let mut gripper_stall_since: Option<Instant> = None;
         let mut gripper_torque_ticks: u32 = 0;
+        let mut gripper_touch: Option<(f64, f64)> = None; // (q_touch, tau_touch_nm)
         let mut latched_gripper: Option<f64> = None;
+        let mut latched_contact_q: f64 = 0.0;
+        let mut latched_hold_torque_nm: f64 = 0.0;
+        let mut latched_soft: bool = false;
+        let mut slip_escalations: u32 = 0;
+        let mut slip_escalate_ticks: u32 = 0;
+        let mut last_escalate_at: Option<Instant> = None;
         // Motor-7 proprioceptive grasp verification state (soft + hard objects).
         let grasp_specs: Vec<GraspCheckSpec> = if args.grasp_check && gripper.is_some() {
             trajectory.raw.grasp_checks.clone()
@@ -4111,18 +4176,22 @@ fn play_with_stop<T: Transport>(
                 if let Some(mut latched_q) = latched_gripper {
                     if targets[gripper] > latched_q + GRIPPER_RELEASE_MARGIN {
                         // Trajectory is commanding the jaws to open past the latched
-                        // grasp angle: release the latch and follow normally.
+                        // grasp angle: release the latch and reset adaptive state.
                         latched_gripper = None;
                         gripper_stall_since = None;
                         gripper_torque_ticks = 0;
+                        gripper_touch = None;
+                        latched_soft = false;
+                        slip_escalations = 0;
+                        slip_escalate_ticks = 0;
+                        last_escalate_at = None;
                     } else {
-                        // If measured closing torque still exceeds the ceiling while
-                        // latched, monotonically relieve latched_q toward the safe
-                        // preload without releasing the object.
+                        // 1. Over-torque relief ALWAYS takes precedence over escalation.
                         if args.gripper_max_torque > 0.0
                             && closing_torque_nm.is_finite()
                             && closing_torque_nm > args.gripper_max_torque
                         {
+                            slip_escalate_ticks = 0;
                             gripper_torque_ticks = gripper_torque_ticks.saturating_add(1);
                             if gripper_torque_ticks >= GRIPPER_TORQUE_DEBOUNCE_TICKS {
                                 let preload = effective_contact_preload(
@@ -4133,11 +4202,73 @@ fn play_with_stop<T: Transport>(
                                 if relieved > latched_q + 1e-4 {
                                     latched_q = relieved;
                                     latched_gripper = Some(latched_q);
+                                    latched_contact_q = held[gripper];
                                 }
                                 gripper_torque_ticks = 0;
                             }
                         } else {
                             gripper_torque_ticks = 0;
+                            // 2. Slip-triggered grip escalation (bounded by T0 ceiling,
+                            // soft-object step cap, closed-stop floor, and cooldown).
+                            let max_steps = if latched_soft {
+                                GRIPPER_SLIP_ESCALATE_SOFT_MAX_STEPS
+                            } else {
+                                GRIPPER_SLIP_ESCALATE_MAX_STEPS
+                            };
+                            let cooldown_ok = last_escalate_at
+                                .map(|ts| ts.elapsed().as_secs_f64() >= GRIPPER_SLIP_ESCALATE_COOLDOWN_S)
+                                .unwrap_or(true);
+                            let has_headroom = args.gripper_max_torque > 0.0
+                                && closing_torque_nm.is_finite()
+                                && closing_torque_nm < args.gripper_max_torque * 0.80;
+                            let not_on_stop = held[gripper] > GRASP_CLOSED_STOP_FLOOR_RAD + 0.02;
+                            if slip_escalations < max_steps && cooldown_ok && has_headroom && not_on_stop {
+                                let inward_drift = latched_contact_q - held[gripper];
+                                let torque_dip = closing_torque_nm
+                                    < (latched_hold_torque_nm * GRIPPER_SLIP_DIP_FRAC)
+                                        .max(GRASP_MIN_TORQUE_NM);
+                                let slipping = (torque_dip && inward_drift >= 0.005)
+                                    || inward_drift >= GRIPPER_SLIP_INWARD_DRIFT_RAD;
+                                if slipping {
+                                    slip_escalate_ticks = slip_escalate_ticks.saturating_add(1);
+                                    if slip_escalate_ticks >= GRIPPER_TORQUE_DEBOUNCE_TICKS {
+                                        let next_q = next_slip_escalated_latched_q(
+                                            latched_q,
+                                            held[gripper],
+                                            arm.kp[gripper],
+                                            args.gripper_max_torque,
+                                            latched_soft,
+                                        );
+                                        if next_q < latched_q - 1e-4 {
+                                            latched_q = next_q;
+                                            latched_gripper = Some(latched_q);
+                                            latched_contact_q = held[gripper];
+                                            slip_escalations = slip_escalations.saturating_add(1);
+                                            last_escalate_at = Some(Instant::now());
+                                            notes.gripper_contacts.push(LogGripperContact {
+                                                t: round4(elapsed),
+                                                commanded: round4(targets[gripper]),
+                                                measured: round4(held[gripper]),
+                                                latched: round4(latched_q),
+                                                torque_nm: Some(round4(closing_torque_nm)),
+                                                reason: Some("slip_escalate".to_string()),
+                                                stiffness_nm_per_rad: None,
+                                                deformation_rad: Some(round4(inward_drift.max(0.0))),
+                                            });
+                                            println!(
+                                                "  gripper slip-escalate #{slip_escalations} at t={elapsed:.2}s: \
+                                                 drift={inward_drift:+.3} rad, tau={closing_torque_nm:+.2} Nm -> holding {:+.3}",
+                                                latched_q
+                                            );
+                                        }
+                                        slip_escalate_ticks = 0;
+                                    }
+                                } else {
+                                    slip_escalate_ticks = 0;
+                                }
+                            } else {
+                                slip_escalate_ticks = 0;
+                            }
                         }
                         targets[gripper] = latched_q;
                         if let Some(v) = waypoint.v.as_deref() {
@@ -4152,44 +4283,82 @@ fn play_with_stop<T: Transport>(
                 if latched_gripper.is_none() && args.gripper_max_torque > 0.0 {
                     let closing_for_torque =
                         targets[gripper] < held[gripper] - GRASP_TORQUE_MIN_DEFLECTION_RAD;
-                    if closing_for_torque
-                        && closing_torque_nm.is_finite()
-                        && closing_torque_nm >= args.gripper_max_torque
-                    {
-                        gripper_torque_ticks = gripper_torque_ticks.saturating_add(1);
-                        if gripper_torque_ticks >= GRIPPER_TORQUE_DEBOUNCE_TICKS {
-                            let preload = effective_contact_preload(
-                                arm.kp[gripper],
-                                args.gripper_max_torque,
-                            );
-                            let latched_q = (held[gripper] - preload).max(targets[gripper]);
-                            notes.gripper_contacts.push(LogGripperContact {
-                                t: round4(elapsed),
-                                commanded: round4(targets[gripper]),
-                                measured: round4(held[gripper]),
-                                latched: round4(latched_q),
-                                torque_nm: Some(round4(closing_torque_nm)),
-                                reason: Some("torque_limit".to_string()),
-                            });
-                            println!(
-                                "  gripper torque-limit latched at t={elapsed:.2}s: tau={closing_torque_nm:+.2} Nm \
-                                 (limit {:.2} Nm), commanded {:+.3}, measured {:+.3} -> holding {:+.3}",
-                                args.gripper_max_torque,
-                                targets[gripper],
-                                held[gripper],
-                                latched_q
-                            );
-                            latched_gripper = Some(latched_q);
-                            gripper_stall_since = None;
-                            gripper_torque_ticks = 0;
-                            targets[gripper] = latched_q;
-                            if let Some(v) = waypoint.v.as_deref() {
-                                let mut v_mod = v.to_vec();
-                                if gripper < v_mod.len() {
-                                    v_mod[gripper] = 0.0;
+                    if targets[gripper] > held[gripper] + 0.05 {
+                        gripper_touch = None;
+                    }
+                    if closing_for_torque && closing_torque_nm.is_finite() {
+                        if closing_torque_nm >= GRIPPER_TOUCH_TORQUE_NM && gripper_touch.is_none() {
+                            gripper_touch = Some((held[gripper], closing_torque_nm));
+                        }
+                        let (stiff_opt, deform_opt) = estimate_object_stiffness(
+                            gripper_touch,
+                            held[gripper],
+                            closing_torque_nm,
+                        );
+                        let deform = deform_opt.unwrap_or(0.0);
+                        let hit_torque_cap = closing_torque_nm >= args.gripper_max_torque;
+                        let hit_deform_cap = deform >= GRIPPER_MAX_DEFORMATION_RAD
+                            && closing_torque_nm >= GRIPPER_TOUCH_TORQUE_NM;
+                        if hit_torque_cap || hit_deform_cap {
+                            gripper_torque_ticks = gripper_torque_ticks.saturating_add(1);
+                            if gripper_torque_ticks >= GRIPPER_TORQUE_DEBOUNCE_TICKS {
+                                let is_soft = hit_deform_cap
+                                    || stiff_opt
+                                        .map(|k| k < GRIPPER_SOFT_STIFFNESS_NM_PER_RAD)
+                                        .unwrap_or(false);
+                                let cap_nm = if hit_deform_cap {
+                                    args.gripper_max_torque
+                                        .min(closing_torque_nm * 1.15)
+                                        .max(GRASP_MIN_TORQUE_NM + 0.15)
+                                } else {
+                                    args.gripper_max_torque
+                                };
+                                let preload = effective_contact_preload(arm.kp[gripper], cap_nm);
+                                let latched_q = (held[gripper] - preload).max(targets[gripper]);
+                                let reason = if hit_deform_cap && !hit_torque_cap {
+                                    "deformation_cap"
+                                } else {
+                                    "torque_limit"
+                                };
+                                notes.gripper_contacts.push(LogGripperContact {
+                                    t: round4(elapsed),
+                                    commanded: round4(targets[gripper]),
+                                    measured: round4(held[gripper]),
+                                    latched: round4(latched_q),
+                                    torque_nm: Some(round4(closing_torque_nm)),
+                                    reason: Some(reason.to_string()),
+                                    stiffness_nm_per_rad: stiff_opt.map(round4),
+                                    deformation_rad: deform_opt.map(round4),
+                                });
+                                println!(
+                                    "  gripper {reason} latched at t={elapsed:.2}s: tau={closing_torque_nm:+.2} Nm \
+                                     (limit {:.2} Nm, deform={deform:.3} rad), commanded {:+.3}, measured {:+.3} -> holding {:+.3}",
+                                    args.gripper_max_torque,
+                                    targets[gripper],
+                                    held[gripper],
+                                    latched_q
+                                );
+                                latched_gripper = Some(latched_q);
+                                latched_contact_q = held[gripper];
+                                latched_hold_torque_nm =
+                                    (cap_nm * 0.85).max(GRASP_MIN_TORQUE_NM);
+                                latched_soft = is_soft;
+                                slip_escalations = 0;
+                                slip_escalate_ticks = 0;
+                                last_escalate_at = Some(Instant::now());
+                                gripper_stall_since = None;
+                                gripper_torque_ticks = 0;
+                                targets[gripper] = latched_q;
+                                if let Some(v) = waypoint.v.as_deref() {
+                                    let mut v_mod = v.to_vec();
+                                    if gripper < v_mod.len() {
+                                        v_mod[gripper] = 0.0;
+                                    }
+                                    velocities_buf = Some(v_mod);
                                 }
-                                velocities_buf = Some(v_mod);
                             }
+                        } else {
+                            gripper_torque_ticks = 0;
                         }
                     } else {
                         gripper_torque_ticks = 0;
@@ -4210,6 +4379,11 @@ fn play_with_stop<T: Transport>(
                                 args.gripper_max_torque,
                             );
                             let latched_q = (held[gripper] - preload).max(targets[gripper]);
+                            let (stiff_opt, deform_opt) = estimate_object_stiffness(
+                                gripper_touch,
+                                held[gripper],
+                                closing_torque_nm,
+                            );
                             notes.gripper_contacts.push(LogGripperContact {
                                 t: round4(elapsed),
                                 commanded: round4(targets[gripper]),
@@ -4217,6 +4391,8 @@ fn play_with_stop<T: Transport>(
                                 latched: round4(latched_q),
                                 torque_nm: closing_torque_nm.is_finite().then(|| round4(closing_torque_nm)),
                                 reason: Some("stall".to_string()),
+                                stiffness_nm_per_rad: stiff_opt.map(round4),
+                                deformation_rad: deform_opt.map(round4),
                             });
                             println!(
                                 "  gripper contact latched at t={elapsed:.2}s: commanded {:+.3}, \
@@ -4224,6 +4400,18 @@ fn play_with_stop<T: Transport>(
                                 targets[gripper], held[gripper], latched_q
                             );
                             latched_gripper = Some(latched_q);
+                            latched_contact_q = held[gripper];
+                            latched_hold_torque_nm = if args.gripper_max_torque > 0.0 {
+                                (args.gripper_max_torque * 0.85).max(GRASP_MIN_TORQUE_NM)
+                            } else {
+                                closing_torque_nm.max(GRASP_MIN_TORQUE_NM)
+                            };
+                            latched_soft = stiff_opt
+                                .map(|k| k < GRIPPER_SOFT_STIFFNESS_NM_PER_RAD)
+                                .unwrap_or(false);
+                            slip_escalations = 0;
+                            slip_escalate_ticks = 0;
+                            last_escalate_at = Some(Instant::now());
                             gripper_stall_since = None;
                             gripper_torque_ticks = 0;
                             targets[gripper] = latched_q;
@@ -6996,6 +7184,12 @@ mod tests {
         contact_torque_kp: RefCell<Option<(u8, f64)>>,
         /// Optional scripted torque overrides popped per MIT send for a motor.
         torque_script: RefCell<Vec<(u8, f64)>>,
+        /// Optional compliant/soft object model: `(motor_id, touch_at_rad, k_obj_nm_per_rad, kp_motor)`.
+        /// Equilibrium under MIT spring: `actual = (kp*cmd + k_obj*touch_at) / (kp + k_obj)`.
+        soft_object: RefCell<Option<(u8, f64, f64, f64)>>,
+        /// Optional simulated slip during carry: `(motor_id, after_motor_frames, new_blocked_at)`.
+        slip_after: RefCell<Option<(u8, usize, f64)>>,
+        motor_send_counts: RefCell<BTreeMap<u8, usize>>,
         measured_torques: RefCell<BTreeMap<u8, f64>>,
     }
 
@@ -7023,6 +7217,9 @@ mod tests {
                 send_times: RefCell::new(Vec::new()),
                 contact_torque_kp: RefCell::new(None),
                 torque_script: RefCell::new(Vec::new()),
+                soft_object: RefCell::new(None),
+                slip_after: RefCell::new(None),
+                motor_send_counts: RefCell::new(BTreeMap::new()),
                 measured_torques: RefCell::new(BTreeMap::new()),
             }
         }
@@ -7034,6 +7231,16 @@ mod tests {
 
         fn with_torque_script(self, script: Vec<(u8, f64)>) -> Self {
             *self.torque_script.borrow_mut() = script;
+            self
+        }
+
+        fn with_soft_object(self, id: u8, touch_at: f64, k_obj: f64, kp_motor: f64) -> Self {
+            *self.soft_object.borrow_mut() = Some((id, touch_at, k_obj, kp_motor));
+            self
+        }
+
+        fn with_slip_after(self, id: u8, after_motor_frames: usize, new_blocked_at: f64) -> Self {
+            *self.slip_after.borrow_mut() = Some((id, after_motor_frames, new_blocked_at));
             self
         }
 
@@ -7152,6 +7359,27 @@ mod tests {
                     let velocity = (f64::from(velocity_u16) / 0x7FFF as f64 - 1.0) * 50.0;
                     let torque = (f64::from(torque_u16) / 0x7FFF as f64 - 1.0) * 17.0;
                     let cmd_position = position;
+                    let motor_count = {
+                        let mut counts = self.motor_send_counts.borrow_mut();
+                        let e = counts.entry(device).or_insert(0);
+                        *e += 1;
+                        *e
+                    };
+                    if let Some((slip_id, after_n, new_blocked_at)) = *self.slip_after.borrow() {
+                        if device == slip_id && motor_count >= after_n {
+                            *self.blocked.borrow_mut() = Some((slip_id, new_blocked_at));
+                        }
+                    }
+                    if let Some((soft_id, touch_at, k_obj, kp_motor)) = *self.soft_object.borrow() {
+                        if device == soft_id && cmd_position < touch_at {
+                            // Two springs in series: motor (kp_motor) vs soft object (k_obj).
+                            position = (kp_motor * cmd_position + k_obj * touch_at) / (kp_motor + k_obj);
+                            let sim_tq = -k_obj * (touch_at - position);
+                            self.measured_torques.borrow_mut().insert(device, sim_tq);
+                        } else if device == soft_id {
+                            self.measured_torques.borrow_mut().insert(device, 0.0);
+                        }
+                    }
                     if let Some((blocked_id, blocked_at)) = *self.blocked.borrow() {
                         if device == blocked_id && position < blocked_at {
                             position = blocked_at;
@@ -7869,6 +8097,116 @@ mod tests {
         // Hard ceiling (6.0 Nm) holds even when server_limit == 0
         assert_eq!(resolve_play_gripper_max_torque(0.0, Some("6.0")).unwrap(), 6.0);
         assert!(resolve_play_gripper_max_torque(0.0, Some("6.1")).is_err());
+    }
+
+    #[test]
+    fn adaptive_soft_object_caps_deformation_before_crush() {
+        // Simulate a soft/hollow cup (touch at 4.00 rad, k_obj = 6.0 Nm/rad) under a
+        // high 3.5 Nm torque ceiling. Without deformation capping, closing to 2.40 rad
+        // would crush it ~1.4 rad inward; adaptive capping latches near ~3.84 rad
+        // (<= ~0.16 rad deformation) with reason="deformation_cap" and estimates k_obj.
+        let mut waypoints = Vec::new();
+        for step in 0..=45 {
+            let t = f64::from(step) / 30.0;
+            let q = 4.90 - (4.90 - 2.40) * (f64::from(step) / 45.0);
+            waypoints.push(format!("{{\"t\":{t:.4},\"q\":[0.0,{q:.5}]}}"));
+        }
+        let text = format!(
+            "{{\"format\":\"{TRAJECTORY_FORMAT}\",\"ids\":[1,7],\"control_hz\":30,\
+             \"waypoints\":[{}]}}",
+            waypoints.join(",")
+        );
+        let trajectory = parse_trajectory(Path::new("soft_cup.json"), &text).unwrap();
+        let mock = MockBus::new(&[(1, 0.0), (7, 4.90)])
+            .with_soft_object(7, 4.00, 6.0, 50.0);
+        let mut arm = Arm::new(
+            mock,
+            trajectory.ids.clone(),
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 4.0],
+            trajectory.hz,
+        );
+        let mut args = Args::default();
+        args.execute = true;
+        args.gripper_max_torque = 3.5;
+        let mut logged = Vec::new();
+        let mut notes = LogNotes::default();
+
+        let code = play(&mut arm, &trajectory, &args, &mut logged, &mut notes).unwrap();
+        assert_eq!(code, 0);
+        assert!(!notes.gripper_contacts.is_empty(), "soft object must trigger adaptive latch");
+        let first = &notes.gripper_contacts[0];
+        assert_eq!(first.reason.as_deref(), Some("deformation_cap"));
+        assert!(first.deformation_rad.unwrap() >= GRIPPER_MAX_DEFORMATION_RAD);
+        let k_est = first.stiffness_nm_per_rad.expect("stiffness must be estimated");
+        assert!(k_est < GRIPPER_SOFT_STIFFNESS_NM_PER_RAD, "k_est={k_est}");
+        // Jaw stopped well above crush depth (never drove near 2.40 rad).
+        assert!(arm.last[1] > 3.55, "soft object must not be crushed (last={})", arm.last[1]);
+    }
+
+    #[test]
+    fn adaptive_slip_escalation_tightens_within_ceiling_and_unlatches_on_open() {
+        // Object initially contacts at 4.00 rad and latches at 2.0 Nm ceiling.
+        // Mid-carry, the object slips inward to 3.93 rad; slip escalation steps
+        // latched_q tighter to regain hold (within 2.0 Nm ceiling), then unlatches on open.
+        let mut waypoints = Vec::new();
+        for step in 0..=20 {
+            let t = f64::from(step) / 30.0;
+            let q = 4.90 - (4.90 - 2.40) * (f64::from(step) / 20.0);
+            waypoints.push(format!("{{\"t\":{t:.4},\"q\":[0.0,{q:.5}]}}"));
+        }
+        for step in 1..=35 {
+            let t = (20.0 + f64::from(step)) / 30.0;
+            let j1 = 0.20 * (f64::from(step) / 35.0);
+            waypoints.push(format!("{{\"t\":{t:.4},\"q\":[{j1:.5},2.40000]}}"));
+        }
+        for step in 1..=10 {
+            let t = (55.0 + f64::from(step)) / 30.0;
+            let q = 2.40 + (4.90 - 2.40) * (f64::from(step) / 10.0);
+            waypoints.push(format!("{{\"t\":{t:.4},\"q\":[0.20000,{q:.5}]}}"));
+        }
+        let text = format!(
+            "{{\"format\":\"{TRAJECTORY_FORMAT}\",\"ids\":[1,7],\"control_hz\":30,\
+             \"waypoints\":[{}]}}",
+            waypoints.join(",")
+        );
+        let trajectory = parse_trajectory(Path::new("slip_escalate.json"), &text).unwrap();
+        let mock = MockBus::new(&[(1, 0.0), (7, 4.90)])
+            .blocked(7, 4.00)
+            .with_contact_torque(7, 40.0)
+            .with_slip_after(7, 32, 3.93);
+        let mut arm = Arm::new(
+            mock,
+            trajectory.ids.clone(),
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 40.0],
+            vec![3.0, 4.0],
+            trajectory.hz,
+        );
+        let mut args = Args::default();
+        args.execute = true;
+        args.gripper_max_torque = 2.0;
+        let mut logged = Vec::new();
+        let mut notes = LogNotes::default();
+
+        let code = play(&mut arm, &trajectory, &args, &mut logged, &mut notes).unwrap();
+        assert_eq!(code, 0);
+        let escalations: Vec<_> = notes
+            .gripper_contacts
+            .iter()
+            .filter(|c| c.reason.as_deref() == Some("slip_escalate"))
+            .collect();
+        assert!(!escalations.is_empty(), "inward slip drift should trigger slip escalation");
+        assert!(escalations.len() <= GRIPPER_SLIP_ESCALATE_MAX_STEPS as usize);
+        // Tightened relative to initial latch, yet unlatched cleanly on final open.
+        let initial_latched = notes.gripper_contacts[0].latched;
+        assert!(escalations[0].latched < initial_latched);
+        assert!((arm.last[1] - 4.90).abs() < 1e-3);
+
+        // Helper invariant: next_slip_escalated_latched_q never commands below closed-stop floor.
+        let floored = next_slip_escalated_latched_q(0.05, 0.05, 50.0, 3.5, false);
+        assert!(floored >= GRASP_CLOSED_STOP_FLOOR_RAD);
     }
 
     #[test]

@@ -1194,13 +1194,32 @@ def _audit_plan_for_shadow(trajectory):
     return check_trajectory_log.audit_trajectory(trajectory)
 
 
+GRIPPER_FORCE_PROFILES = {
+    "gentle": 1.5,    # hollow caps, paper cups, fragile/soft objects
+    "standard": 2.2,  # plastic bottles, boxes, everyday bench objects
+    "firm": 3.5,      # heavy/dense rigid tools and full containers
+}
+
+
 def _b601_play_query(body) -> str:
-    """Build `/play` query params for B601, validating optional `gripper_max_torque`."""
+    """Build `/play` query params for B601, validating `gripper_max_torque` / `gripper_force_profile`."""
     params = {
         "kp": str(body.get("kp") or KP),
         "kd": str(body.get("kd") or KD),
     }
     raw_tq = body.get("gripper_max_torque")
+    if raw_tq is None:
+        raw_prof = body.get("gripper_force_profile")
+        if raw_prof is None:
+            raw_prof = (os.environ.get("REBOT_GRIPPER_FORCE_PROFILE") or "").strip() or None
+        if raw_prof is not None:
+            prof = str(raw_prof).strip().lower()
+            if prof not in GRIPPER_FORCE_PROFILES:
+                raise GatewayError(
+                    "'gripper_force_profile' must be one of %s (got %r)"
+                    % (", ".join(sorted(GRIPPER_FORCE_PROFILES)), raw_prof)
+                )
+            raw_tq = GRIPPER_FORCE_PROFILES[prof]
     if raw_tq is None:
         env_tq = (os.environ.get("REBOT_GRIPPER_MAX_TORQUE") or "").strip()
         if env_tq:

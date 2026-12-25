@@ -853,6 +853,18 @@ class TestDualArmOrchestration(unittest.TestCase):
         # Valid limit is forwarded cleanly to rebot-edge /play query string.
         q_ok = planner_server._b601_play_query({"gripper_max_torque": 1.5})
         self.assertIn("gripper_max_torque=1.500", q_ok)
+        # Named force profiles resolve cleanly, and explicit torque takes precedence.
+        self.assertIn("gripper_max_torque=1.500", planner_server._b601_play_query({"gripper_force_profile": "gentle"}))
+        self.assertIn("gripper_max_torque=2.200", planner_server._b601_play_query({"gripper_force_profile": "STANDARD"}))
+        self.assertIn("gripper_max_torque=3.500", planner_server._b601_play_query({"gripper_force_profile": "firm"}))
+        self.assertIn(
+            "gripper_max_torque=1.800",
+            planner_server._b601_play_query({"gripper_force_profile": "firm", "gripper_max_torque": 1.8}),
+        )
+        # Unknown profile fails closed with HTTP 400.
+        with self.assertRaises(planner_server.GatewayError) as ctx_prof:
+            planner_server._b601_play_query({"gripper_force_profile": "crush"})
+        self.assertEqual(ctx_prof.exception.status, 400)
         # Omitted value does not inject gripper_max_torque (edge uses its server default).
         q_default = planner_server._b601_play_query({})
         self.assertNotIn("gripper_max_torque", q_default)
