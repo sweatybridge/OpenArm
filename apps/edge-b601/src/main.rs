@@ -73,6 +73,15 @@ const GRIPPER_PRELOAD_MIN_RAD: f64 = 0.04; // rad floor at high kp
 const GRIPPER_PRELOAD_MAX_RAD: f64 = 0.14; // rad ceiling at low kp
 const GRIPPER_NOMINAL_KP: f64 = 50.0;
 const GRIPPER_RELEASE_MARGIN: f64 = 0.15;  // rad above latched angle to unlatch on open
+// Closed-loop motor-7 closing-torque cutoff (`--gripper-max-torque`): watches
+// live motor-7 torque feedback (-state.torque) every tick and latches the jaw
+// setpoint as soon as closing torque hits the configured ceiling so fragile
+// objects (e.g. plastic bottle caps) are never over-squeezed.
+const GRIPPER_MAX_TORQUE_MIN_NM: f64 = 0.5;
+const GRIPPER_MAX_TORQUE_CEILING_NM: f64 = 6.0;
+const DEFAULT_GRIPPER_MAX_TORQUE_NM: f64 = 3.5;
+const GRIPPER_TORQUE_DEBOUNCE_TICKS: u32 = 2; // 2 consecutive ticks (~40 ms at 50 Hz)
+const GRIPPER_TORQUE_PRELOAD_MIN_RAD: f64 = 0.015;
 // Motor-7 proprioceptive grasp verification (replaces camera-based mid-transit
 // guard): checks settled jaw compliance + hardware motor torque after close so
 // both soft compliant bodies and hard rigid objects pass while empty air aborts
@@ -2545,6 +2554,7 @@ struct Args {
     max_follow_error: f64,
     gripper_stall: f64,
     gripper_stall_mode: GripperStallMode,
+    gripper_max_torque: f64,
     grasp_check: bool,
     can_watchdog_ms: u32,
     watchdog_ms: u32,
@@ -2575,6 +2585,7 @@ impl Default for Args {
             max_follow_error: 0.0,
             gripper_stall: 0.0,
             gripper_stall_mode: GripperStallMode::Latch,
+            gripper_max_torque: 0.0,
             grasp_check: true,
             can_watchdog_ms: DEFAULT_CAN_WATCHDOG_MS,
             watchdog_ms: DEFAULT_HOST_WATCHDOG_MS,
@@ -2622,6 +2633,7 @@ struct ServeArgs {
     ramp: f64,
     gripper_stall: f64,
     gripper_stall_mode: GripperStallMode,
+    gripper_max_torque: f64,
     grasp_check: bool,
     can_watchdog_ms: u32,
     watchdog_ms: u32,
@@ -2648,6 +2660,7 @@ impl Default for ServeArgs {
             ramp: 2.0,
             gripper_stall: 0.0,
             gripper_stall_mode: GripperStallMode::Latch,
+            gripper_max_torque: DEFAULT_GRIPPER_MAX_TORQUE_NM,
             grasp_check: true,
             can_watchdog_ms: DEFAULT_CAN_WATCHDOG_MS,
             watchdog_ms: DEFAULT_HOST_WATCHDOG_MS,
@@ -2706,6 +2719,9 @@ OPTIONS:
     --gripper-stall-mode <M> What to do on a gripper stall: 'latch' (default:
                              clamp closing contact at measured angle and continue
                              playback; abort on opening jam) or 'abort'
+    --gripper-max-torque <N> Closed-loop motor-7 closing torque ceiling in Nm
+                             (0 disables on CLI; otherwise 0.5..6.0 Nm; serve
+                             defaults to 3.5 Nm and clients may only lower it)
     --can-watchdog-ms <MS>   Firmware CAN timeout (0x7028) programmed & read back
                              before enable (default: 500 ms; 0 disables)
     --watchdog-ms <MS>       Host command-completion watchdog (default: 500 ms;
@@ -2812,6 +2828,12 @@ fn parse_args(argv: Vec<String>) -> Result<Command> {
                     &take_value(&mut iter, inline, "--gripper-stall-mode")?,
                 )?
             }
+            "--gripper-max-torque" => {
+                args.gripper_max_torque = parse_number(
+                    &take_value(&mut iter, inline, "--gripper-max-torque")?,
+                    "--gripper-max-torque",
+                )?
+            }
             "--can-watchdog-ms" => {
                 args.can_watchdog_ms = parse_u32_bounded(
                     &take_value(&mut iter, inline, "--can-watchdog-ms")?,
@@ -2881,6 +2903,7 @@ fn parse_args(argv: Vec<String>) -> Result<Command> {
         bail!("--ramp, --speed and --delay must be finite numbers");
     }
     check_gripper_stall(args.gripper_stall)?;
+    check_gripper_max_torque(args.gripper_max_torque)?;
     check_feedback_timeout(args.feedback_timeout)?;
     args.trajectory = trajectory;
     Ok(Command::Run(Box::new(args)))
@@ -2955,6 +2978,12 @@ fn parse_serve_args(argv: Vec<String>) -> Result<Command> {
                     &take_value(&mut iter, inline, "--gripper-stall-mode")?,
                 )?
             }
+            "--gripper-max-torque" => {
+                serve.gripper_max_torque = parse_number(
+                    &take_value(&mut iter, inline, "--gripper-max-torque")?,
+                    "--gripper-max-torque",
+                )?
+            }
             "--can-watchdog-ms" => {
                 serve.can_watchdog_ms = parse_u32_bounded(
                     &take_value(&mut iter, inline, "--can-watchdog-ms")?,
@@ -2989,6 +3018,7 @@ fn parse_serve_args(argv: Vec<String>) -> Result<Command> {
         }
     }
     check_gripper_stall(serve.gripper_stall)?;
+    check_gripper_max_torque(serve.gripper_max_torque)?;
     check_feedback_timeout(serve.feedback_timeout)?;
 
     Ok(Command::Serve(Box::new(serve)))
@@ -3060,6 +3090,42 @@ fn check_gripper_stall(seconds: f64) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn check_gripper_max_torque(nm: f64) -> Result<()> {
+    if nm == 0.0 {
+        return Ok(());
+    }
+    if !nm.is_finite() || !(GRIPPER_MAX_TORQUE_MIN_NM..=GRIPPER_MAX_TORQUE_CEILING_NM).contains(&nm)
+    {
+        bail!(
+            "--gripper-max-torque must be 0 (off) or between {GRIPPER_MAX_TORQUE_MIN_NM:.1} and \
+             {GRIPPER_MAX_TORQUE_CEILING_NM:.1} Nm"
+        );
+    }
+    Ok(())
+}
+
+/// Resolve per-`/play` `gripper_max_torque` against the server's trusted ceiling.
+/// Untrusted HTTP clients may request a tighter limit (down to 0.5 Nm) but may
+/// never disable or widen an active server ceiling.
+fn resolve_play_gripper_max_torque(server_limit: f64, query_param: Option<&str>) -> Result<f64> {
+    let Some(raw) = query_param.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(server_limit);
+    };
+    let requested = parse_number(raw, "gripper_max_torque")?;
+    if !(GRIPPER_MAX_TORQUE_MIN_NM..=GRIPPER_MAX_TORQUE_CEILING_NM).contains(&requested) {
+        bail!(
+            "gripper_max_torque must be between {GRIPPER_MAX_TORQUE_MIN_NM:.1} and \
+             {GRIPPER_MAX_TORQUE_CEILING_NM:.1} Nm (got {requested})"
+        );
+    }
+    if server_limit > 0.0 && requested > server_limit + 1e-9 {
+        bail!(
+            "gripper_max_torque {requested:.2} Nm exceeds server ceiling {server_limit:.2} Nm"
+        );
+    }
+    Ok(requested)
 }
 
 fn parse_gain_spec(
@@ -3350,6 +3416,10 @@ struct LogGripperContact {
     commanded: f64,
     measured: f64,
     latched: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    torque_nm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3538,6 +3608,27 @@ fn gripper_contact_preload(kp: f64) -> f64 {
             .clamp(GRIPPER_PRELOAD_MIN_RAD, GRIPPER_PRELOAD_MAX_RAD)
     } else {
         GRIPPER_CONTACT_PRELOAD
+    }
+}
+
+/// Preload angle that holds steady closing torque near ~85% of `max_torque_nm`
+/// under MIT impedance (`tau ~= kp * preload`), keeping fragile objects safely
+/// below the ceiling without dropping below `GRASP_MIN_TORQUE_NM`.
+fn gripper_torque_preload(kp: f64, max_torque_nm: f64) -> f64 {
+    if kp.is_finite() && kp > 0.0 && max_torque_nm.is_finite() && max_torque_nm > 0.0 {
+        let target_nm = (max_torque_nm * 0.85).max(GRASP_MIN_TORQUE_NM);
+        (target_nm / kp).clamp(GRIPPER_TORQUE_PRELOAD_MIN_RAD, GRIPPER_PRELOAD_MAX_RAD)
+    } else {
+        GRIPPER_CONTACT_PRELOAD
+    }
+}
+
+fn effective_contact_preload(kp: f64, max_torque_nm: f64) -> f64 {
+    let base = gripper_contact_preload(kp);
+    if max_torque_nm.is_finite() && max_torque_nm > 0.0 {
+        base.min(gripper_torque_preload(kp, max_torque_nm))
+    } else {
+        base
     }
 }
 
@@ -3856,6 +3947,7 @@ fn play_with_stop<T: Transport>(
         }
         arm.hold_gripper_on_shutdown = false;
         let mut gripper_stall_since: Option<Instant> = None;
+        let mut gripper_torque_ticks: u32 = 0;
         let mut latched_gripper: Option<f64> = None;
         // Motor-7 proprioceptive grasp verification state (soft + hard objects).
         let grasp_specs: Vec<GraspCheckSpec> = if args.grasp_check && gripper.is_some() {
@@ -4015,13 +4107,38 @@ fn play_with_stop<T: Transport>(
 
             let mut velocities_buf: Option<Vec<f64>> = None;
             if let Some(gripper) = gripper {
-                if let Some(latched_q) = latched_gripper {
+                let closing_torque_nm = -held_torque[gripper];
+                if let Some(mut latched_q) = latched_gripper {
                     if targets[gripper] > latched_q + GRIPPER_RELEASE_MARGIN {
                         // Trajectory is commanding the jaws to open past the latched
                         // grasp angle: release the latch and follow normally.
                         latched_gripper = None;
                         gripper_stall_since = None;
+                        gripper_torque_ticks = 0;
                     } else {
+                        // If measured closing torque still exceeds the ceiling while
+                        // latched, monotonically relieve latched_q toward the safe
+                        // preload without releasing the object.
+                        if args.gripper_max_torque > 0.0
+                            && closing_torque_nm.is_finite()
+                            && closing_torque_nm > args.gripper_max_torque
+                        {
+                            gripper_torque_ticks = gripper_torque_ticks.saturating_add(1);
+                            if gripper_torque_ticks >= GRIPPER_TORQUE_DEBOUNCE_TICKS {
+                                let preload = effective_contact_preload(
+                                    arm.kp[gripper],
+                                    args.gripper_max_torque,
+                                );
+                                let relieved = (held[gripper] - preload).max(latched_q);
+                                if relieved > latched_q + 1e-4 {
+                                    latched_q = relieved;
+                                    latched_gripper = Some(latched_q);
+                                }
+                                gripper_torque_ticks = 0;
+                            }
+                        } else {
+                            gripper_torque_ticks = 0;
+                        }
                         targets[gripper] = latched_q;
                         if let Some(v) = waypoint.v.as_deref() {
                             let mut v_mod = v.to_vec();
@@ -4030,6 +4147,52 @@ fn play_with_stop<T: Transport>(
                             }
                             velocities_buf = Some(v_mod);
                         }
+                    }
+                }
+                if latched_gripper.is_none() && args.gripper_max_torque > 0.0 {
+                    let closing_for_torque =
+                        targets[gripper] < held[gripper] - GRASP_TORQUE_MIN_DEFLECTION_RAD;
+                    if closing_for_torque
+                        && closing_torque_nm.is_finite()
+                        && closing_torque_nm >= args.gripper_max_torque
+                    {
+                        gripper_torque_ticks = gripper_torque_ticks.saturating_add(1);
+                        if gripper_torque_ticks >= GRIPPER_TORQUE_DEBOUNCE_TICKS {
+                            let preload = effective_contact_preload(
+                                arm.kp[gripper],
+                                args.gripper_max_torque,
+                            );
+                            let latched_q = (held[gripper] - preload).max(targets[gripper]);
+                            notes.gripper_contacts.push(LogGripperContact {
+                                t: round4(elapsed),
+                                commanded: round4(targets[gripper]),
+                                measured: round4(held[gripper]),
+                                latched: round4(latched_q),
+                                torque_nm: Some(round4(closing_torque_nm)),
+                                reason: Some("torque_limit".to_string()),
+                            });
+                            println!(
+                                "  gripper torque-limit latched at t={elapsed:.2}s: tau={closing_torque_nm:+.2} Nm \
+                                 (limit {:.2} Nm), commanded {:+.3}, measured {:+.3} -> holding {:+.3}",
+                                args.gripper_max_torque,
+                                targets[gripper],
+                                held[gripper],
+                                latched_q
+                            );
+                            latched_gripper = Some(latched_q);
+                            gripper_stall_since = None;
+                            gripper_torque_ticks = 0;
+                            targets[gripper] = latched_q;
+                            if let Some(v) = waypoint.v.as_deref() {
+                                let mut v_mod = v.to_vec();
+                                if gripper < v_mod.len() {
+                                    v_mod[gripper] = 0.0;
+                                }
+                                velocities_buf = Some(v_mod);
+                            }
+                        }
+                    } else {
+                        gripper_torque_ticks = 0;
                     }
                 }
                 if latched_gripper.is_none()
@@ -4041,15 +4204,19 @@ fn play_with_stop<T: Transport>(
                         let closing = targets[gripper] < held[gripper] - GRIPPER_STALL_ERROR;
                         if closing && args.gripper_stall_mode == GripperStallMode::Latch {
                             // Rigid-object contact while closing: latch just inside
-                            // the measured opening (~3.5-4.0 Nm gain-normalized preload)
-                            // and continue lift/place.
-                            let preload = gripper_contact_preload(arm.kp[gripper]);
+                            // the measured opening, capped by gripper_max_torque when active.
+                            let preload = effective_contact_preload(
+                                arm.kp[gripper],
+                                args.gripper_max_torque,
+                            );
                             let latched_q = (held[gripper] - preload).max(targets[gripper]);
                             notes.gripper_contacts.push(LogGripperContact {
                                 t: round4(elapsed),
                                 commanded: round4(targets[gripper]),
                                 measured: round4(held[gripper]),
                                 latched: round4(latched_q),
+                                torque_nm: closing_torque_nm.is_finite().then(|| round4(closing_torque_nm)),
+                                reason: Some("stall".to_string()),
                             });
                             println!(
                                 "  gripper contact latched at t={elapsed:.2}s: commanded {:+.3}, \
@@ -4058,6 +4225,7 @@ fn play_with_stop<T: Transport>(
                             );
                             latched_gripper = Some(latched_q);
                             gripper_stall_since = None;
+                            gripper_torque_ticks = 0;
                             targets[gripper] = latched_q;
                             if let Some(v) = waypoint.v.as_deref() {
                                 let mut v_mod = v.to_vec();
@@ -5203,6 +5371,7 @@ fn health(state: &ServerState) -> serde_json::Value {
         "can_up": can_is_up(&state.args.channel),
         "allow_execute": state.args.allow_execute,
         "gripper_stall_s": state.args.gripper_stall,
+        "gripper_max_torque_nm": state.args.gripper_max_torque,
         "playing": state.playing.load(Ordering::SeqCst),
         "teleop_active": state.teleop.lock().unwrap_or_else(|e| e.into_inner()).active,
         "uptime_s": state.started.elapsed().as_secs(),
@@ -5602,6 +5771,17 @@ fn run_child(
         }
     };
 
+    let gripper_max_torque = match resolve_play_gripper_max_torque(
+        state.args.gripper_max_torque,
+        request.query.get("gripper_max_torque").map(String::as_str),
+    ) {
+        Ok(limit) => limit,
+        Err(error) => {
+            let _ = fs::remove_file(&path);
+            return (400, serde_json::json!({ "ok": false, "error": error.to_string() }));
+        }
+    };
+
     let mut command = Process::new(executable);
     command.arg(&path);
     command.arg(if dry { "--check" } else { "--execute" });
@@ -5629,6 +5809,9 @@ fn run_child(
             .map(String::as_str)
             .unwrap_or(state.args.gripper_stall_mode.as_str());
         command.arg(format!("--gripper-stall-mode={mode}"));
+    }
+    if gripper_max_torque > 0.0 {
+        command.arg(format!("--gripper-max-torque={gripper_max_torque:.4}"));
     }
     let disable_grasp_check = !state.args.grasp_check
         || matches!(
@@ -6808,6 +6991,12 @@ mod tests {
         send_delay: RefCell<Option<Duration>>,
         /// Timestamps of transmitted MIT frames (for TX pacing verification).
         send_times: RefCell<Vec<Instant>>,
+        /// Optional simulated MIT spring torque when a motor is blocked at contact:
+        /// `(motor_id, kp_nm_per_rad)` computes `torque = kp * (cmd_pos - actual_pos)`.
+        contact_torque_kp: RefCell<Option<(u8, f64)>>,
+        /// Optional scripted torque overrides popped per MIT send for a motor.
+        torque_script: RefCell<Vec<(u8, f64)>>,
+        measured_torques: RefCell<BTreeMap<u8, f64>>,
     }
 
     impl MockBus {
@@ -6832,7 +7021,20 @@ mod tests {
                 silent_after: RefCell::new(None),
                 send_delay: RefCell::new(None),
                 send_times: RefCell::new(Vec::new()),
+                contact_torque_kp: RefCell::new(None),
+                torque_script: RefCell::new(Vec::new()),
+                measured_torques: RefCell::new(BTreeMap::new()),
             }
+        }
+
+        fn with_contact_torque(self, id: u8, kp: f64) -> Self {
+            *self.contact_torque_kp.borrow_mut() = Some((id, kp));
+            self
+        }
+
+        fn with_torque_script(self, script: Vec<(u8, f64)>) -> Self {
+            *self.torque_script.borrow_mut() = script;
+            self
         }
 
         fn blocked(self, id: u8, at: f64) -> Self {
@@ -6902,10 +7104,11 @@ mod tests {
                 0
             };
             let fault_bits = self.pre_fault_bits.borrow().get(&id).copied().unwrap_or(0);
+            let torque = self.measured_torques.borrow().get(&id).copied().unwrap_or(0.0);
             State {
                 position: *self.positions.borrow().get(&id).unwrap_or(&0.0),
                 velocity: 0.0,
-                torque: 0.0,
+                torque,
                 temperature: 25.0,
                 mode,
                 fault_bits,
@@ -6948,6 +7151,7 @@ mod tests {
                     // Every test arm uses rs-00 models: +-50 rad/s velocity range.
                     let velocity = (f64::from(velocity_u16) / 0x7FFF as f64 - 1.0) * 50.0;
                     let torque = (f64::from(torque_u16) / 0x7FFF as f64 - 1.0) * 17.0;
+                    let cmd_position = position;
                     if let Some((blocked_id, blocked_at)) = *self.blocked.borrow() {
                         if device == blocked_id && position < blocked_at {
                             position = blocked_at;
@@ -6957,6 +7161,24 @@ mod tests {
                         if device == blocked_id && position > blocked_at {
                             position = blocked_at;
                         }
+                    }
+                    if let Some((tq_id, kp_sim)) = *self.contact_torque_kp.borrow() {
+                        if device == tq_id {
+                            // Spring reaction torque: negative when cmd < actual (closing into object).
+                            let sim_tq = kp_sim * (cmd_position - position);
+                            self.measured_torques.borrow_mut().insert(device, sim_tq);
+                        }
+                    }
+                    let scripted = {
+                        let mut sc = self.torque_script.borrow_mut();
+                        if let Some(pos) = sc.iter().position(|(sid, _)| *sid == device) {
+                            Some(sc.remove(pos).1)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(sim_tq) = scripted {
+                        self.measured_torques.borrow_mut().insert(device, sim_tq);
                     }
                     self.frames.borrow_mut().push(MockFrame {
                         device,
@@ -7490,6 +7712,163 @@ mod tests {
         assert_eq!(code, 1, "opening jam must still abort in latch mode");
         assert!(notes.gripper_stall.is_some());
         assert!(notes.gripper_contacts.is_empty());
+    }
+
+    #[test]
+    fn gripper_max_torque_latches_on_closing_contact_and_releases_on_open() {
+        // Closing onto a rigid cap at 4.00 rad with kp=50 and max_torque=1.5 Nm
+        // latches immediately from motor-7 torque feedback (~1.28 Nm steady hold,
+        // ~0.0255 rad preload) instead of squeezing to ~4 Nm, and unlatches on open.
+        let mut waypoints = Vec::new();
+        for step in 0..=30 {
+            let t = f64::from(step) / 30.0;
+            let q = 4.90 - (4.90 - 2.40) * (f64::from(step) / 30.0);
+            waypoints.push(format!("{{\"t\":{t:.4},\"q\":[0.0,{q:.5}]}}"));
+        }
+        for step in 1..=10 {
+            let t = (30.0 + f64::from(step)) / 30.0;
+            let j1 = 0.25 * (f64::from(step) / 10.0);
+            waypoints.push(format!("{{\"t\":{t:.4},\"q\":[{j1:.5},2.40000]}}"));
+        }
+        for step in 1..=10 {
+            let t = (40.0 + f64::from(step)) / 30.0;
+            let q = 2.40 + (4.90 - 2.40) * (f64::from(step) / 10.0);
+            waypoints.push(format!("{{\"t\":{t:.4},\"q\":[0.25000,{q:.5}]}}"));
+        }
+        let text = format!(
+            "{{\"format\":\"{TRAJECTORY_FORMAT}\",\"ids\":[1,7],\"control_hz\":30,\
+             \"waypoints\":[{}]}}",
+            waypoints.join(",")
+        );
+        let trajectory = parse_trajectory(Path::new("torque_latch.json"), &text).unwrap();
+        let mock = MockBus::new(&[(1, 0.0), (7, 4.90)])
+            .blocked(7, 4.00)
+            .with_contact_torque(7, 50.0);
+        let mut arm = Arm::new(
+            mock,
+            trajectory.ids.clone(),
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 4.0],
+            trajectory.hz,
+        );
+        let mut args = Args::default();
+        args.execute = true;
+        args.gripper_max_torque = 1.5;
+        args.gripper_stall = 0.0; // prove torque cutoff works independently of stall timer
+        let mut logged = Vec::new();
+        let mut notes = LogNotes::default();
+
+        let code = play(&mut arm, &trajectory, &args, &mut logged, &mut notes).unwrap();
+
+        assert_eq!(code, 0, "torque-limited grasp should complete cleanly");
+        assert!(notes.abort.is_none());
+        assert_eq!(notes.gripper_contacts.len(), 1);
+        let contact = &notes.gripper_contacts[0];
+        assert_eq!(contact.reason.as_deref(), Some("torque_limit"));
+        assert!(contact.torque_nm.unwrap() >= 1.5);
+        let expected_preload = gripper_torque_preload(50.0, 1.5);
+        assert!(expected_preload < GRIPPER_CONTACT_PRELOAD);
+        assert!((contact.latched - (4.00 - expected_preload)).abs() < 1e-3);
+        // Carry finished and final release unlatched back to 4.90.
+        assert!((arm.last[0] - 0.25).abs() < 1e-3);
+        assert!((arm.last[1] - 4.90).abs() < 1e-3);
+    }
+
+    #[test]
+    fn gripper_max_torque_ignores_single_tick_spike_and_relieves_overtorque() {
+        // 1. A single-tick closing torque spike must NOT prematurely latch in air.
+        let mut waypoints = Vec::new();
+        for step in 0..=15 {
+            let t = f64::from(step) / 30.0;
+            let q = 4.90 - (4.90 - 3.00) * (f64::from(step) / 15.0);
+            waypoints.push(format!("{{\"t\":{t:.4},\"q\":[0.0,{q:.5}]}}"));
+        }
+        let text = format!(
+            "{{\"format\":\"{TRAJECTORY_FORMAT}\",\"ids\":[1,7],\"control_hz\":30,\
+             \"waypoints\":[{}]}}",
+            waypoints.join(",")
+        );
+        let trajectory = parse_trajectory(Path::new("spike.json"), &text).unwrap();
+        let mock = MockBus::new(&[(1, 0.0), (7, 4.90)])
+            .with_torque_script(vec![(7, 0.0), (7, 0.0), (7, -2.5), (7, 0.0)]);
+        let mut arm = Arm::new(
+            mock,
+            trajectory.ids.clone(),
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 4.0],
+            trajectory.hz,
+        );
+        let mut args = Args::default();
+        args.execute = true;
+        args.gripper_max_torque = 1.5;
+        let mut logged = Vec::new();
+        let mut notes = LogNotes::default();
+        let code = play(&mut arm, &trajectory, &args, &mut logged, &mut notes).unwrap();
+        assert_eq!(code, 0);
+        assert!(notes.gripper_contacts.is_empty(), "single-tick spike must not latch");
+        assert!((arm.last[1] - 3.00).abs() < 1e-3);
+
+        // 2. While latched, sustained over-torque relieves latched_q upward monotonically.
+        let mut hold_wps = Vec::new();
+        for step in 0..=25 {
+            let t = f64::from(step) / 30.0;
+            let q = if step < 10 {
+                4.90 - (4.90 - 2.40) * (f64::from(step) / 10.0)
+            } else {
+                2.40
+            };
+            hold_wps.push(format!("{{\"t\":{t:.4},\"q\":[0.0,{q:.5}]}}"));
+        }
+        let text2 = format!(
+            "{{\"format\":\"{TRAJECTORY_FORMAT}\",\"ids\":[1,7],\"control_hz\":30,\
+             \"waypoints\":[{}]}}",
+            hold_wps.join(",")
+        );
+        let traj2 = parse_trajectory(Path::new("relief.json"), &text2).unwrap();
+        let mock2 = MockBus::new(&[(1, 0.0), (7, 4.90)])
+            .blocked(7, 4.00)
+            .with_contact_torque(7, 80.0);
+        let mut arm2 = Arm::new(
+            mock2,
+            traj2.ids.clone(),
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 25.0],
+            vec![3.0, 4.0],
+            traj2.hz,
+        );
+        let mut args2 = Args::default();
+        args2.execute = true;
+        args2.gripper_max_torque = 1.5;
+        let mut logged2 = Vec::new();
+        let mut notes2 = LogNotes::default();
+        let code2 = play(&mut arm2, &traj2, &args2, &mut logged2, &mut notes2).unwrap();
+        assert_eq!(code2, 0);
+        assert_eq!(notes2.gripper_contacts.len(), 1);
+        assert!(arm2.last[1] > 3.90, "latched setpoint must stay relieved near 4.00, not 2.40");
+    }
+
+    #[test]
+    fn gripper_max_torque_http_ingress_enforces_non_widenable_ceiling() {
+        // Default passthrough
+        assert_eq!(resolve_play_gripper_max_torque(3.5, None).unwrap(), 3.5);
+        assert_eq!(resolve_play_gripper_max_torque(3.5, Some("")).unwrap(), 3.5);
+        // Tighter client limit allowed
+        assert_eq!(resolve_play_gripper_max_torque(3.5, Some("1.5")).unwrap(), 1.5);
+        assert_eq!(resolve_play_gripper_max_torque(3.5, Some("3.5")).unwrap(), 3.5);
+        // Widening or disabling an active server ceiling MUST fail closed
+        assert!(resolve_play_gripper_max_torque(3.5, Some("3.6")).is_err());
+        assert!(resolve_play_gripper_max_torque(3.5, Some("6.0")).is_err());
+        assert!(resolve_play_gripper_max_torque(3.5, Some("0")).is_err());
+        assert!(resolve_play_gripper_max_torque(3.5, Some("-1.0")).is_err());
+        assert!(resolve_play_gripper_max_torque(3.5, Some("0.2")).is_err());
+        assert!(resolve_play_gripper_max_torque(3.5, Some("NaN")).is_err());
+        assert!(resolve_play_gripper_max_torque(3.5, Some("inf")).is_err());
+        assert!(resolve_play_gripper_max_torque(3.5, Some("abc")).is_err());
+        // Hard ceiling (6.0 Nm) holds even when server_limit == 0
+        assert_eq!(resolve_play_gripper_max_torque(0.0, Some("6.0")).unwrap(), 6.0);
+        assert!(resolve_play_gripper_max_torque(0.0, Some("6.1")).is_err());
     }
 
     #[test]

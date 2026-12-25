@@ -1194,6 +1194,30 @@ def _audit_plan_for_shadow(trajectory):
     return check_trajectory_log.audit_trajectory(trajectory)
 
 
+def _b601_play_query(body) -> str:
+    """Build `/play` query params for B601, validating optional `gripper_max_torque`."""
+    params = {
+        "kp": str(body.get("kp") or KP),
+        "kd": str(body.get("kd") or KD),
+    }
+    raw_tq = body.get("gripper_max_torque")
+    if raw_tq is None:
+        env_tq = (os.environ.get("REBOT_GRIPPER_MAX_TORQUE") or "").strip()
+        if env_tq:
+            raw_tq = env_tq
+    if raw_tq is not None:
+        if isinstance(raw_tq, bool):
+            raise GatewayError("'gripper_max_torque' must be a finite number in [0.5, 6.0] Nm")
+        try:
+            tq_nm = float(raw_tq)
+        except (TypeError, ValueError) as error:
+            raise GatewayError("'gripper_max_torque' must be a finite number in [0.5, 6.0] Nm") from error
+        if not math.isfinite(tq_nm) or not (0.5 <= tq_nm <= 6.0):
+            raise GatewayError("'gripper_max_torque' must be in [0.5, 6.0] Nm (got %r)" % (raw_tq,))
+        params["gripper_max_torque"] = f"{tq_nm:.3f}"
+    return urllib.parse.urlencode(params)
+
+
 def execute_one(body):
     shadow = bool(body.get("shadow")) or SHADOW
     if not shadow and not EXECUTE:
@@ -1231,10 +1255,7 @@ def execute_one(body):
         path = "/play" + (("?" + urllib.parse.urlencode(qparams)) if qparams else "")
         status, payload = edge_request("POST", path, body=trajectory, timeout=PLAY_TIMEOUT, arm=spec.arm_id)
     else:
-        query = urllib.parse.urlencode({
-            "kp": str(body.get("kp") or KP),
-            "kd": str(body.get("kd") or KD),
-        })
+        query = _b601_play_query(body)
         status, payload = edge_request("POST", "/play?" + query, body=trajectory, timeout=PLAY_TIMEOUT)
     if status != 200:
         # Same rule as /move: an aborted playback's log is evidence, not noise.
@@ -1520,10 +1541,7 @@ def execute_group_request(body):
             if body.get("fast"):
                 qp["fast"] = "1"
             return urllib.parse.urlencode(qp)
-        return urllib.parse.urlencode({
-            "kp": str(body.get("kp") or KP),
-            "kd": str(body.get("kd") or KD),
-        })
+        return _b601_play_query(body)
 
     rv_id = record.get("rendezvous_id")
     mirror = pg_mirror()

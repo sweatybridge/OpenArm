@@ -849,6 +849,19 @@ class TestDualArmOrchestration(unittest.TestCase):
         finally:
             planner_server.EXECUTE = saved_exec
 
+    def test_b601_gripper_max_torque_query_validation(self):
+        # Valid limit is forwarded cleanly to rebot-edge /play query string.
+        q_ok = planner_server._b601_play_query({"gripper_max_torque": 1.5})
+        self.assertIn("gripper_max_torque=1.500", q_ok)
+        # Omitted value does not inject gripper_max_torque (edge uses its server default).
+        q_default = planner_server._b601_play_query({})
+        self.assertNotIn("gripper_max_torque", q_default)
+        # Invalid values (bool, <= 0, < 0.5, > 6.0, NaN) fail closed with HTTP 400.
+        for bad in (True, 0, -1.0, 0.2, 6.5, float("nan"), "not-a-num"):
+            with self.assertRaises(planner_server.GatewayError) as ctx:
+                planner_server._b601_play_query({"gripper_max_torque": bad})
+            self.assertEqual(ctx.exception.status, 400, f"expected 400 for {bad!r}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
