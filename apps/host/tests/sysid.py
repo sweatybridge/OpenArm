@@ -162,6 +162,84 @@ def compare_logs(real_log: dict, sim_log: dict) -> dict:
     }
 
 
+def fit_two_mass_compliance(
+    real_log: dict,
+    kp: list[float] | np.ndarray,
+    *,
+    joint_indices: tuple[int, ...] = (1, 2),
+    hold_vel_thresh: float = 0.005,
+    min_hold_samples: int = 8,
+    tau_ff: list[float] | np.ndarray | None = None,
+) -> dict:
+    """Estimate effective motor-link compliance stiffness (Nm/rad) on gravity-loaded joints.
+
+    Adapted from Yakamoz-27/rebot-b601-pingpong (`source/rebot_lab/dm_two_mass.py`):
+    during steady holds, total sag is `(tau_g - tau_ff) / kp + tau_g / k_link`, so
+    measuring residual sag beyond `(tau_g - tau_ff) / kp` estimates finite motor-link
+    stiffness `k_link`. Pass `tau_ff` (per-joint or per-sample) when gravity feedforward
+    was active during the hold.
+    """
+    samples = real_log.get("samples") or []
+    if len(samples) < min_hold_samples:
+        return {"ok": False, "error": "insufficient samples for compliance fit", "joints": []}
+
+    t = np.array([float(s["t"]) for s in samples], dtype=float)
+    cmd = np.array([s["cmd"] for s in samples], dtype=float)
+    meas = np.array([s["meas"] for s in samples], dtype=float)
+    kp_arr = np.asarray(kp, dtype=float).reshape(-1)
+    ids = list(real_log.get("ids") or list(range(1, cmd.shape[1] + 1)))
+
+    dt = np.maximum(np.diff(t), 1e-6)[:, None]
+    cmd_vel = np.abs(np.diff(cmd, axis=0) / dt)
+    steady = np.all(cmd_vel < float(hold_vel_thresh), axis=1)
+    steady_idx = np.flatnonzero(steady) + 1
+    if steady_idx.size < min_hold_samples:
+        return {"ok": False, "error": "no steady hold window found", "joints": []}
+
+    has_tau = all("tau" in s and s["tau"] is not None for s in samples)
+    tau_arr = np.array([s["tau"] for s in samples], dtype=float) if has_tau else None
+    ff_arr = None if tau_ff is None else np.asarray(tau_ff, dtype=float)
+
+    results = []
+    max_j = min(cmd.shape[1], kp_arr.size)
+    for j in joint_indices:
+        if j < 0 or j >= max_j:
+            continue
+        sag = cmd[steady_idx, j] - meas[steady_idx, j]
+        if tau_arr is not None:
+            load_tau = tau_arr[steady_idx, j]
+        else:
+            load_tau = np.array([
+                float(b601_ik.gravity_torques(meas[idx, :6])[j]) if cmd.shape[1] >= 6 else 0.0
+                for idx in steady_idx
+            ], dtype=float)
+        if ff_arr is None:
+            ff_j = 0.0
+        elif ff_arr.ndim == 1:
+            ff_j = float(ff_arr[j]) if j < ff_arr.size else 0.0
+        else:
+            ff_j = ff_arr[steady_idx, j]
+        kp_j = float(kp_arr[j])
+        pd_sag = (load_tau - ff_j) / max(kp_j, 1e-6)
+        extra_sag = sag - pd_sag
+        mask = np.abs(load_tau) > 0.25
+        if np.any(mask):
+            denom = float(np.median(extra_sag[mask] / load_tau[mask]))
+            k_est = (1.0 / denom) if denom > 1e-5 else float("inf")
+        else:
+            k_est = float("inf")
+        results.append({
+            "motor_id": int(ids[j]),
+            "joint_index": int(j),
+            "steady_samples": int(steady_idx.size),
+            "median_sag_rad": round(float(np.median(sag)), 5),
+            "median_extra_sag_rad": round(float(np.median(extra_sag)), 5),
+            "estimated_stiffness_nm_rad": round(k_est, 2) if np.isfinite(k_est) else None,
+        })
+
+    return {"ok": True, "joints": results}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)

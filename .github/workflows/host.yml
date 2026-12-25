@@ -114,6 +114,8 @@ jobs:
         run: python tests/test_library.py
       - name: Run pingpong P0/P1 adaptation unit tests
         run: python tests/test_pingpong_p0_p1.py
+      - name: Run pingpong non-RL v2 calibration/sim/telemetry unit tests
+        run: python -m unittest tests/test_pingpong_non_rl_v2.py -v
       - name: Run dual-camera tag calibration unit tests
         run: python -m unittest tests/test_dual_camera_tags.py -v
       - name: Run dual-camera height reconstruction unit tests

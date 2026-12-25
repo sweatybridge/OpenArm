@@ -1088,3 +1088,190 @@ def verify_pair(calibration, rig):
         raise ExtrinsicsError(
             "this rig belongs to %r, the calibration to %r: a different camera cannot reuse it"
             % (rig.device, calibration.device))
+
+
+def pose_spread(transforms) -> tuple[np.ndarray, np.ndarray]:
+    """Return singular-value spread of pose rotations (deg) and translations (mm).
+
+    Adapted from Yakamoz-27/rebot-b601-pingpong (`tools/dm_eye_fit.py`).
+    Rotation about only one axis leaves two small singular values and cannot
+    disambiguate translation along that axis.
+    """
+    G = np.asarray(transforms, dtype=float)
+    if G.ndim != 3 or G.shape[1:] != (4, 4) or len(G) < 2:
+        return np.zeros(3, dtype=float), np.zeros(3, dtype=float)
+    R0_t = G[0, :3, :3].T
+    rot_vecs = np.array([log_so3(T[:3, :3] @ R0_t) for T in G], dtype=float)
+    trans = G[:, :3, 3]
+
+    def _diversity(v: np.ndarray) -> np.ndarray:
+        s = np.linalg.svd(v - v.mean(axis=0), compute_uv=False) / math.sqrt(len(v))
+        out = np.zeros(3, dtype=float)
+        out[: min(3, len(s))] = s[:3]
+        return out
+
+    return np.degrees(_diversity(rot_vecs)), 1000.0 * _diversity(trans)
+
+
+def similar_pose(candidate, existing, *, min_pos_m: float = 0.025, min_rot_deg: float = 5.0) -> bool:
+    """Return True if `candidate` (4x4) is too close in both position and orientation to any pose in `existing`."""
+    cand = np.asarray(candidate, dtype=float)
+    for prev in existing:
+        T = np.asarray(prev, dtype=float)
+        dp = float(np.linalg.norm(cand[:3, 3] - T[:3, 3]))
+        drot = rotation_deg(cand[:3, :3] @ T[:3, :3].T)
+        if dp < float(min_pos_m) and drot < float(min_rot_deg):
+            return True
+    return False
+
+
+def validate_capture_burst(
+    frames: list[dict],
+    joint_samples: list[dict],
+    *,
+    min_window_s: float = 0.15,
+    max_window_s: float = 0.60,
+    max_jitter_px: float = 1.5,
+    max_joint_drift_rad: float = 0.003,
+    max_joint_gap_s: float = 0.050,
+) -> dict:
+    """Gate a multi-frame calibration burst on timing, pixel jitter, and joint stillness.
+
+    Adapted from Yakamoz-27/rebot-b601-pingpong (`tools/dm_aruco.py:check_samples`).
+    Raises `ExtrinsicsError` on any violation; returns median pixel/corners and joint snapshot.
+    """
+    if len(frames) < 2:
+        raise ExtrinsicsError("capture burst needs at least 2 frames")
+    frame_ids = [int(f["frame"]) for f in frames]
+    if any(b <= a for a, b in zip(frame_ids, frame_ids[1:])):
+        raise ExtrinsicsError("capture burst has duplicate or out-of-order frame IDs")
+    if any(f.get("uv") is None for f in frames):
+        raise ExtrinsicsError("target detection missing in one or more burst frames")
+
+    frame_ts = np.array([float(f["host_s"]) for f in frames], dtype=float)
+    if not np.isfinite(frame_ts).all() or np.any(np.diff(frame_ts) < 0.0):
+        raise ExtrinsicsError("capture burst has non-finite or non-monotonic frame timestamps")
+    t_start = float(frame_ts[0])
+    t_end = float(frame_ts[-1])
+    span = t_end - t_start
+    if not math.isfinite(span) or span < float(min_window_s) or span > float(max_window_s):
+        raise ExtrinsicsError(
+            f"burst capture window {span:.3f}s outside [{min_window_s:.2f}, {max_window_s:.2f}]s"
+        )
+
+    uv = np.asarray([f["uv"] for f in frames], dtype=float)
+    if not np.isfinite(uv).all():
+        raise ExtrinsicsError("capture burst contains non-finite pixel coordinates")
+    uv_med = np.median(uv, axis=0)
+    diffs = np.linalg.norm(uv - uv_med, axis=-1)
+    jitter_px = float(np.max(diffs))
+    if not math.isfinite(jitter_px) or jitter_px > float(max_jitter_px):
+        raise ExtrinsicsError(f"detection jitter {jitter_px:.2f} px exceeds {max_jitter_px:.2f} px")
+
+    max_gap = float(max_joint_gap_s)
+    in_window = [
+        s for s in joint_samples
+        if math.isfinite(float(s["t"])) and (t_start - max_gap <= float(s["t"]) <= t_end + max_gap)
+    ]
+    if len(in_window) < 2:
+        raise ExtrinsicsError("insufficient joint feedback samples covering the burst window")
+    in_window.sort(key=lambda s: float(s["t"]))
+    jt = np.array([float(s["t"]) for s in in_window], dtype=float)
+    if float(jt[0]) - t_start > max_gap or t_end - float(jt[-1]) > max_gap:
+        raise ExtrinsicsError("joint feedback does not cover the full burst window")
+    max_dt = float(np.max(np.diff(jt)))
+    if not math.isfinite(max_dt) or max_dt > max_gap:
+        raise ExtrinsicsError(f"joint feedback gap {max_dt*1000:.1f} ms exceeds {max_gap*1000:.0f} ms")
+    if any(s.get("locked") is not True for s in in_window):
+        raise ExtrinsicsError("arm was not locked for the entire burst window")
+    q_arr = np.asarray([s["q"] for s in in_window], dtype=float)
+    if not np.isfinite(q_arr).all():
+        raise ExtrinsicsError("joint feedback contains non-finite joint angles")
+    drift = float(np.max(np.ptp(q_arr, axis=0)))
+    if not math.isfinite(drift) or drift > float(max_joint_drift_rad):
+        raise ExtrinsicsError(f"joint drift {drift:.4f} rad exceeds {max_joint_drift_rad:.4f} rad during burst")
+
+    return {
+        "uv_median": uv_med.tolist(),
+        "jitter_px": round(jitter_px, 4),
+        "q_median": np.median(q_arr, axis=0).tolist(),
+        "joint_drift_rad": round(drift, 5),
+        "window_s": round(span, 4),
+        "frame_count": len(frames),
+    }
+
+
+def pin_rig_digest(rig_path: Path | str, *, sha_path: Path | str | None = None) -> tuple[Path, str]:
+    """Write a sidecar `.sha256` pin file for a verified extrinsics rig JSON."""
+    rp = Path(rig_path)
+    digest = hashlib.sha256(rp.read_bytes()).hexdigest()
+    sp = Path(sha_path) if sha_path is not None else rp.with_suffix(".sha256")
+    tmp = sp.with_suffix(sp.suffix + ".tmp")
+    tmp.write_text(f"{digest}\n", encoding="utf-8")
+    tmp.replace(sp)
+    return sp, digest
+
+
+def verify_rig_pin(
+    rig_path: Path | str,
+    *,
+    sha_path: Path | str | None = None,
+    expected_serial: str | None = None,
+    expected_urdf_sha256: str | None = None,
+    expected_baseline_m: float | None = None,
+    baseline_tol_m: float = 1e-4,
+) -> Rig:
+    """Verify a pinned extrinsics rig's SHA-256 digest and hardware/URDF bindings before loading.
+
+    Adapted from Yakamoz-27/rebot-b601-pingpong (`docs/dm_calibration_port.md`).
+    """
+    rp = Path(rig_path)
+    sp = Path(sha_path) if sha_path is not None else rp.with_suffix(".sha256")
+    if not sp.is_file():
+        raise ExtrinsicsError(f"missing calibration pin file {sp}")
+    tokens = sp.read_text(encoding="utf-8").strip().split()
+    if not tokens:
+        raise ExtrinsicsError(f"empty calibration pin file {sp}")
+    expected_digest = tokens[0].lower()
+    try:
+        raw_bytes = rp.read_bytes()
+    except OSError as error:
+        raise ExtrinsicsError(f"cannot read calibration rig {rp}: {error}") from error
+    actual_digest = hashlib.sha256(raw_bytes).hexdigest().lower()
+    if actual_digest != expected_digest:
+        raise ExtrinsicsError(
+            f"calibration SHA-256 mismatch for {rp.name}: expected {expected_digest[:12]}, got {actual_digest[:12]}"
+        )
+    try:
+        raw = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ExtrinsicsError(f"{rp} is not valid JSON: {error}") from error
+    if not isinstance(raw, dict):
+        raise ExtrinsicsError(f"{rp} must decode to a JSON object")
+    if expected_serial is not None:
+        got_serial = str(raw.get("camera_serial") or raw.get("device") or "")
+        if got_serial != str(expected_serial):
+            raise ExtrinsicsError(
+                f"camera serial mismatch: rig pinned to {got_serial!r}, active camera is {expected_serial!r}"
+            )
+    if expected_urdf_sha256 is not None:
+        got_urdf = str(raw.get("urdf_sha256") or "")
+        if got_urdf.lower() != str(expected_urdf_sha256).lower():
+            raise ExtrinsicsError(
+                f"URDF digest mismatch: rig pinned to {got_urdf[:12]!r}, active URDF is {str(expected_urdf_sha256)[:12]!r}"
+            )
+    if expected_baseline_m is not None:
+        got_base = raw.get("stereo_baseline_m")
+        try:
+            got_base_f = float(got_base)
+        except (TypeError, ValueError):
+            got_base_f = float("nan")
+        if (
+            not math.isfinite(got_base_f)
+            or not math.isfinite(float(expected_baseline_m))
+            or abs(got_base_f - float(expected_baseline_m)) > float(baseline_tol_m)
+        ):
+            raise ExtrinsicsError(
+                f"stereo baseline mismatch: rig has {got_base!r}, active camera has {expected_baseline_m!r}"
+            )
+    return Rig.from_dict(raw, path=rp)

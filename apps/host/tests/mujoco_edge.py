@@ -65,6 +65,29 @@ def parse_gain_spec(spec_str: str | None, defaults: np.ndarray, ids: list[int]) 
     return out
 
 
+def compute_mujoco_mit_ctrl(
+    q_des: np.ndarray,
+    q: np.ndarray,
+    v_des: np.ndarray,
+    dq: np.ndarray,
+    tau_ff: np.ndarray,
+    kp: np.ndarray,
+    kd: np.ndarray,
+    effort_lim: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute `(ctrl, tau_net)` for MuJoCo when `kd` lives in implicit `dof_damping`.
+
+    Adapted from Yakamoz-27/rebot-b601-pingpong (`tools/dm_identify/closed_mj.cc`):
+    clipping only `kp*(q_des - q) + kd*v_des + tau_ff` before MuJoCo subtracts
+    `kd*dq` mis-clips fast moves. Clipping the full MIT torque `tau_net` and
+    writing `ctrl = tau_net + kd*dq` preserves implicit damping stability while
+    matching real motor torque saturation.
+    """
+    visc = kd * dq
+    tau_net = np.clip(kp * (q_des - q) + kd * (v_des - dq) + tau_ff, -effort_lim, effort_lim)
+    return tau_net + visc, tau_net
+
+
 class MujocoEdgeSimulator:
     """Simulates B601-RS MIT-mode trajectory playback in MuJoCo or analytical fallback."""
 
@@ -76,11 +99,17 @@ class MujocoEdgeSimulator:
         armature: np.ndarray | None = None,
         include_friction: bool = False,
         friction_scale: float = 1.0,
+        command_delay_ms: float = 0.0,
+        two_mass_stiffness: dict[int, float] | None = None,
+        two_mass_damping: dict[int, float] | None = None,
     ):
         self.physics_dt = float(physics_dt)
         self.armature = np.asarray(DEFAULT_ARMATURE if armature is None else armature, dtype=float)
         self.include_friction = bool(include_friction)
         self.friction_scale = float(friction_scale)
+        self.command_delay_ms = max(0.0, float(command_delay_ms))
+        self.two_mass_stiffness = dict(two_mass_stiffness or {})
+        self.two_mass_damping = dict(two_mass_damping or {})
         self.ids = list(traj.IDS)
         self.q = np.zeros(len(self.ids), dtype=float) if q_init is None else np.asarray(q_init, dtype=float).copy()
         self.dq = np.zeros_like(self.q)
@@ -108,6 +137,9 @@ class MujocoEdgeSimulator:
                 self._qadr = np.array([self._model.joint(n).qposadr[0] for n in names])
                 self._vadr = np.array([self._model.joint(n).dofadr[0] for n in names])
                 self._act = np.array([self._model.actuator(f"{n}_motor").id for n in names])
+                # compute_mujoco_mit_ctrl writes ctrl = tau_net + kd*dq so implicit dof_damping
+                # yields saturated tau_net; disable MuJoCo's pre-damping ctrlrange clip.
+                self._model.actuator_ctrllimited[self._act] = 0
                 self._model.dof_armature[self._vadr] = self.armature[: len(names)]
                 self._data.qpos[self._qadr] = self.q[: len(names)]
                 mujoco.mj_forward(self._model, self._data)
@@ -165,14 +197,36 @@ class MujocoEdgeSimulator:
                 self._data.qvel[self._vadr[:m_arm]] = 0.0
                 self._mj.mj_forward(self._model, self._data)
 
-            # Effective diagonal inertia for analytical MIT integrator (reflected rotor + link approx).
-            j_eff = np.array([0.08, 0.14, 0.10, 0.025, 0.02, 0.015, 0.01])[:n] + self.armature[:n]
+            # Effective diagonal inertia for analytical MIT integrator (link + reflected rotor).
+            # For two-mass joints, rotor armature is integrated separately so it is not double-counted.
+            j_link = np.array([0.08, 0.14, 0.10, 0.025, 0.02, 0.015, 0.01])[:n]
+            j_eff = j_link + self.armature[:n]
+            has_two_mass = bool(self.two_mass_stiffness)
+            if has_two_mass:
+                for j_idx, k_stiff in self.two_mass_stiffness.items():
+                    if 0 <= j_idx < n and k_stiff > 0.0:
+                        j_eff[j_idx] = j_link[j_idx]
             limits = np.vstack([b601_ik.LIMITS, np.array([[0.0, 5.2]])])[:n]
 
             samples = []
             max_err_val = 0.0
             max_err_motor = ids[0]
             prev_t = float(waypoints[0]["t"])
+
+            # Two-mass rotor state (optional, for compliant joints like J2/J3) and
+            # previous setpoint for fractional command-delay effort blending.
+            rotor_q = q.copy()
+            rotor_dq = np.zeros(n, dtype=float)
+            if has_two_mass and n >= 6:
+                g0 = b601_ik.gravity_torques(q[:6])
+                for j_idx, k_stiff in self.two_mass_stiffness.items():
+                    if 0 <= j_idx < min(n, 6) and k_stiff > 0.0:
+                        q[j_idx] -= float(g0[j_idx]) / float(k_stiff)
+
+            prev_q_des = np.asarray(waypoints[0]["q"], dtype=float)
+            prev_v_des = np.asarray(waypoints[0].get("v") or np.zeros(n), dtype=float)
+            prev_tau_ff = np.asarray(waypoints[0].get("tau") or np.zeros(n), dtype=float)
+            delay_s = self.command_delay_ms * 1e-3
 
             for idx, wp in enumerate(waypoints):
                 t_wp = float(wp["t"])
@@ -186,19 +240,31 @@ class MujocoEdgeSimulator:
                 sub_dt = dt_wp / substeps if idx > 0 else self.physics_dt
                 tau_applied = np.zeros(n, dtype=float)
 
-                for _ in range(substeps):
+                for sub_k in range(substeps):
+                    frac = min(1.0, max(0.0, (delay_s - sub_k * sub_dt) / max(sub_dt, 1e-9))) if delay_s > 0.0 else 0.0
                     if self.backend == "mujoco" and self._model is not None:
                         m_arm = min(n, len(self._qadr))
                         q_m = self._data.qpos[self._qadr[:m_arm]]
                         dq_m = self._data.qvel[self._vadr[:m_arm]]
-                        # kd is in dof_damping for implicit stability; apply kd*v_des as feedforward.
-                        tau_m = kp[:m_arm] * (q_des[:m_arm] - q_m) + kd[:m_arm] * v_des[:m_arm] + tau_ff[:m_arm]
-                        tau_m = np.clip(tau_m, -effort_lim[:m_arm], effort_lim[:m_arm])
-                        self._data.ctrl[self._act[:m_arm]] = tau_m
+                        ctrl_cur, tau_cur = compute_mujoco_mit_ctrl(
+                            q_des[:m_arm], q_m, v_des[:m_arm], dq_m, tau_ff[:m_arm],
+                            kp[:m_arm], kd[:m_arm], effort_lim[:m_arm],
+                        )
+                        if frac > 0.0:
+                            ctrl_prev, tau_prev = compute_mujoco_mit_ctrl(
+                                prev_q_des[:m_arm], q_m, prev_v_des[:m_arm], dq_m, prev_tau_ff[:m_arm],
+                                kp[:m_arm], kd[:m_arm], effort_lim[:m_arm],
+                            )
+                            tau_net = tau_cur + frac * (tau_prev - tau_cur)
+                            ctrl_m = tau_net + kd[:m_arm] * dq_m
+                        else:
+                            tau_net = tau_cur
+                            ctrl_m = ctrl_cur
+                        self._data.ctrl[self._act[:m_arm]] = ctrl_m
                         self._mj.mj_step(self._model, self._data)
                         q[:m_arm] = self._data.qpos[self._qadr[:m_arm]]
                         dq[:m_arm] = self._data.qvel[self._vadr[:m_arm]]
-                        tau_applied[:m_arm] = tau_m - kd[:m_arm] * dq_m
+                        tau_applied[:m_arm] = tau_net
                         if n > m_arm:
                             q[m_arm:] = q_des[m_arm:]
                             dq[m_arm:] = v_des[m_arm:]
@@ -207,12 +273,41 @@ class MujocoEdgeSimulator:
                         g_arm = b601_ik.gravity_torques(q[: min(n, 6)]) if n >= 6 else np.zeros(n)
                         g_full = np.zeros(n, dtype=float)
                         g_full[: len(g_arm)] = g_arm
-                        tau_cmd = kp * (q_des - q) + kd * (v_des - dq) + tau_ff
-                        tau_applied = np.clip(tau_cmd, -effort_lim, effort_lim)
+                        sense_q = q.copy()
+                        sense_dq = dq.copy()
+                        if has_two_mass:
+                            for j_idx, k_stiff in self.two_mass_stiffness.items():
+                                if 0 <= j_idx < n and k_stiff > 0.0:
+                                    sense_q[j_idx] = rotor_q[j_idx]
+                                    sense_dq[j_idx] = rotor_dq[j_idx]
+                        tau_cur = np.clip(kp * (q_des - sense_q) + kd * (v_des - sense_dq) + tau_ff, -effort_lim, effort_lim)
+                        if frac > 0.0:
+                            tau_prev = np.clip(
+                                kp * (prev_q_des - sense_q) + kd * (prev_v_des - sense_dq) + prev_tau_ff,
+                                -effort_lim, effort_lim,
+                            )
+                            tau_motor = tau_cur + frac * (tau_prev - tau_cur)
+                        else:
+                            tau_motor = tau_cur
+                        tau_link = tau_motor.copy()
+                        if has_two_mass:
+                            for j_idx, k_stiff in self.two_mass_stiffness.items():
+                                if 0 <= j_idx < n and k_stiff > 0.0:
+                                    c_damp = float(self.two_mass_damping.get(j_idx, 0.0))
+                                    load = float(k_stiff) * (rotor_q[j_idx] - q[j_idx]) + c_damp * (rotor_dq[j_idx] - dq[j_idx])
+                                    rotor_ddq = (tau_motor[j_idx] - load) / max(float(self.armature[j_idx]), 1e-4)
+                                    rotor_dq[j_idx] += rotor_ddq * sub_dt
+                                    rotor_q[j_idx] += rotor_dq[j_idx] * sub_dt
+                                    tau_link[j_idx] = load
+                        tau_applied = tau_motor
                         tau_fric = traj.friction_ff(dq, self.friction_scale) if self.include_friction else np.zeros(n)
-                        ddq = (tau_applied - g_full - tau_fric) / j_eff
+                        ddq = (tau_link - g_full - tau_fric) / j_eff
                         dq = dq + ddq * sub_dt
                         q = np.clip(q + dq * sub_dt, limits[:, 0] - 0.05, limits[:, 1] + 0.05)
+
+                prev_q_des = q_des
+                prev_v_des = v_des
+                prev_tau_ff = tau_ff
 
                 errs = np.abs(q_des - q)
                 j_worst = int(np.argmax(errs))
