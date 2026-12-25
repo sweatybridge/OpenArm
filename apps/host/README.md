@@ -86,7 +86,10 @@ app/
   calib.py                intrinsics: load, rescale, fingerprint
   calibrate_intrinsics.py checkerboard fit -> work/calib/<device>.json
   calibrate_extrinsics.py capture -> base-tag rig or tool-tip sweep -> extrinsics-<mount>.json
-  extrinsics.py           the rig: DLT + LM, covariance, predicted click error
+  extrinsics.py           the rig: DLT + LM, burst/pinning guards, covariance, predicted click error
+  calib_guard.py          12-DOF Huber-IRLS eye-to-hand tag solver with conditioning & hold-out checks
+  live_trace.py           non-blocking binary servo telemetry, ordinal freshness tracker, camera-servo join
+  tool_props.py           G-code printed mass/COM/inertia integrator & parallel-axis combiner
   witness.py              did the camera move? background patches, arm masked
   sweep.py                the fixed eight-pose calibration sweep + clearance check
   auto_calibrate.py       drives the sweep, grabs the stills, finds the tip
@@ -94,19 +97,22 @@ app/
   mediamtx.py             MediaMTX control API: record a sweep, find its segments
   sweep_video.py          the sweep's pose log -> the recorded frame for each pose
   plan_to_target.py       plan(): target + pose -> trajectory (CLI and gateway)
-  traj.py                 payload assembly + the player's schema checks
-  b601_ik.py             the URDF transcription, model reference for the docs
+  traj.py                 payload assembly, friction feedforward + the player's schema checks
+  b601_ik.py              the B601-RS URDF transcription, FK/IK & gravity model
+  so101_ik.py             the SO-101 URDF transcription & FK/IK model
+  multi_arm.py            multi-arm workspace & partner-arm coordination helpers
   base_marker.py          the base ArUco tag: printable sheet, placement spec, PnP pose
   make_cert.py            local CA + leaf certificate for the phone (writes config/tls/)
   healthcheck.py          compose healthcheck for the capture service
 
 substrate/                Postgres substrate: pgrx rebot_kinematics, 6 migrations, migrate.py,
                           store/RPC client, workflow activity service, unified test runner
-web/                      phone page, shared api/stream/video/geometry modules, reach, locate
-tests/                    selftest.py (the whole pipeline, no hardware), browser_check.py (Chromium),
-                          agent_eval.py (chat trajectories against the model)
+web/                      phone page, shared api/stream/video/geometry modules, reach, locate, WebGL CAD viewer
+tests/                    selftest.py (full offline pipeline), mujoco_edge.py (CPU MIT digital twin),
+                          preflight_check.py (read-only FK ruler check), servo_report.py, sysid.py,
+                          test_pingpong_p0_p1.py, test_pingpong_non_rl_v2.py, browser_check.py, agent_eval.py
 deploy/                   mediamtx.yml
-docs/                     phone-camera.md, arm_model.png
+docs/                     phone-camera.md, xharness-benchmarks.md, arm_model.png
 config/                   tls + bootstrap + calib/ (bench-default intrinsics, durable)
 work/                     captures, calib cache, tags, out, recordings (disposable)
 ```

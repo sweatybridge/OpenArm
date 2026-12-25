@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.74"
 description = "Single-binary B601-RS edge player: stream a joint-space trajectory JSON over SocketCAN"
 license = "MIT"
+repository = "https://github.com/sweatybridge/OpenArm"
 
 [[bin]]
 name = "rebot-edge"
