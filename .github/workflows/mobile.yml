@@ -37,6 +37,7 @@ on:
       - "apps/mobile/**"
       - "apps/host/web/**"
       - ".github/workflows/mobile.yml"
+  workflow_dispatch:
 
 defaults:
   run:
@@ -47,6 +48,8 @@ jobs:
     runs-on: ubuntu-latest
     container: swift:6.0
     timeout-minutes: 20
+    outputs:
+      testflight_configured: ${{ steps.tf_gate.outputs.configured }}
     steps:
       - uses: actions/checkout@v5
       - name: Show Swift version
@@ -58,13 +61,23 @@ jobs:
       - name: Run core tests
         working-directory: apps/mobile/RebotCore
         run: swift test
+      - name: Check TestFlight signing configuration
+        id: tf_gate
+        env:
+          ASC_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$ASC_KEY_BASE64" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] && [ -n "$APPLE_TEAM_ID" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::TestFlight publish skipped — set the APP_STORE_CONNECT_API_KEY_BASE64, APP_STORE_CONNECT_API_KEY_ID, APP_STORE_CONNECT_API_ISSUER_ID and APPLE_TEAM_ID secrets to enable it."
+          fi
 
   ios-sdk-tests:
-    # Intel pool: the arm64 macos-15 pool has a capacity incident where jobs
-    # queue for 15 min and are cancelled (actions/runner#4833). Xcode 16 here
-    # still satisfies the Xcode 15+ requirement; the simulator build is
-    # architecture-agnostic.
-    runs-on: macos-15-intel
+    runs-on: macos-15
     continue-on-error: true
     timeout-minutes: 45
     env:
@@ -90,7 +103,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: apps/mobile/.spm
-          key: spm-packages
+          # Include repository and arch in the key: SPM stores absolute checkout
+          # paths inside workspace-state.json (so repo renames invalidate cache).
+          key: spm-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.repository }}-${{ hashFiles('apps/mobile/project.yml', 'apps/mobile/RebotCore/Package.swift') }}
       - name: Resolve package dependencies
         run: xcodebuild -resolvePackageDependencies -project RebotCapture.xcodeproj -scheme RebotCapture -clonedSourcePackagesDirPath "$CLONED_SOURCE_PACKAGES_DIR_PATH"
       - name: Build and test against the iOS SDK
@@ -115,10 +130,11 @@ jobs:
   # Automatic signing via an App Store Connect API key (-allowProvisioningUpdates)
   # means Xcode manages the distribution cert + App Store profile itself, so the
   # only secrets needed are the API key (.p8), its id/issuer, and the team id.
-  # The job no-ops with a notice until those secrets are set.
+  # Gated by core-tests so unconfigured repos never allocate a macOS runner.
   testflight:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: macos-15-intel
+    needs: core-tests
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.core-tests.outputs.testflight_configured == 'true'
+    runs-on: macos-15
     timeout-minutes: 45
     env:
       ASC_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
@@ -127,37 +143,19 @@ jobs:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       CLONED_SOURCE_PACKAGES_DIR_PATH: ${{ github.workspace }}/apps/mobile/.spm
     steps:
-      # The gate runs before actions/checkout, so it cannot inherit the
-      # defaults' apps/mobile working directory (it does not exist yet).
-      - name: Check TestFlight signing configuration
-        id: gate
-        working-directory: ${{ github.workspace }}
-        run: |
-          if [ -n "$ASC_KEY_BASE64" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] && [ -n "$APPLE_TEAM_ID" ]; then
-            echo "configured=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::TestFlight publish skipped — set the APP_STORE_CONNECT_API_KEY_BASE64, APP_STORE_CONNECT_API_KEY_ID, APP_STORE_CONNECT_API_ISSUER_ID and APPLE_TEAM_ID secrets to enable it."
-          fi
       - uses: actions/checkout@v5
-        if: steps.gate.outputs.configured == 'true'
       - name: Install XcodeGen
-        if: steps.gate.outputs.configured == 'true'
         run: command -v xcodegen || brew install xcodegen
       - name: Generate fixtures from the guide's web JS
-        if: steps.gate.outputs.configured == 'true'
         run: node tools/gen_fixtures.js RebotCore/Tests/RebotCoreTests/Fixtures "$GITHUB_WORKSPACE"
       - name: Generate Xcode project
-        if: steps.gate.outputs.configured == 'true'
         run: xcodegen generate
       - name: Cache SPM checkouts
-        if: steps.gate.outputs.configured == 'true'
         uses: actions/cache@v4
         with:
           path: apps/mobile/.spm
-          key: spm-packages
+          key: spm-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.repository }}-${{ hashFiles('apps/mobile/project.yml', 'apps/mobile/RebotCore/Package.swift') }}
       - name: Write App Store Connect API key
-        if: steps.gate.outputs.configured == 'true'
         run: |
           python3 - "$RUNNER_TEMP/AuthKey.p8" <<'PY'
           import base64, os, sys
@@ -165,7 +163,6 @@ jobs:
           PY
           echo "AUTH_KEY_PATH=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
       - name: Archive (Release, automatic signing)
-        if: steps.gate.outputs.configured == 'true'
         run: >
           xcodebuild archive
           -project RebotCapture.xcodeproj
@@ -181,7 +178,6 @@ jobs:
           CODE_SIGN_STYLE=Automatic
           DEVELOPMENT_TEAM="$APPLE_TEAM_ID"
       - name: Export IPA
-        if: steps.gate.outputs.configured == 'true'
         run: |
           cat > "$RUNNER_TEMP/exportOptions.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -208,7 +204,6 @@ jobs:
       # is ever removed from Xcode. The API key must be named AuthKey_<id>.p8 in
       # one of altool's search paths.
       - name: Upload to TestFlight
-        if: steps.gate.outputs.configured == 'true'
         run: |
           IPA=$(find "$RUNNER_TEMP/export" -name '*.ipa' | head -1)
           echo "Uploading $IPA"
