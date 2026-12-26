@@ -1158,19 +1158,6 @@ def move_one(body):
         gs = summarize_grasp_telemetry(telemetry)
         if gs is not None:
             answer["grasp_summary"] = gs
-        if probe_windows is not None and not aborted:
-            try:
-                thresh = uncap_probe.parse_thresholds(body.get("probe_thresholds"))
-            except ValueError:
-                thresh = uncap_probe.ProbeThresholds()
-            answer["probe_result"] = uncap_probe.evaluate_uncap_cycle(
-                trajectory,
-                telemetry,
-                windows=probe_windows,
-                so101_baseline_loads=so101_baseline_loads,
-                so101_probe_samples=so101_probe_samples,
-                thresholds=thresh,
-            )
     return answer
 
 
