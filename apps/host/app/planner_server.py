@@ -68,6 +68,7 @@ import numpy as np  # noqa: E402
 import b601_ik  # noqa: E402
 import multi_arm  # noqa: E402
 import object_priors  # noqa: E402
+import probe_telemetry  # noqa: E402
 import so101_ik  # noqa: E402
 import sweep  # noqa: E402
 import traj  # noqa: E402
@@ -1377,7 +1378,7 @@ def execute_one(body):
         or ("so101" if trajectory.get("arm_kind") == "so101" else "b601")
     ).strip()
     spec = get_arm_spec(arm_id)
-    probe_windows = None
+    probe_plan = None
     so101_baseline_loads = None
     so101_probe_samples: list[dict] = []
     poll_stop = threading.Event()
@@ -1392,8 +1393,8 @@ def execute_one(body):
         status, payload = edge_request("POST", path, body=trajectory, timeout=PLAY_TIMEOUT, arm=spec.arm_id)
     else:
         query = _b601_play_query(body)
-        probe_windows = uncap_probe.detect_probe_windows(trajectory)
-        if probe_windows is not None and body.get("monitor_partner", True) is not False:
+        probe_plan = probe_telemetry.detect_probe_plan(trajectory)
+        if probe_plan is not None and probe_plan.get("monitor_partner") and body.get("monitor_partner", True) is not False:
             reg = get_arm_registry()
             if "so101" in reg:
                 try:
@@ -1449,19 +1450,21 @@ def execute_one(body):
         gs = summarize_grasp_telemetry(telemetry)
         if gs is not None:
             answer["grasp_summary"] = gs
-        if probe_windows is not None and not aborted:
+        if probe_plan is not None and not aborted:
             try:
                 thresh = uncap_probe.parse_thresholds(body.get("probe_thresholds"))
             except ValueError:
                 thresh = uncap_probe.ProbeThresholds()
-            answer["probe_result"] = uncap_probe.evaluate_uncap_cycle(
+            pr = probe_telemetry.evaluate_trajectory_probe(
                 trajectory,
                 telemetry,
-                windows=probe_windows,
+                probe_plan=probe_plan,
                 so101_baseline_loads=so101_baseline_loads,
                 so101_probe_samples=so101_probe_samples,
-                thresholds=thresh,
+                uncap_thresholds=thresh,
             )
+            if pr is not None:
+                answer["probe_result"] = pr
     return answer
 
 

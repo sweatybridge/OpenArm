@@ -124,6 +124,10 @@ jobs:
         run: python -m unittest tests/test_pcp_p0.py -v
       - name: Run SO-101 kinematics and dual-arm mock-edge tests
         run: python -m unittest tests/test_so101_multi_arm.py -v
+      - name: Run generalized probe telemetry and routing unit tests
+        run: python -m unittest tests/test_probe_telemetry.py -v
+      - name: Verify probe routing eval harness (offline)
+        run: python tests/probe_routing_eval.py --offline
       - name: Run multi-arm orchestration unit tests
         run: python -m unittest tests/test_multi_arm_orchestration.py -v
       - name: Run the offline selftest

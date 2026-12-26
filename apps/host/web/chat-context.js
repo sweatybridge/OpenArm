@@ -135,7 +135,7 @@
     if (result.executed) {
       const eff = result.effect && result.effect.status ? " (effect: " + result.effect.status + ")" : "";
       const pr = result.probe_result && result.probe_result.verdict
-        ? " (probe: " + result.probe_result.verdict + ")" : "";
+        ? " (probe" + (result.probe_result.probe_kind ? ":" + result.probe_result.probe_kind : "") + "=" + result.probe_result.verdict + ")" : "";
       return "executed" + eff + pr;
     }
     if (result.plan_id || result.duration_s) {
@@ -305,10 +305,14 @@
       }
       if (parsed.probe_result && typeof parsed.probe_result === "object") {
         compact.probe_result = {
-          detached: Boolean(parsed.probe_result.detached),
+          probe_kind: parsed.probe_result.probe_kind || null,
           verdict: parsed.probe_result.verdict || null,
-          twist_tq6_peak_nm: parsed.probe_result.twist_tq6_peak_nm ?? null,
         };
+        if (parsed.probe_result.detached !== undefined) compact.probe_result.detached = Boolean(parsed.probe_result.detached);
+        if (parsed.probe_result.closure_hint) compact.probe_result.closure_hint = parsed.probe_result.closure_hint;
+        if (parsed.probe_result.contact_detected !== undefined) compact.probe_result.contact_detected = Boolean(parsed.probe_result.contact_detected);
+        if (parsed.probe_result.estimated_payload_class) compact.probe_result.estimated_payload_class = parsed.probe_result.estimated_payload_class;
+        if (parsed.probe_result.twist_tq6_peak_nm !== undefined) compact.probe_result.twist_tq6_peak_nm = parsed.probe_result.twist_tq6_peak_nm;
       }
       const encoded = JSON.stringify(compact);
       if (encoded.length < msg.content.length) {

@@ -17,6 +17,8 @@ import time
 from pathlib import Path
 
 VALID_FORCE_PROFILES = ("gentle", "standard", "firm")
+VALID_CLOSURE_TYPES = ("screw", "snap", "flip", "cork", "none", "unknown")
+VALID_PAYLOAD_CLASSES = ("light", "moderate", "heavy_or_stuck")
 _KEY_RE = re.compile(r"[^a-z0-9._-]+")
 
 
@@ -59,6 +61,28 @@ def validate_prior_fields(body: dict) -> dict:
                 f"'recommended_force_profile' must be one of {', '.join(VALID_FORCE_PROFILES)}"
             )
 
+    closure = body.get("closure_type")
+    if closure is not None:
+        closure = str(closure).strip().lower()
+        if closure not in VALID_CLOSURE_TYPES:
+            raise ValueError(
+                f"'closure_type' must be one of {', '.join(VALID_CLOSURE_TYPES)}"
+            )
+
+    payload_class = body.get("payload_class")
+    if payload_class is not None:
+        payload_class = str(payload_class).strip().lower()
+        if payload_class not in VALID_PAYLOAD_CLASSES:
+            raise ValueError(
+                f"'payload_class' must be one of {', '.join(VALID_PAYLOAD_CLASSES)}"
+            )
+
+    meta = dict(body.get("meta")) if isinstance(body.get("meta"), dict) else {}
+    if closure is not None:
+        meta["closure_type"] = closure
+    if payload_class is not None:
+        meta["payload_class"] = payload_class
+
     out = {
         "object_key": key,
         "label": str(body.get("label") or key)[:120],
@@ -71,7 +95,7 @@ def validate_prior_fields(body: dict) -> dict:
         "breakaway_tq6_nm": _opt_finite(body.get("breakaway_tq6_nm"), "breakaway_tq6_nm", 0.0, 20.0),
         "pitch_mm_per_rev": _opt_finite(body.get("pitch_mm_per_rev"), "pitch_mm_per_rev", 0.0, 10.0),
         "last_plan_id": str(body.get("last_plan_id") or "")[:64] or None,
-        "meta": body.get("meta") if isinstance(body.get("meta"), dict) else {},
+        "meta": meta,
     }
     return out
 
@@ -119,6 +143,11 @@ class ObjectPriorStore:
             d = dict(zip(cols, row))
         if d.get("updated_at") is not None and not isinstance(d["updated_at"], str):
             d["updated_at"] = d["updated_at"].isoformat()
+        meta = d.get("meta") if isinstance(d.get("meta"), dict) else {}
+        if meta.get("closure_type") is not None:
+            d["closure_type"] = meta["closure_type"]
+        if meta.get("payload_class") is not None:
+            d["payload_class"] = meta["payload_class"]
         return d
 
     def list_priors(self, limit: int = 50) -> list[dict]:
@@ -138,7 +167,7 @@ class ObjectPriorStore:
                 return [self._row_to_dict(r) for r in rows]
             except Exception as exc:  # noqa: BLE001
                 logging.warning("PG object_priors list failed, falling back to file: %s", exc)
-        items = list(self._read_file().values())
+        items = [self._row_to_dict(v) for v in self._read_file().values()]
         items.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
         return items[:lim]
 
@@ -191,7 +220,7 @@ class ObjectPriorStore:
 
         data = self._read_file()
         if key and key in data:
-            out = dict(data[key])
+            out = self._row_to_dict(data[key])
             out["match_kind"] = "exact_key"
             return out
         if diam is not None:
@@ -206,7 +235,7 @@ class ObjectPriorStore:
                     best = item
                     best_diff = diff
             if best is not None:
-                out = dict(best)
+                out = self._row_to_dict(best)
                 out["match_kind"] = "diameter_mm"
                 return out
         return None
@@ -279,4 +308,4 @@ class ObjectPriorStore:
         merged["updated_at"] = now_iso
         data[fields["object_key"]] = merged
         self._write_file(data)
-        return dict(merged)
+        return self._row_to_dict(merged)

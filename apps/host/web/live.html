@@ -1885,7 +1885,7 @@ const AGENT_TOOLS = [
     type: "function",
     function: {
       name: "move_arm",
-      description: "Plan one arm's queued markers into a trajectory. execute=false plans only and returns the summary -- do that first. execute=true also moves the arm when the host allows it, and returns visual effect verification (effect.status), B601 grasp_summary (stiffness_nm_per_rad, deformation_rad, latched_reason, slip_escalations, suggested_profile), and probe_result (detached, verdict, lift_arm_tau_err_nm, so101_load_delta_pct, cap_held_in_lift) whenever a queued twist marker sets twist_probe_lift_mm > 0. Pass gripper_force_profile ('gentle' 1.5 Nm for hollow/soft objects, 'standard' 2.2 Nm for bottles/everyday objects, 'firm' 3.5 Nm for rigid tools).",
+      description: "Plan one arm's queued markers into a trajectory. execute=false plans only and returns the summary -- do that first. execute=true also moves the arm when the host allows it, and returns visual effect verification (effect.status), B601 grasp_summary (stiffness_nm_per_rad, deformation_rad, latched_reason, slip_escalations, suggested_profile), and probe_result (probe_kind: twist_detachment | twist_resistance | grasp_lift | press_contact | slide_friction, verdict, detached?, closure_hint?, contact_detected?, estimated_payload_class?). Pass gripper_force_profile ('gentle' 1.5 Nm for hollow/soft objects, 'standard' 2.2 Nm for bottles/everyday objects, 'firm' 3.5 Nm for rigid tools).",
       parameters: {
         type: "object",
         properties: {
@@ -1952,6 +1952,8 @@ const AGENT_TOOLS = [
           uncap_step_deg: { type: "number", description: "step angle used during probing (e.g. 90)" },
           breakaway_tq6_nm: { type: "number", description: "peak breakaway wrist torque from probe_result" },
           pitch_mm_per_rev: { type: "number", description: "estimated thread pitch in mm/rev" },
+          closure_type: { type: "string", enum: ["screw", "snap", "flip", "cork", "none", "unknown"], description: "discovered lid/closure mechanism" },
+          payload_class: { type: "string", enum: ["light", "moderate", "heavy_or_stuck"], description: "apparent lifted payload class from grasp_lift probe_result" },
         },
         additionalProperties: false,
       },
@@ -3150,10 +3152,10 @@ function systemPrompt() {
     "- pixel_to_arm(u, v, height_m?, camera?): read-only check of the tool-tip point for a pixel in cam1 or cam2, whether it is reachable (including per-arm reachability in arms_reach when multi-arm), and if out of range, suggested_height_m / suggested_pixel.",
     "- triangulate_pixel(u1, v1, u2, v2): when BOTH Cam 1 and Cam 2 have active poses, triangulate the object's center seen in both views to exact parallax-free 3D (x, y, z) and height_m without guessing height, plus per-arm reachability.",
     "- arm_to_pixel(x, y, z, camera?): where an arm point lands in Cam 1 (and Cam 2 when active); use it to check yourself.",
-    "- add_marker(u, v, height_m?, action?, yaw_deg?, close_width_mm?, twist_deg?, twist_step_deg?, twist_lift_mm?, twist_release?, camera?, u2?, v2?, arm?): queue a numbered target (pass arm='b601'|'so101' in multi-arm mode; defaults to odd=grasp, even=release per arm). When the object is visible in both cameras, pass its center in Cam 1 as (u, v) AND its center in Cam 2 as (u2, v2) to triangulate the exact 3D center across both views. Pass action='press' for closed-gripper vertical presses (buttons/bells/staplers), action='slide_to' for direct lateral slides, action='twist' for multi-turn bottle caps/knobs (twist_deg>0 CCW unscrew, twist_release=false to keep gripping and lift off), or action='hover'/'keep' to move without changing the gripper.",
+    "- add_marker(u, v, height_m?, action?, yaw_deg?, close_width_mm?, twist_deg?, twist_step_deg?, twist_lift_mm?, twist_open_width_mm?, twist_rewind_lift_mm?, twist_probe_lift_mm?, twist_release?, camera?, u2?, v2?, arm?): queue a numbered target (pass arm='b601'|'so101' in multi-arm mode; defaults to odd=grasp, even=release per arm). When the object is visible in both cameras, pass its center in Cam 1 as (u, v) AND its center in Cam 2 as (u2, v2) to triangulate the exact 3D center across both views. Pass action='press' for closed-gripper vertical presses (buttons/bells/staplers), action='slide_to' for direct lateral slides/wipes, action='twist' for bottle caps/knobs (twist_deg>0 CCW unscrew, twist_probe_lift_mm=12 for cap detachment probe, twist_probe_lift_mm=0 for rotary knobs/dials, twist_release=false to keep gripping and lift off), or action='hover'/'keep' to move without changing the gripper.",
     "- add_via(u, v, height_m?, camera?, arm?): attach a pass-through point to the last marker (optionally scoped to arm); the arm crosses it without stopping on the way to that marker (max 5 per marker).",
     "- clear_markers(arm?): drop queued targets (all arms by default, or pass arm='b601'|'so101' to clear just one arm).",
-    "- move_arm(execute, arm?, gripper_force_profile?, gripper_max_torque?): plan one arm's queued markers; execute=false plans without moving. execute=true moves the arm and returns visual effect verification (effect.status), B601 grasp_summary (stiffness_nm_per_rad, deformation_rad, latched_reason, slip_escalations, suggested_profile), and probe_result (detached, verdict, lift_arm_tau_err_nm, so101_load_delta_pct, cap_held_in_lift) when twist_probe_lift_mm > 0.",
+    "- move_arm(execute, arm?, gripper_force_profile?, gripper_max_torque?): plan one arm's queued markers; execute=false plans without moving. execute=true moves the arm and returns visual effect verification (effect.status), B601 grasp_summary (stiffness_nm_per_rad, deformation_rad, latched_reason, slip_escalations, suggested_profile), and probe_result (probe_kind: twist_detachment | twist_resistance | grasp_lift | press_contact | slide_friction, verdict, detached?, closure_hint?, contact_detected?, estimated_payload_class?).",
     "- lookup_object_prior(object_key?, cap_diameter_mm?): check calibrated physical priors before uncapping or grasping an unfamiliar object.",
     "- save_object_prior(...): persist calibrated uncap_turns, stiffness, and force profile after probing succeeds.",
     ...(isMultiArm ? [
@@ -3191,9 +3193,9 @@ function systemPrompt() {
     ...(Array.isArray(RUNTIME_PROTOCOL_LINES) && RUNTIME_PROTOCOL_LINES.length ? ["", ...RUNTIME_PROTOCOL_LINES] : [
       "",
       "Experimental probing & adaptive grasping protocol (atomic probe-before-commit):",
-      "- Before uncapping/unscrewing or grasping an unfamiliar container, call lookup_object_prior(object_key?, cap_diameter_mm?) first.",
-      "- When lookup_object_prior returns found=false: probe screw caps one 90 deg stroke at a time (action='twist', twist_deg=90, twist_step_deg=90, twist_open_width_mm=55, twist_probe_lift_mm=12) via move_arm(false) then move_arm(true), read probe_result.detached + capture_view() between strokes, stop on detached=true (cap 5 turns), and call save_object_prior(...).",
-      "- After every physical B601 move, inspect grasp_summary (latched_reason, stiffness_nm_per_rad, deformation_rad, slip_escalations, suggested_profile) and adapt gripper_force_profile if deformation_cap or repeated slip occurred.",
+      "- Before uncapping/opening or grasping an unfamiliar object, call lookup_object_prior(object_key?, cap_diameter_mm?) first.",
+      "- Select the probe matching the task description (when found=false): fragile grasp -> action='grasp' with gripper_force_profile='gentle'; heavy/stuck check -> action='grasp' with 'standard' (read grasp_lift); screw cap -> 90 deg action='twist' + twist_probe_lift_mm=12 (read detached); unknown lid/closure -> exploratory 20 deg action='twist' + twist_probe_lift_mm=12 with 'gentle' (read closure_hint); rotary knob/dial -> action='twist' with twist_probe_lift_mm=0 (read twist_resistance); button/bell -> action='press' (read press_contact); slide/wipe -> action='slide_to' (read slide_friction).",
+      "- After every physical B601 move, inspect grasp_summary and probe_result, adapt force profile if deformation_cap or repeated slip occurred, and call save_object_prior(...) once calibrated.",
     ]),
     "",
     hasDual
@@ -3458,6 +3460,7 @@ const TOOL_ALLOWED_ARGS = {
     "object_key", "label", "cap_diameter_mm", "stiffness_nm_per_rad",
     "recommended_force_profile", "recommended_max_torque_nm",
     "uncap_turns", "uncap_step_deg", "breakaway_tq6_nm", "pitch_mm_per_rev",
+    "closure_type", "payload_class",
   ],
   capture_view: [],
   list_library: [],
