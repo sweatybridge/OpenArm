@@ -907,10 +907,7 @@ DECLARE
   fit jsonb;
   smap jsonb;
 BEGIN
-  SELECT urdf INTO urdf_text FROM world.robot_model ORDER BY created_at LIMIT 1;
-  IF urdf_text IS NULL THEN
-    RAISE EXCEPTION 'no robot model seeded (world.robot_model)';
-  END IF;
+  urdf_text := _robot_urdf_for(p_arm_id);
   SELECT config_doc INTO cfg FROM world.arm_config WHERE arm_id = p_arm_id;
   IF cfg IS NULL THEN
     RAISE EXCEPTION 'no arm config seeded (world.arm_config) for arm %', p_arm_id;
@@ -1035,10 +1032,7 @@ CREATE OR REPLACE FUNCTION _plan_context(
 DECLARE
   sag jsonb;
 BEGIN
-  SELECT urdf INTO urdf_text FROM world.robot_model ORDER BY created_at LIMIT 1;
-  IF urdf_text IS NULL THEN
-    RAISE EXCEPTION 'no robot model seeded (world.robot_model)';
-  END IF;
+  urdf_text := _robot_urdf_for(p_arm_id);
   SELECT config_doc INTO cfg FROM world.arm_config WHERE arm_id = p_arm_id;
   IF cfg IS NULL THEN
     RAISE EXCEPTION 'no arm config seeded (world.arm_config) for arm %', p_arm_id;

@@ -79,8 +79,6 @@ def cleanup(store):
         # Coverage-workflow fixture from the ad-hoc validation, if present.
         c.execute("DELETE FROM evidence.execution_hold WHERE exec_id='wfc_exec'")
         c.execute("DELETE FROM evidence.execution WHERE exec_id='wfc_exec'")
-        c.execute("DELETE FROM evidence.oracle_hold WHERE verdict_id IN "
-                  "(SELECT id FROM evidence.oracle_verdict WHERE exec_id='wfc_exec')")
         c.execute("DELETE FROM evidence.oracle_verdict WHERE exec_id='wfc_exec'")
         c.execute("DELETE FROM evidence.telemetry WHERE exec_id='wfc_exec'")
         c.execute("DELETE FROM evidence.media_fragment WHERE episode_id='wfc_ep'")
@@ -94,8 +92,6 @@ def cleanup(store):
             c.execute("DELETE FROM evidence.still WHERE episode_id=%s", ("exec-" + pid,))
             c.execute("DELETE FROM evidence.execution WHERE exec_id=%s OR plan_id=%s",
                       (pid, pid))
-            c.execute("DELETE FROM evidence.oracle_hold WHERE verdict_id IN "
-                      "(SELECT id FROM evidence.oracle_verdict WHERE exec_id=%s)", (pid,))
             c.execute("DELETE FROM evidence.oracle_verdict WHERE exec_id=%s", (pid,))
             c.execute("DELETE FROM evidence.telemetry WHERE exec_id=%s", (pid,))
             c.execute("DELETE FROM evidence.plan WHERE plan_id=%s", (pid,))
@@ -106,15 +102,10 @@ def cleanup(store):
                   (EXEC, PLAN))
         c.execute("DELETE FROM evidence.execution WHERE plan_id IN "
                   "(SELECT plan_id FROM evidence.plan WHERE episode_id=%s)", (EPISODE,))
-        c.execute("DELETE FROM evidence.oracle_hold WHERE verdict_id IN "
-                  "(SELECT id FROM evidence.oracle_verdict WHERE exec_id=%s)", (EXEC,))
         c.execute("DELETE FROM evidence.oracle_verdict WHERE exec_id=%s", (EXEC,))
         c.execute("DELETE FROM evidence.media_fragment WHERE episode_id=%s OR sha256=%s",
                   (EPISODE, REC_SHA))
         c.execute("DELETE FROM evidence.still WHERE episode_id=%s", (EPISODE,))
-        c.execute("DELETE FROM evidence.oracle_hold WHERE verdict_id IN "
-                  "(SELECT id FROM evidence.oracle_verdict WHERE plan_id IN "
-                  " (SELECT plan_id FROM evidence.plan WHERE episode_id=%s))", (EPISODE,))
         c.execute("DELETE FROM evidence.oracle_verdict WHERE plan_id IN "
                   "(SELECT plan_id FROM evidence.plan WHERE episode_id=%s)", (EPISODE,))
         c.execute("DELETE FROM evidence.telemetry WHERE exec_id=%s OR plan_id IN "

@@ -1464,11 +1464,7 @@ def resolve_calibration(app, requested=None) -> Path:
         store = app.get("pg_store")
         if store is not None:
             try:
-                with store._conn() as c:
-                    row = c.execute(
-                        "SELECT calib_doc->>'device' AS device FROM world.calibration "
-                        "WHERE calib_fingerprint=%s", (rig.calib_fingerprint,)).fetchone()
-                device = row["device"] if row else None
+                device = store.calibration_device_for(rig.calib_fingerprint)
                 if device:
                     candidate = folder / ("%s.json" % device)
                     if candidate.is_file():
@@ -3902,12 +3898,6 @@ def _oracle_tool_tip(app, rig):
     return np.array([0.0, 0.0, -float(app["tip_m"])])
 
 
-def _read_robot_urdf(store):
-    with store._conn() as c:
-        row = c.execute("SELECT urdf FROM world.robot_model ORDER BY created_at LIMIT 1").fetchone()
-    return next(iter(row.values())) if row else None
-
-
 async def _oracle_pg_compute(app, prep, samples, doc, K, dist, rig, t_tip, turn):
     """PG mode: detect each hold's tip (OpenCV, isolated here in the capture
     process), then let the substrate compute the residuals + verdict
@@ -3917,7 +3907,7 @@ async def _oracle_pg_compute(app, prep, samples, doc, K, dist, rig, t_tip, turn)
         return False
     import cv2
     store = mirror.store
-    urdf = await asyncio.to_thread(_read_robot_urdf, store)
+    urdf = await asyncio.to_thread(store.read_robot_urdf, app.get("arm_id", "b601"))
     if not urdf:
         return False
     detections = {}
@@ -3956,13 +3946,11 @@ async def _oracle_pg_compute(app, prep, samples, doc, K, dist, rig, t_tip, turn)
     tip_flat = [float(v) for v in np.asarray(t_tip, dtype=float).reshape(-1)]
 
     def _call():
-        return store.scalar(
-            "SELECT oracle_compute(%s,%s::jsonb,%s::jsonb,%s::jsonb,%s::jsonb,"
-            "%s,%s,%s,%s,%s,%s::jsonb,%s)",
-            (urdf, json.dumps(prep["waypoints"]), json.dumps(samples),
-             json.dumps(prep.get("targets") or []), json.dumps(detections),
-             K_flat, dist_flat, T_flat, tip_flat, kp_spec, json.dumps(doc_extra),
-             app.get("arm_id", "b601")))
+        return store.oracle_compute(
+            urdf, prep["waypoints"], samples, prep.get("targets") or [], detections,
+            K_flat, dist_flat, T_flat, tip_flat, kp_spec, doc_extra,
+            arm_id=app.get("arm_id", "b601"),
+        )
     res = await asyncio.to_thread(_call)
     doc["holds"] = res["holds"]
     doc["verdict"] = res["verdict"]
@@ -5665,20 +5653,11 @@ def _load_execution_source(app, exec_id: str) -> dict | None:
     store = app.get("pg_store")
     if store is not None:
         try:
-            with store.conn() as c:
-                ex_row = c.execute(
-                    "SELECT * FROM evidence.execution WHERE exec_id=%s", (exec_id,)
-                ).fetchone()
-                plan_row = c.execute(
-                    "SELECT * FROM evidence.plan WHERE plan_id=%s", (exec_id,)
-                ).fetchone()
-                still_row = c.execute(
-                    "SELECT sha256 FROM evidence.still WHERE episode_id=%s "
-                    "ORDER BY CASE purpose WHEN 'post' THEN 0 WHEN 'pre' THEN 1 ELSE 2 END, id DESC LIMIT 1",
-                    ("exec-" + exec_id,),
-                ).fetchone()
-            if plan_row is not None:
-                plan_doc = json.loads(store.read_plan_blob(exec_id))
+            summary = store.read_execution_summary(exec_id)
+            if summary is not None:
+                ex_row = summary["execution"]
+                plan_row = summary["plan"]
+                plan_doc = summary["plan_doc"]
                 cap = plan_doc.get("capture") or {}
                 targets = cap.get("targets") or []
                 opts = {}
@@ -5700,7 +5679,7 @@ def _load_execution_source(app, exec_id: str) -> dict | None:
                     "effect": None,
                     "verdict": None,
                     "thumbnail_bytes": None,
-                    "thumbnail_sha": still_row["sha256"] if still_row else None,
+                    "thumbnail_sha": summary["thumbnail_sha"],
                 }
         except Exception as exc:  # noqa: BLE001
             logging.warning("PG lookup for execution %s failed: %s", exec_id, exc)

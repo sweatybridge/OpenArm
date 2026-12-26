@@ -722,12 +722,6 @@ fn rebot_summarize_grasp_telemetry(telemetry: pgrx::JsonB) -> pgrx::JsonB {
     pgrx::JsonB(probe::summarize_grasp_telemetry(&telemetry.0))
 }
 
-/// Detect the highest-priority probe window plan in a planned B601 trajectory.
-#[pg_extern(immutable, parallel_safe)]
-fn rebot_detect_probe_plan(urdf: &str, trajectory: pgrx::JsonB) -> pgrx::JsonB {
-    pgrx::JsonB(probe::detect_probe_plan(urdf, &trajectory.0))
-}
-
 /// Evaluate fail-closed proprioceptive probe telemetry against a planned trajectory.
 #[pg_extern(immutable, parallel_safe)]
 fn rebot_evaluate_probe(

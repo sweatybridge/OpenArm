@@ -222,8 +222,13 @@ CREATE TABLE IF NOT EXISTS evidence.plan_group (
   episode_id   text NOT NULL REFERENCES evidence.episode(episode_id),
   workspace_id text NOT NULL REFERENCES world.workspace(workspace_id),
   arm_ids      jsonb NOT NULL,
+  metadata     jsonb NOT NULL DEFAULT '{}'::jsonb,
+  expires_at   timestamptz,
   created_at   timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE evidence.plan_group
+  ADD COLUMN IF NOT EXISTS metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+  ADD COLUMN IF NOT EXISTS expires_at timestamptz;
 
 CREATE TABLE IF NOT EXISTS evidence.plan (
   plan_id      text PRIMARY KEY,
@@ -270,24 +275,9 @@ CREATE INDEX IF NOT EXISTS oracle_verdict_plan_idx ON evidence.oracle_verdict(pl
 CREATE UNIQUE INDEX IF NOT EXISTS oracle_verdict_exec_uidx
   ON evidence.oracle_verdict(exec_id) WHERE exec_id IS NOT NULL;
 
-CREATE TABLE IF NOT EXISTS evidence.oracle_hold (
-  id               bigserial PRIMARY KEY,
-  verdict_id       bigint NOT NULL REFERENCES evidence.oracle_verdict(id) ON DELETE CASCADE,
-  hold_index       integer NOT NULL,
-  q_cmd            jsonb NOT NULL,
-  q_meas           jsonb NOT NULL,
-  hold_error_rad   jsonb,
-  tip_fk_cmd       jsonb,
-  tip_fk_meas      jsonb,
-  tip_error_mm     double precision,
-  pixel_error_mm   double precision,
-  detected_tip_px  jsonb,
-  predicted_tip_px jsonb,
-  ik_residual_mm   double precision,
-  still_sha        text REFERENCES evidence.blob(sha256),
-  UNIQUE (verdict_id, hold_index)
-);
-CREATE INDEX IF NOT EXISTS oracle_hold_verdict_idx ON evidence.oracle_hold(verdict_id);
+-- Deprecated: per-hold metrics live in evidence.oracle_verdict.doc->'holds' and
+-- hold stills live in evidence.execution_hold + evidence.still.
+DROP TABLE IF EXISTS evidence.oracle_hold CASCADE;
 
 -- Durable execution ledger (pg_durable execute -> oracle workflow state).
 CREATE TABLE IF NOT EXISTS evidence.execution (
@@ -507,10 +497,6 @@ DROP TRIGGER IF EXISTS blob_ref_telem ON evidence.telemetry;
 CREATE TRIGGER blob_ref_telem AFTER INSERT OR UPDATE OR DELETE ON evidence.telemetry
   FOR EACH ROW EXECUTE FUNCTION evidence.blob_ref_delta('blob_sha');
 
-DROP TRIGGER IF EXISTS blob_ref_hold ON evidence.oracle_hold;
-CREATE TRIGGER blob_ref_hold AFTER INSERT OR UPDATE OR DELETE ON evidence.oracle_hold
-  FOR EACH ROW EXECUTE FUNCTION evidence.blob_ref_delta('still_sha');
-
 DROP TRIGGER IF EXISTS blob_ref_event ON evidence.event;
 CREATE TRIGGER blob_ref_event AFTER INSERT OR UPDATE OR DELETE ON evidence.event
   FOR EACH ROW EXECUTE FUNCTION evidence.blob_ref_delta('blob_sha');
@@ -540,7 +526,6 @@ BEGIN
     UNION ALL SELECT sha256 FROM evidence.media_fragment
     UNION ALL SELECT blob_sha FROM evidence.plan
     UNION ALL SELECT blob_sha FROM evidence.telemetry
-    UNION ALL SELECT still_sha FROM evidence.oracle_hold WHERE still_sha IS NOT NULL
     UNION ALL SELECT blob_sha FROM evidence.event WHERE blob_sha IS NOT NULL
     UNION ALL SELECT telemetry_sha FROM evidence.execution WHERE telemetry_sha IS NOT NULL
     UNION ALL SELECT still_sha FROM evidence.execution_hold
@@ -591,22 +576,8 @@ BEGIN
 END $$ LANGUAGE plpgsql;
 
 -- ---------------------------------------------------------------------------
--- Sag provenance, library, object priors, probe observations, groups & eval
+-- Library, object priors, probe observations & eval
 -- ---------------------------------------------------------------------------
-
--- 0007_sag_provenance.sql — key learning.sag_map on MIT gravity feedforward
--- (`with_tau`) and dynamics model provenance (`dynamics_key`, Issue #16 P0) so
--- legacy pre-tau_ff / pre-dynamics-URDF maps cannot double-compensate active
--- trajectories. Safe and idempotent on both fresh and existing databases.
-
-ALTER TABLE learning.sag_map
-  ADD COLUMN IF NOT EXISTS with_tau boolean NOT NULL DEFAULT false,
-  ADD COLUMN IF NOT EXISTS dynamics_key text NOT NULL DEFAULT 'legacy';
-
-DROP INDEX IF EXISTS learning.sag_map_active_idx;
-CREATE UNIQUE INDEX IF NOT EXISTS sag_map_active_idx
-  ON learning.sag_map(arm_id, rig_fingerprint, kp_key, zeros_key, with_tau, dynamics_key)
-  WHERE status = 'active';
 
 -- Saved execution skills and composed multi-step tasks (Library).
 -- Stores re-plannable base-frame target intent (never frozen joint tapes)
@@ -775,7 +746,3 @@ CREATE TABLE IF NOT EXISTS eval.probe_routing_case (
 
 CREATE INDEX IF NOT EXISTS idx_probe_routing_case_run
   ON eval.probe_routing_case (run_id);
-
-ALTER TABLE evidence.plan_group
-  ADD COLUMN IF NOT EXISTS metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
-  ADD COLUMN IF NOT EXISTS expires_at timestamptz;

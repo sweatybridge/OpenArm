@@ -159,26 +159,6 @@ def dump_arm_pose(spec: ArmSpec, timeout: float = 20.0) -> dict:
     return payload
 
 
-def _load_urdf_text(path: Path) -> str:
-    return path.read_text(encoding="utf-8")
-
-
-def _pg_connect(pg_store):
-    """Open a connection context from `SubstrateStore.conn()` (or `.connect()` in mocks)."""
-    fn = getattr(pg_store, "conn", None) or getattr(pg_store, "connect", None)
-    if fn is None:
-        raise AttributeError("pg_store has neither .conn() nor .connect()")
-    return fn()
-
-
-def _row_first(row, key: str):
-    if row is None:
-        return None
-    if isinstance(row, dict):
-        return row.get(key)
-    return row[0]
-
-
 def check_inter_arm_pose(
     b601_q,
     so101_q,
@@ -199,35 +179,17 @@ def check_inter_arm_pose(
     b_jaw_m = max(0.0, min(1.0, b_jaw_m)) * 0.045
     s_jaw_rad = sq[5] if len(sq) >= 6 else 0.0
 
-    if pg_store is not None:
-        if hasattr(pg_store, "check_inter_arm_pose_one"):
-            try:
-                val = pg_store.check_inter_arm_pose_one(
-                    bq[:6], b_jaw_m, b_pose, sq[:5], s_jaw_rad, s_pose,
-                )
-                if isinstance(val, dict):
-                    out = dict(val)
-                    out["backend"] = "parry3d"
-                    return out
-            except Exception as exc:  # noqa: BLE001
-                logging.debug("PG check_inter_arm_pose_one unavailable, trying inline URDF: %s", exc)
-        if B601_URDF_PATH.is_file() and SO101_URDF_PATH.is_file():
-            try:
-                b_urdf = _load_urdf_text(B601_URDF_PATH)
-                s_urdf = _load_urdf_text(SO101_URDF_PATH)
-                with _pg_connect(pg_store) as conn:
-                    row = conn.execute(
-                        "SELECT rebot_inter_arm_clearance(%s, %s::float8[], %s::float8, %s::float8[], "
-                        "%s, %s::float8[], %s::float8, %s::float8[]) AS res",
-                        (b_urdf, bq[:6], b_jaw_m, b_pose, s_urdf, sq[:5], s_jaw_rad, s_pose),
-                    ).fetchone()
-                val = _row_first(row, "res")
-                if isinstance(val, dict):
-                    out = dict(val)
-                    out["backend"] = "parry3d"
-                    return out
-            except Exception as exc:  # noqa: BLE001
-                logging.warning("PG parry3d inter-arm check unavailable, using fallback: %s", exc)
+    if pg_store is not None and hasattr(pg_store, "check_inter_arm_pose_one"):
+        try:
+            val = pg_store.check_inter_arm_pose_one(
+                bq[:6], b_jaw_m, b_pose, sq[:5], s_jaw_rad, s_pose,
+            )
+            if isinstance(val, dict):
+                out = dict(val)
+                out["backend"] = "parry3d"
+                return out
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("PG parry3d inter-arm check unavailable, using fallback: %s", exc)
 
     out = so101_ik.inter_arm_capsule_clearance(bq[:6], b_pose, sq[:5], s_pose)
     out["backend"] = "capsule"
@@ -248,45 +210,18 @@ def check_inter_arm_trajectories(
     b_pose = list(parse_base_pose(b601_base_pose, DEFAULT_B601_BASE_POSE))
     s_pose = list(parse_base_pose(so101_base_pose, DEFAULT_SO101_BASE_POSE))
 
-    if pg_store is not None:
-        if hasattr(pg_store, "check_inter_arm_path_one"):
-            try:
-                val = pg_store.check_inter_arm_path_one(
-                    b601_traj, b_pose, so101_traj, s_pose,
-                    min_clearance_m=min_clearance_m, samples=samples,
-                )
-                if isinstance(val, dict):
-                    out = dict(val)
-                    out["backend"] = "parry3d"
-                    return out
-            except Exception as exc:  # noqa: BLE001
-                logging.debug("PG check_inter_arm_path_one unavailable, trying inline URDF: %s", exc)
-        if B601_URDF_PATH.is_file() and SO101_URDF_PATH.is_file():
-            try:
-                b_urdf = _load_urdf_text(B601_URDF_PATH)
-                s_urdf = _load_urdf_text(SO101_URDF_PATH)
-                with _pg_connect(pg_store) as conn:
-                    row = conn.execute(
-                        "SELECT rebot_inter_arm_path_safe(%s, %s::jsonb, %s::float8[], "
-                        "%s, %s::jsonb, %s::float8[], %s::float8, %s::int) AS res",
-                        (
-                            b_urdf,
-                            json.dumps(b601_traj),
-                            b_pose,
-                            s_urdf,
-                            json.dumps(so101_traj),
-                            s_pose,
-                            float(min_clearance_m),
-                            int(samples),
-                        ),
-                    ).fetchone()
-                val = _row_first(row, "res")
-                if isinstance(val, dict):
-                    out = dict(val)
-                    out["backend"] = "parry3d"
-                    return out
-            except Exception as exc:  # noqa: BLE001
-                logging.warning("PG parry3d inter-arm path check unavailable, using fallback: %s", exc)
+    if pg_store is not None and hasattr(pg_store, "check_inter_arm_path_one"):
+        try:
+            val = pg_store.check_inter_arm_path_one(
+                b601_traj, b_pose, so101_traj, s_pose,
+                min_clearance_m=min_clearance_m, samples=samples,
+            )
+            if isinstance(val, dict):
+                out = dict(val)
+                out["backend"] = "parry3d"
+                return out
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("PG parry3d inter-arm path check unavailable, using fallback: %s", exc)
 
     out = so101_ik.inter_arm_path_safe_fallback(
         b601_traj, b_pose, so101_traj, s_pose,

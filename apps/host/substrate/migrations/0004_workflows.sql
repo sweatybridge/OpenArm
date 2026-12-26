@@ -330,25 +330,11 @@ BEGIN
   RETURN jsonb_build_object('seq', p_seq, 't_start', t0, 't_end', t1, 'existing', false);
 END $$ LANGUAGE plpgsql;
 
-CREATE OR REPLACE FUNCTION execution_add_segment(
-  p_exec_id text, p_seq integer, p_sha text, p_duration double precision,
-  p_codec text DEFAULT 'mp4'
-) RETURNS jsonb AS $$
-DECLARE ep text;
-BEGIN
-  SELECT episode_id INTO ep FROM evidence.execution WHERE exec_id = p_exec_id;
-  IF ep IS NULL THEN RAISE EXCEPTION 'execution % has no episode', p_exec_id; END IF;
-  RETURN episode_add_segment(ep, p_seq, p_sha, p_duration, p_codec);
-END $$ LANGUAGE plpgsql;
-
-CREATE OR REPLACE FUNCTION execution_set_recording(p_exec_id text, p_t_offset double precision)
-RETURNS jsonb AS $$
-BEGIN
-  UPDATE evidence.execution
-     SET t_offset = COALESCE(p_t_offset, 0.0), recording_started_at = now(), updated_at = now()
-   WHERE exec_id = p_exec_id;
-  RETURN execution_get(p_exec_id);
-END $$ LANGUAGE plpgsql;
+-- Superseded by execution_ingest_segments / extraction_plan / execution_store_stills_bin.
+DROP FUNCTION IF EXISTS execution_add_segment(text, integer, text, double precision, text);
+DROP FUNCTION IF EXISTS execution_set_recording(text, double precision);
+DROP FUNCTION IF EXISTS extraction_windows(text);
+DROP FUNCTION IF EXISTS execution_store_stills(text, jsonb);
 
 -- Item 6: ingest all segments + set t_offset in ONE atomic SQL call.
 -- p_durations[i] corresponds to p_blobs[i] (1-indexed, seq = i-1).
@@ -572,37 +558,6 @@ BEGIN
   RETURN choice;
 END $$ LANGUAGE plpgsql STABLE;
 
-CREATE OR REPLACE FUNCTION extraction_windows(p_exec_id text) RETURNS jsonb AS $$
-DECLARE
-  ex evidence.execution%ROWTYPE;
-  wins jsonb := '[]'::jsonb;
-  w jsonb;
-  w0 float8; w1 float8;
-  seqs jsonb;
-BEGIN
-  SELECT * INTO ex FROM evidence.execution WHERE exec_id = p_exec_id;
-  IF NOT FOUND THEN RAISE EXCEPTION 'unknown execution %', p_exec_id; END IF;
-  IF ex.episode_id IS NULL THEN
-    RETURN jsonb_build_object('episode_id', NULL, 't_offset', ex.t_offset, 'windows', '[]'::jsonb);
-  END IF;
-  FOR w IN SELECT * FROM jsonb_array_elements(COALESCE(ex.hold_windows, '[]'::jsonb)) LOOP
-    w0 := (w->>'t_start')::float8 + ex.t_offset;
-    w1 := (w->>'t_end')::float8 + ex.t_offset;
-    IF w1 < w0 THEN SELECT w1, w0 INTO w0, w1; END IF;
-    SELECT COALESCE(jsonb_agg(f.seq ORDER BY f.seq), '[]'::jsonb) INTO seqs
-      FROM evidence.media_fragment f
-     WHERE f.episode_id = ex.episode_id
-       AND f.t_end >= w0 - 1e-6 AND f.t_start <= w1 + 1e-6;
-    wins := wins || jsonb_build_array(jsonb_build_object(
-      'index', (w->>'index')::int,
-      't_start', (w->>'t_start')::float8,
-      't_end', (w->>'t_end')::float8,
-      'w0', w0, 'w1', w1,
-      'fragments', seqs));
-  END LOOP;
-  RETURN jsonb_build_object('episode_id', ex.episode_id, 't_offset', ex.t_offset, 'windows', wins);
-END $$ LANGUAGE plpgsql STABLE;
-
 -- Item 2: Single-call extraction plan — computes target stillest timestamp
 -- `target_t` (video clock) and `score` per hold directly from telemetry speeds
 -- AND returns only the overlapping fragment seqs (eliminating N per-hold SQL
@@ -790,58 +745,6 @@ BEGIN
       'score', hold->'score', 'width', hold->'width', 'height', hold->'height');
   END LOOP;
   RETURN jsonb_build_object('stored', stored, 'holds', out_holds);
-END $$ LANGUAGE plpgsql;
-
-CREATE OR REPLACE FUNCTION execution_store_stills(p_exec_id text, p_extract jsonb)
-RETURNS jsonb AS $$
-DECLARE
-  ex evidence.execution%ROWTYPE;
-  hold jsonb;
-  data bytea;
-  sha text;
-  idx int;
-  ht float8;
-  stored int := 0;
-  ins int;
-BEGIN
-  SELECT * INTO ex FROM evidence.execution WHERE exec_id = p_exec_id FOR UPDATE;
-  IF NOT FOUND THEN RAISE EXCEPTION 'unknown execution %', p_exec_id; END IF;
-  IF ex.episode_id IS NULL THEN RAISE EXCEPTION 'execution % has no episode', p_exec_id; END IF;
-
-  FOR hold IN SELECT * FROM jsonb_array_elements(
-    CASE WHEN jsonb_typeof(p_extract->'holds') = 'array' THEN p_extract->'holds' ELSE '[]'::jsonb END
-  ) LOOP
-    idx := (hold->>'index')::int;
-    ht  := (hold->>'t')::float8;
-    IF hold ? 'frame_b64' AND NULLIF(hold->>'frame_b64', '') IS NOT NULL THEN
-      data := decode(replace(hold->>'frame_b64', E'\n', ''), 'base64');
-      sha := encode(digest(data, 'sha256'), 'hex');
-      INSERT INTO evidence.blob(sha256, kind, bytes, size_bytes, status)
-        VALUES (sha, 'still', data, octet_length(data), 'verified')
-        ON CONFLICT (sha256) DO UPDATE SET created_at = now();
-    ELSE
-      sha := NULLIF(hold->>'still_sha', '');
-      IF sha IS NULL THEN
-        RAISE EXCEPTION 'execution_store_stills: hold % missing frame_b64 and still_sha', idx;
-      END IF;
-    END IF;
-    IF NOT EXISTS (
-      SELECT 1 FROM evidence.still s
-       WHERE s.episode_id = ex.episode_id AND s.sha256 = sha AND s.purpose = 'hold'
-         AND s.t IS NOT DISTINCT FROM ht) THEN
-      INSERT INTO evidence.still(episode_id, sha256, arm_id, purpose, t, width, height)
-      VALUES (ex.episode_id, sha, ex.arm_id, 'hold', ht,
-              NULLIF(hold->>'width', '')::int, NULLIF(hold->>'height', '')::int);
-    END IF;
-    INSERT INTO evidence.execution_hold(exec_id, hold_index, still_sha, t, score)
-      VALUES (p_exec_id, idx, sha, ht, NULLIF(hold->>'score', '')::float8)
-      ON CONFLICT (exec_id, hold_index) DO NOTHING;
-    GET DIAGNOSTICS ins = ROW_COUNT;
-    stored := stored + ins;
-  END LOOP;
-  RETURN jsonb_build_object(
-    'stored', stored,
-    'missed', CASE WHEN jsonb_typeof(p_extract->'missed') = 'array' THEN p_extract->'missed' ELSE '[]'::jsonb END);
 END $$ LANGUAGE plpgsql;
 
 -- Lightweight metadata-only detect request (no base64 JPEG bloat — callers fetch

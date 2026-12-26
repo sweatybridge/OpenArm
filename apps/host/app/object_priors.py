@@ -124,12 +124,6 @@ class ObjectPriorStore:
         self.pg_store = pg_store
         self.workspace_id = str(workspace_id or "default")
 
-    def _pg_conn(self):
-        fn = getattr(self.pg_store, "conn", None) or getattr(self.pg_store, "connect", None)
-        if fn is None:
-            raise AttributeError("pg_store has neither .conn() nor .connect()")
-        return fn()
-
     def _read_file(self) -> dict[str, dict]:
         if not self.fallback_path.is_file():
             return {}
@@ -170,28 +164,8 @@ class ObjectPriorStore:
         lim = max(1, min(200, int(limit)))
         if self.pg_store is not None:
             try:
-                with self._pg_conn() as conn:
-                    rows = conn.execute(
-                        "SELECT object_key, label, cap_diameter_mm, stiffness_nm_per_rad, "
-                        "recommended_force_profile, recommended_max_torque_nm, "
-                        "uncap_turns, uncap_step_deg, breakaway_tq6_nm, pitch_mm_per_rev, "
-                        "sample_count, last_plan_id, meta, updated_at, closure_type, payload_class "
-                        "FROM world.object_priors WHERE workspace_id = %s "
-                        "ORDER BY updated_at DESC LIMIT %s",
-                        (self.workspace_id, lim),
-                    ).fetchall()
-                out = []
-                for r in rows:
-                    if isinstance(r, dict):
-                        out.append(self._row_to_dict(r))
-                    else:
-                        d = self._row_to_dict(r[:14])
-                        if len(r) > 14 and r[14] is not None:
-                            d["closure_type"] = r[14]
-                        if len(r) > 15 and r[15] is not None:
-                            d["payload_class"] = r[15]
-                        out.append(d)
-                return out
+                rows = self.pg_store.list_object_priors(self.workspace_id, limit=lim)
+                return [self._row_to_dict(r) for r in rows]
             except Exception as exc:  # noqa: BLE001
                 logging.warning("PG object_priors list failed, falling back to file: %s", exc)
         items = [self._row_to_dict(v) for v in self._read_file().values()]
@@ -210,33 +184,21 @@ class ObjectPriorStore:
         key = normalize_object_key(object_key) if object_key else None
         diam = _opt_finite(cap_diameter_mm, "cap_diameter_mm", 5.0, 120.0) if cap_diameter_mm is not None else None
         tol = max(0.5, min(25.0, float(tolerance_mm)))
-        emb_lit = None
         if embedding is not None:
             if not isinstance(embedding, list) or len(embedding) != 768:
                 raise ValueError("'embedding' must be a list of 768 finite numbers")
-            emb_lit = "[" + ",".join(f"{float(v):.6f}" for v in embedding) + "]"
 
         if self.pg_store is not None:
             try:
-                if hasattr(self.pg_store, "lookup_object_prior"):
-                    found = self.pg_store.lookup_object_prior(
-                        self.workspace_id,
-                        object_key=key,
-                        cap_diameter_mm=diam,
-                        tolerance_mm=tol,
-                        embedding=embedding,
-                        max_cosine_dist=max_cosine_dist,
-                    )
-                    if found is not None:
-                        return self._row_to_dict(found)
-                    return None
-                with self._pg_conn() as conn:
-                    row = conn.execute(
-                        "SELECT world.lookup_object_prior(%s, %s, %s, %s, %s::vector, %s) AS res",
-                        (self.workspace_id, key, diam, tol, emb_lit, float(max_cosine_dist)),
-                    ).fetchone()
-                val = row["res"] if isinstance(row, dict) else (row[0] if row else None)
-                return self._row_to_dict(val) if isinstance(val, dict) else None
+                found = self.pg_store.lookup_object_prior(
+                    self.workspace_id,
+                    object_key=key,
+                    cap_diameter_mm=diam,
+                    tolerance_mm=tol,
+                    embedding=embedding,
+                    max_cosine_dist=max_cosine_dist,
+                )
+                return self._row_to_dict(found) if isinstance(found, dict) else None
             except Exception as exc:  # noqa: BLE001
                 logging.warning("PG object_priors lookup failed, falling back to file: %s", exc)
 
@@ -267,18 +229,9 @@ class ObjectPriorStore:
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if self.pg_store is not None:
             try:
-                if hasattr(self.pg_store, "upsert_object_prior"):
-                    res = self.pg_store.upsert_object_prior(self.workspace_id, fields)
-                    if isinstance(res, dict):
-                        return self._row_to_dict(res)
-                with self._pg_conn() as conn:
-                    row = conn.execute(
-                        "SELECT world.upsert_object_prior(%s, %s::jsonb) AS res",
-                        (self.workspace_id, json.dumps(fields)),
-                    ).fetchone()
-                val = row["res"] if isinstance(row, dict) else (row[0] if row else None)
-                if isinstance(val, dict):
-                    return self._row_to_dict(val)
+                res = self.pg_store.upsert_object_prior(self.workspace_id, fields)
+                if isinstance(res, dict):
+                    return self._row_to_dict(res)
             except Exception as exc:  # noqa: BLE001
                 logging.warning("PG object_priors upsert failed, falling back to file: %s", exc)
 

@@ -3,7 +3,6 @@
 -- Rerun-safe: cleans its wf_* fixtures first.
 
 -- Cleanup (FK order: children first).
-DELETE FROM evidence.oracle_hold WHERE verdict_id IN (SELECT id FROM evidence.oracle_verdict WHERE exec_id LIKE 'wf_%');
 DELETE FROM evidence.execution WHERE exec_id LIKE 'wf_%';
 DELETE FROM evidence.oracle_verdict WHERE exec_id LIKE 'wf_%';
 DELETE FROM learning.accuracy_cell WHERE rig_fingerprint = 'wf_rig';

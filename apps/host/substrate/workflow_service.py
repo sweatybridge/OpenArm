@@ -87,10 +87,6 @@ class ServiceUnavailableError(Exception):
     """503 when a DB-backed route is called in stateless mode (no REBOT_PG_DSN)."""
 
 
-def _json(sql, args=()):
-    return STORE.scalar(sql, args)
-
-
 def _http_json(url, body, timeout=360, method="POST", token=""):
     data = json.dumps(body, allow_nan=False).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json"}
@@ -229,14 +225,7 @@ def _plan_grasp_check_spec(plan_id: str, workspace: str) -> dict | None:
     span = float(t_place_start) - float(t_pick_end)
     if span < 1.5:
         return None
-    with STORE.conn() as c:
-        row = c.execute(
-            "SELECT r.T_base_cam, c.K, c.dist, c.image_size "
-            "FROM world.shared_rig r JOIN world.calibration c ON c.calib_fingerprint = r.calib_fingerprint "
-            "WHERE r.workspace_id = %s AND r.status = 'active' "
-            "ORDER BY r.fitted DESC NULLS LAST LIMIT 1",
-            (workspace,),
-        ).fetchone()
+    row = STORE.read_active_rig_camera(workspace)
     if not row:
         return None
     K = np.asarray(row["k"], dtype=float)
@@ -349,22 +338,21 @@ def _start_grasp_guard(spec: dict | None, pre_frame: np.ndarray | None,
 
 
 def execute(exec_id: str) -> dict:
-    if not _json("SELECT execution_claim_play(%s)", (exec_id,)):
-        ex = _json("SELECT execution_get(%s)", (exec_id,))
+    if not STORE.execution_claim_play(exec_id):
+        ex = STORE.execution_get(exec_id)
         if ex is None:
             raise NotFoundError("unknown execution %s" % exec_id)
         return {"ok": True, "claimed": False, "executed": False,
                 "status": ex.get("status"), "exec_id": exec_id}
 
-    ex = _json("SELECT execution_get(%s)", (exec_id,))
+    ex = STORE.execution_get(exec_id)
     plan_id = ex["plan_id"]
     if DRY:
         if EXECUTE:
-            _json("SELECT execution_fail(%s, %s)",
-                  (exec_id, "dry mode is refused when REBOT_EXECUTE=1"))
+            STORE.execution_fail(exec_id, "dry mode is refused when REBOT_EXECUTE=1")
             return {"ok": False, "claimed": True, "executed": False,
                     "error": "dry mode is refused when REBOT_EXECUTE=1"}
-        tel = _json("SELECT execution_dry_telemetry(%s,%s)", (plan_id, KP))
+        tel = STORE.execution_dry_telemetry(plan_id, KP)
         return {"ok": True, "claimed": True, "executed": True, "dry": True,
                 "exec_id": exec_id, "telemetry": tel}
 
@@ -456,7 +444,7 @@ def execute(exec_id: str) -> dict:
                     "recording": recording, "recording_error": recording_error,
                     "no_recording": not has_recording}
         except Exception as exc:
-            _json("SELECT execution_fail(%s, %s)", (exec_id, "%s: %s" % (type(exc).__name__, exc)))
+            STORE.execution_fail(exec_id, "%s: %s" % (type(exc).__name__, exc))
             raise
         finally:
             guard_done.set()
@@ -677,18 +665,10 @@ def extract(exec_id: str) -> dict:
                 if ok_pp:
                     ep_id = plan["episode_id"]
                     pp_h, pp_w = pp_frame.shape[:2]
-                    post_park_sha = STORE.put_blob(buf_pp.tobytes(), kind="still")
-                    with STORE.conn() as c:
-                        exists = c.execute(
-                            "SELECT 1 FROM evidence.still WHERE episode_id=%s AND purpose='post_exec' AND sha256=%s",
-                            (ep_id, post_park_sha),
-                        ).fetchone()
-                        if not exists:
-                            c.execute(
-                                "INSERT INTO evidence.still(episode_id, sha256, arm_id, purpose, t, width, height) "
-                                "VALUES (%s, %s, %s, 'post_exec', %s, %s, %s)",
-                                (ep_id, post_park_sha, plan.get("arm_id"), round(float(pp_t), 6), int(pp_w), int(pp_h)),
-                            )
+                    post_park_sha = STORE.record_post_exec_still(
+                        ep_id, buf_pp.tobytes(), arm_id=plan.get("arm_id"),
+                        t=pp_t, width=pp_w, height=pp_h,
+                    )
 
     if hold_metas:
         persisted = STORE.store_execution_stills(exec_id, hold_metas, jpeg_blobs)
@@ -903,7 +883,7 @@ def _db_ok() -> bool:
     if STORE is None:
         return False
     try:
-        return STORE.scalar("SELECT 1") == 1
+        return STORE.ping()
     except Exception:  # noqa: BLE001
         return False
 

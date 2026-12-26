@@ -59,14 +59,14 @@ BEGIN
   IF NOT (r->>'existing')::boolean THEN RAISE EXCEPTION 'segment replay'; END IF;
   RAISE NOTICE 'OK cumulative + idempotent segment timing';
 
-  -- Extraction windows: hold 0.4..1.6 overlaps only fragment 0 (0..2).
-  SELECT extraction_windows('wfl_exec') INTO r;
+  -- Extraction plan: hold 0.4..1.6 overlaps only fragment 0 (0..2).
+  SELECT extraction_plan('wfl_exec') INTO r;
   w := r->'windows'->0;
   IF (w->>'index')::int <> 1
      OR (w->>'w0')::float8 <> 0.4 OR (w->>'w1')::float8 <> 1.6
      OR jsonb_array_length(w->'fragments') <> 1 OR (w->'fragments'->>0)::int <> 0 THEN
-    RAISE EXCEPTION 'extraction window %', r; END IF;
-  RAISE NOTICE 'OK extraction window -> fragment plan';
+    RAISE EXCEPTION 'extraction plan %', r; END IF;
+  RAISE NOTICE 'OK extraction plan -> fragment map';
 
   -- Joint speed: a 0.1 rad ramp every 0.1 s is 1 rad/s.
   v := (extract_joint_speeds('[{"t":0,"meas":[0,0,0,0,0,0]},{"t":0.1,"meas":[0.1,0,0,0,0,0]},{"t":0.2,"meas":[0.2,0,0,0,0,0]}]'::jsonb)->1->>'v')::float8;
@@ -106,8 +106,8 @@ BEGIN
   RAISE NOTICE 'OK execution receipt';
 
   -- t_offset shifts the video-clock window.
-  PERFORM execution_set_recording('wfl_exec', 0.25);
-  SELECT extraction_windows('wfl_exec') INTO r;
+  PERFORM execution_ingest_segments('wfl_exec', ARRAY[]::bytea[], ARRAY[]::float8[], 0.25, 'mp4');
+  SELECT extraction_plan('wfl_exec') INTO r;
   IF (r->'windows'->0->>'w0')::float8 <> 0.65 OR (r->'windows'->0->>'w1')::float8 <> 1.85 THEN
     RAISE EXCEPTION 't_offset window %', r; END IF;
   RAISE NOTICE 'OK t_offset shifts the extraction window';

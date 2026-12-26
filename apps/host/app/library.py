@@ -381,18 +381,9 @@ class LibraryStore:
         self.pg_store = pg_store
         self.workspace_id = str(workspace_id or "default")
         self._lock = threading.RLock()
-        if self.pg_store is not None:
-            self._ensure_pg_schema()
-        else:
+        if self.pg_store is None:
             self.root.mkdir(parents=True, exist_ok=True)
             self.thumbs_dir.mkdir(parents=True, exist_ok=True)
-
-    def _ensure_pg_schema(self) -> None:
-        migration = Path(__file__).resolve().parent.parent / "substrate" / "migrations" / "0008_library.sql"
-        if migration.is_file():
-            sql = migration.read_text(encoding="utf-8")
-            with self.pg_store.conn() as c:
-                c.execute(sql)
 
     # -- file-mode helpers ------------------------------------------------ #
     def _load_json_map(self, path: Path) -> dict[str, dict[str, Any]]:
@@ -455,11 +446,7 @@ class LibraryStore:
     # -- skills CRUD ------------------------------------------------------ #
     def list_skills(self, *, current_rig_fingerprint: str | None = None) -> list[dict[str, Any]]:
         if self.pg_store is not None:
-            with self.pg_store.conn() as c:
-                rows = c.execute(
-                    "SELECT * FROM library.skill WHERE workspace_id=%s ORDER BY updated_at DESC",
-                    (self.workspace_id,),
-                ).fetchall()
+            rows = self.pg_store.library_list_skills(self.workspace_id)
             skills = [self._row_to_skill(r) for r in rows]
         else:
             with self._lock:
@@ -470,11 +457,7 @@ class LibraryStore:
     def get_skill(self, skill_id: str, *, current_rig_fingerprint: str | None = None) -> dict[str, Any]:
         sid = validate_item_id(skill_id, "skill_id")
         if self.pg_store is not None:
-            with self.pg_store.conn() as c:
-                row = c.execute(
-                    "SELECT * FROM library.skill WHERE skill_id=%s AND workspace_id=%s",
-                    (sid, self.workspace_id),
-                ).fetchone()
+            row = self.pg_store.library_get_skill(self.workspace_id, sid)
             if row is None:
                 raise LibraryNotFound(f"skill {sid!r} not found")
             skill = self._row_to_skill(row)
@@ -517,16 +500,17 @@ class LibraryStore:
                 atomic_write_bytes(self.thumbs_dir / f"{sid}.jpg", thumbnail_bytes)
 
         if self.pg_store is not None:
-            with self.pg_store.conn() as c:
-                row = c.execute(
-                    "INSERT INTO library.skill(skill_id, workspace_id, arm_id, name, description, tags, "
-                    "source_exec_id, spec, thumbnail_sha) "
-                    "VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s::jsonb, %s) RETURNING *",
-                    (
-                        sid, self.workspace_id, str(arm_id or "b601"), clean_name, clean_desc,
-                        json.dumps(clean_tags), source_exec_id, json.dumps(norm_spec), thumb_sha,
-                    ),
-                ).fetchone()
+            row = self.pg_store.library_create_skill(
+                self.workspace_id,
+                skill_id=sid,
+                arm_id=str(arm_id or "b601"),
+                name=clean_name,
+                description=clean_desc,
+                tags=clean_tags,
+                source_exec_id=source_exec_id,
+                spec=norm_spec,
+                thumbnail_sha=thumb_sha,
+            )
             skill = self._row_to_skill(row)
         else:
             skill = {
@@ -572,12 +556,9 @@ class LibraryStore:
         now = utc_now()
 
         if self.pg_store is not None:
-            with self.pg_store.conn() as c:
-                row = c.execute(
-                    "UPDATE library.skill SET name=%s, description=%s, tags=%s::jsonb, "
-                    "spec=%s::jsonb, updated_at=now() WHERE skill_id=%s AND workspace_id=%s RETURNING *",
-                    (name, desc, json.dumps(tags), json.dumps(spec), sid, self.workspace_id),
-                ).fetchone()
+            row = self.pg_store.library_update_skill(
+                self.workspace_id, sid, name=name, description=desc, tags=tags, spec=spec,
+            )
             if row is None:
                 raise LibraryNotFound(f"skill {sid!r} not found")
             skill = self._row_to_skill(row)
@@ -595,12 +576,7 @@ class LibraryStore:
     def delete_skill(self, skill_id: str) -> None:
         sid = validate_item_id(skill_id, "skill_id")
         if self.pg_store is not None:
-            with self.pg_store.conn() as c:
-                row = c.execute(
-                    "DELETE FROM library.skill WHERE skill_id=%s AND workspace_id=%s RETURNING skill_id",
-                    (sid, self.workspace_id),
-                ).fetchone()
-            if row is None:
+            if not self.pg_store.library_delete_skill(self.workspace_id, sid):
                 raise LibraryNotFound(f"skill {sid!r} not found")
         else:
             with self._lock:
@@ -634,13 +610,7 @@ class LibraryStore:
         inc_ok = 1 if ok else 0
         now = utc_now()
         if self.pg_store is not None:
-            with self.pg_store.conn() as c:
-                c.execute(
-                    "UPDATE library.skill SET run_count = run_count + 1, "
-                    "success_count = success_count + %s, last_run_at = now(), updated_at = now() "
-                    "WHERE skill_id=%s AND workspace_id=%s",
-                    (inc_ok, sid, self.workspace_id),
-                )
+            self.pg_store.library_record_skill_run(self.workspace_id, sid, ok=ok)
         else:
             with self._lock:
                 data = self._load_json_map(self.skills_path)
@@ -654,11 +624,7 @@ class LibraryStore:
     # -- tasks CRUD ------------------------------------------------------- #
     def list_tasks(self) -> list[dict[str, Any]]:
         if self.pg_store is not None:
-            with self.pg_store.conn() as c:
-                rows = c.execute(
-                    "SELECT * FROM library.task WHERE workspace_id=%s ORDER BY updated_at DESC",
-                    (self.workspace_id,),
-                ).fetchall()
+            rows = self.pg_store.library_list_tasks(self.workspace_id)
             return [self._row_to_task(r) for r in rows]
         with self._lock:
             data = self._load_json_map(self.tasks_path)
@@ -667,11 +633,7 @@ class LibraryStore:
     def get_task(self, task_id: str) -> dict[str, Any]:
         tid = validate_item_id(task_id, "task_id")
         if self.pg_store is not None:
-            with self.pg_store.conn() as c:
-                row = c.execute(
-                    "SELECT * FROM library.task WHERE task_id=%s AND workspace_id=%s",
-                    (tid, self.workspace_id),
-                ).fetchone()
+            row = self.pg_store.library_get_task(self.workspace_id, tid)
             if row is None:
                 raise LibraryNotFound(f"task {tid!r} not found")
             return self._row_to_task(row)
@@ -714,12 +676,15 @@ class LibraryStore:
         now = utc_now()
 
         if self.pg_store is not None:
-            with self.pg_store.conn() as c:
-                row = c.execute(
-                    "INSERT INTO library.task(task_id, workspace_id, name, description, mode, stop_on_error, steps) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb) RETURNING *",
-                    (tid, self.workspace_id, clean_name, clean_desc, clean_mode, stop_err, json.dumps(norm_steps)),
-                ).fetchone()
+            row = self.pg_store.library_create_task(
+                self.workspace_id,
+                task_id=tid,
+                name=clean_name,
+                description=clean_desc,
+                mode=clean_mode,
+                stop_on_error=stop_err,
+                steps=norm_steps,
+            )
             return self._row_to_task(row)
         task = {
             "task_id": tid,
@@ -762,12 +727,10 @@ class LibraryStore:
         now = utc_now()
 
         if self.pg_store is not None:
-            with self.pg_store.conn() as c:
-                row = c.execute(
-                    "UPDATE library.task SET name=%s, description=%s, mode=%s, stop_on_error=%s, "
-                    "steps=%s::jsonb, updated_at=now() WHERE task_id=%s AND workspace_id=%s RETURNING *",
-                    (name, desc, mode, stop_err, json.dumps(steps), tid, self.workspace_id),
-                ).fetchone()
+            row = self.pg_store.library_update_task(
+                self.workspace_id, tid, name=name, description=desc,
+                mode=mode, stop_on_error=stop_err, steps=steps,
+            )
             if row is None:
                 raise LibraryNotFound(f"task {tid!r} not found")
             return self._row_to_task(row)
@@ -787,12 +750,7 @@ class LibraryStore:
     def delete_task(self, task_id: str) -> None:
         tid = validate_item_id(task_id, "task_id")
         if self.pg_store is not None:
-            with self.pg_store.conn() as c:
-                row = c.execute(
-                    "DELETE FROM library.task WHERE task_id=%s AND workspace_id=%s RETURNING task_id",
-                    (tid, self.workspace_id),
-                ).fetchone()
-            if row is None:
+            if not self.pg_store.library_delete_task(self.workspace_id, tid):
                 raise LibraryNotFound(f"task {tid!r} not found")
         else:
             with self._lock:
@@ -807,13 +765,7 @@ class LibraryStore:
         inc_ok = 1 if ok else 0
         now = utc_now()
         if self.pg_store is not None:
-            with self.pg_store.conn() as c:
-                c.execute(
-                    "UPDATE library.task SET run_count = run_count + 1, "
-                    "success_count = success_count + %s, last_run_at = now(), updated_at = now() "
-                    "WHERE task_id=%s AND workspace_id=%s",
-                    (inc_ok, tid, self.workspace_id),
-                )
+            self.pg_store.library_record_task_run(self.workspace_id, tid, ok=ok)
         else:
             with self._lock:
                 data = self._load_json_map(self.tasks_path)

@@ -698,8 +698,10 @@ def predicted_error(theta, covariance, free, K, dist, plane_z, options: FitOptio
 def _fit_pg(observations, K, dist, options, calib_fingerprint, device, mount, dsn):
     """PG-mode fit: single-call calibrate_fit_one (Rust DLT+LM) builds the rig.
     Raises ExtrinsicsError on a substrate refusal; caller falls back to Python on DB outage."""
-    import psycopg
-    from psycopg.rows import dict_row
+    sub_dir = str(Path(__file__).resolve().parent.parent / "substrate")
+    if sub_dir not in sys.path:
+        sys.path.insert(0, sub_dir)
+    from store import SubstrateStore
     arm_id = os.environ.get("REBOT_PG_ARM", "b601")
     obs = [{"q": [float(v) for v in o.q], "uv": [float(o.uv[0]), float(o.uv[1])]}
            for o in observations]
@@ -708,14 +710,17 @@ def _fit_pg(observations, K, dist, options, calib_fingerprint, device, mount, ds
             "max_iterations": options.max_iterations, "max_weak_mm": options.max_weak_mm,
             "work_radius": options.work_radius,
             "image_size": list(options.image_size) if options.image_size else None}
-    with psycopg.connect(dsn, row_factory=dict_row, connect_timeout=10) as c:
-        row = c.execute(
-            "SELECT calibrate_fit_one(%s::jsonb,%s::jsonb,%s::jsonb,%s::jsonb,%s) AS r",
-            (json.dumps(obs),
-             json.dumps(np.asarray(K, dtype=float).reshape(-1).tolist()),
-             json.dumps(np.asarray(dist, dtype=float).reshape(-1).tolist() if dist is not None else []),
-             json.dumps(opts), arm_id)).fetchone()
-    r = row["r"]
+    store = SubstrateStore(dsn, pool_size=1)
+    try:
+        r = store.calibrate_fit_one(
+            obs,
+            np.asarray(K, dtype=float).reshape(-1).tolist(),
+            np.asarray(dist, dtype=float).reshape(-1).tolist() if dist is not None else [],
+            opts,
+            arm_id=arm_id,
+        )
+    finally:
+        store.close()
     T = np.asarray(r["T_base_cam"], dtype=float).reshape(4, 4)
     tip = np.asarray(r["tip_offset"], dtype=float)
     zeros = np.asarray(r["joint_zeros"], dtype=float) if r.get("joint_zeros") else None

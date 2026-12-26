@@ -1918,9 +1918,7 @@ def execute_group_request(body):
         if rv_id is None or mirror is None:
             return event
         try:
-            with multi_arm._pg_connect(mirror.store) as conn:
-                row = conn.execute("SELECT rendezvous_transition(%s, %s) AS state", (rv_id, event)).fetchone()
-                return multi_arm._row_first(row, "state")
+            return mirror.store.rendezvous_transition(rv_id, event)
         except Exception as exc:  # noqa: BLE001
             logging.warning("rendezvous_transition(%s, %s) failed: %s", rv_id, event, exc)
             return None

@@ -490,22 +490,14 @@ class TestDualArmOrchestration(unittest.TestCase):
         )
 
     def test_pg_store_conn_and_dict_row_inter_arm(self):
-        class _FakeConn:
-            def __enter__(self): return self
-            def __exit__(self, *a): return False
-            def execute(self, sql, params=None):
-                self._sql = sql
-                return self
-            def fetchone(self):
-                if "rebot_inter_arm_path_safe" in self._sql:
-                    return {"res": {"safe": True, "min_clearance_m": 0.042, "worst_t_s": 1.0,
-                                    "b601_link": "link6", "so101_link": "gripper"}}
-                return {"res": {"collision": False, "min_clearance_m": 0.055,
-                                "b601_link": "link6", "so101_link": "gripper"}}
-
         class _FakeStore:
-            def conn(self):
-                return _FakeConn()
+            def check_inter_arm_pose_one(self, *args, **kwargs):
+                return {"collision": False, "min_clearance_m": 0.055,
+                        "b601_link": "link6", "so101_link": "gripper"}
+
+            def check_inter_arm_path_one(self, *args, **kwargs):
+                return {"safe": True, "min_clearance_m": 0.042, "worst_t_s": 1.0,
+                        "b601_link": "link6", "so101_link": "gripper"}
 
         pose_res = multi_arm.check_inter_arm_pose(
             [0.0, 0.4, 0.6, -0.3, 0.0, 0.0, 4.9],

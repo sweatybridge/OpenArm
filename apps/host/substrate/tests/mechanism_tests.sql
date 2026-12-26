@@ -59,17 +59,16 @@ DO $$ BEGIN
   EXCEPTION WHEN check_violation THEN NULL; END;
 END $$;
 
--- FK cascade oracle_hold -> verdict; refcount via plan/telemetry/hold (blob_sha/still_sha)
+-- FK cascade execution_hold -> execution; refcount via fragment/plan/telemetry/execution_hold
 INSERT INTO evidence.plan(plan_id,episode_id,arm_id,blob_sha,metadata,snapshot) VALUES ('p1','ep1','arm1',repeat('c',64),'{}','{}');
 INSERT INTO evidence.telemetry(exec_id,plan_id,arm_id,blob_sha,kp_key,summary) VALUES ('e1','p1','arm1',repeat('c',64),'kp50','{}');
-INSERT INTO evidence.oracle_verdict(plan_id,exec_id,arm_id,layer,confidence,doc) VALUES ('p1','e1','arm1','none','high','{}');
-INSERT INTO evidence.oracle_hold(verdict_id,hold_index,q_cmd,q_meas,still_sha)
-  VALUES ((SELECT id FROM evidence.oracle_verdict WHERE exec_id='e1'),1,'[0,0,0,0,0,0,0]','[0,0,0,0,0,0,0]',repeat('c',64));
+INSERT INTO evidence.execution(exec_id,plan_id,arm_id,episode_id,status) VALUES ('e1','p1','arm1','ep1','played');
+INSERT INTO evidence.execution_hold(exec_id,hold_index,still_sha,t,score) VALUES ('e1',1,repeat('c',64),1.0,0.0);
 DO $$ BEGIN IF (SELECT refcount FROM evidence.blob WHERE sha256=repeat('c',64))<>4
-  THEN RAISE EXCEPTION 'multi-table refcount failed (fragment+plan+telemetry+hold)'; END IF; END $$;
-DELETE FROM evidence.oracle_verdict WHERE exec_id='e1';
-DO $$ BEGIN IF EXISTS(SELECT 1 FROM evidence.oracle_hold WHERE still_sha=repeat('c',64))
-  THEN RAISE EXCEPTION 'oracle_hold cascade failed'; END IF; END $$;
+  THEN RAISE EXCEPTION 'multi-table refcount failed (fragment+plan+telemetry+execution_hold)'; END IF; END $$;
+DELETE FROM evidence.execution WHERE exec_id='e1';
+DO $$ BEGIN IF EXISTS(SELECT 1 FROM evidence.execution_hold WHERE exec_id='e1')
+  THEN RAISE EXCEPTION 'execution_hold cascade failed'; END IF; END $$;
 
 -- GC last: orphan 'a' removed; referenced 'b','c' kept
 UPDATE evidence.blob SET created_at = now() - interval '2 hours' WHERE sha256 IN (repeat('a',64),repeat('c',64));

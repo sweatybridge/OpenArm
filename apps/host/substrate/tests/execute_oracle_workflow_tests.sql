@@ -4,8 +4,6 @@
 
 DELETE FROM evidence.execution_hold WHERE exec_id LIKE 'ewf_%';
 DELETE FROM evidence.execution WHERE exec_id LIKE 'ewf_%';
-DELETE FROM evidence.oracle_hold WHERE verdict_id IN
-  (SELECT id FROM evidence.oracle_verdict WHERE exec_id LIKE 'ewf_%');
 DELETE FROM evidence.oracle_verdict WHERE exec_id LIKE 'ewf_%';
 DELETE FROM evidence.telemetry WHERE exec_id LIKE 'ewf_%'
    OR blob_sha = 'ewf_tel_blob';
@@ -59,22 +57,23 @@ BEGIN
   RAISE NOTICE 'OK at-most-once claim';
 
   PERFORM execution_mark_played('ewf_exec', 'ewf_tel_blob');
-  PERFORM execution_add_segment('ewf_exec', 0, 'ewf_rec', 2.0, 'mp4');
-  PERFORM execution_set_recording('ewf_exec', 0.0);
+  PERFORM execution_ingest_segments('ewf_exec', ARRAY['\x00'::bytea], ARRAY[2.0::float8], 0.0, 'mp4');
   IF NOT execution_ready('ewf_exec') THEN RAISE EXCEPTION 'not ready after ingest'; END IF;
   IF execution_waiting('ewf_exec') THEN RAISE EXCEPTION 'waiting after ready'; END IF;
   RAISE NOTICE 'OK recording readiness gate';
 
-  r := execution_store_stills('ewf_exec', jsonb_build_object(
-        'holds', jsonb_build_array(jsonb_build_object(
-          'index', 1, 't', 1.0, 'score', 0.0, 'width', 640, 'height', 480, 'frame_b64', jpg)),
-        'missed', '[]'::jsonb));
+  r := execution_store_stills_bin(
+        'ewf_exec',
+        jsonb_build_array(jsonb_build_object(
+          'index', 1, 't', 1.0, 'score', 0.0, 'width', 640, 'height', 480)),
+        ARRAY[decode(jpg, 'base64')]);
   IF (r->>'stored')::int <> 1 THEN RAISE EXCEPTION 'stored %', r; END IF;
   -- Idempotent: the same hold does not add a second still/row.
-  r := execution_store_stills('ewf_exec', jsonb_build_object(
-        'holds', jsonb_build_array(jsonb_build_object(
-          'index', 1, 't', 1.0, 'score', 0.0, 'width', 640, 'height', 480, 'frame_b64', jpg)),
-        'missed', '[]'::jsonb));
+  r := execution_store_stills_bin(
+        'ewf_exec',
+        jsonb_build_array(jsonb_build_object(
+          'index', 1, 't', 1.0, 'score', 0.0, 'width', 640, 'height', 480)),
+        ARRAY[decode(jpg, 'base64')]);
   IF (SELECT count(*) FROM evidence.execution_hold WHERE exec_id='ewf_exec') <> 1 THEN
     RAISE EXCEPTION 'duplicate execution_hold';
   END IF;
