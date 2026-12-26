@@ -38,6 +38,7 @@ from activities import (  # noqa: E402
     execute as _execute,
     extract as _extract,
     extract_stateless,
+    first_grasp_release_pair as _first_grasp_release_pair,
 )
 from store import SubstrateStore  # noqa: E402
 
