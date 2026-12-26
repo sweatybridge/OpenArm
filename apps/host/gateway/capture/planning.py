@@ -220,7 +220,7 @@ async def _auto_orient_grasp_targets(app, planner_targets, raw_targets, sid=""):
         return []
 
     try:
-        frame = await asyncio.to_thread(_oracle_grab_frame, app)
+        frame = await asyncio.to_thread(_hook("_oracle_grab_frame", _oracle_grab_frame), app)
     except Exception as exc:  # noqa: BLE001
         logging.debug("auto-orient skipped (camera grab): %s", exc)
         return []

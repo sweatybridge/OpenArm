@@ -161,7 +161,7 @@ async def _build_cam_reach(app, cam_key: str, requested_calib=None) -> dict:
     rig = slot["rig"]
     markers = _app_markers(app)
     if rig is not None and markers and slot["camera"]:
-        await asyncio.to_thread(measure_stream_turn, app, calibration, None, cam_key)
+        await asyncio.to_thread(_hook("measure_stream_turn", measure_stream_turn), app, calibration, None, cam_key)
         slot = _cam_slot(app, cam_key)
     mt = slot["measured_turn"]
     turn = _hook("stream_turn", stream_turn)(app, calibration,

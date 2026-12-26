@@ -385,7 +385,7 @@ async def oracle_finish(app, prep, sid):
         # Post-execution still: the arm is back at park (the board's one-shot
         # semantics), out of the way. The pre/post difference around each
         # destination is a secondary placement signal, not ground truth.
-        post = await asyncio.to_thread(_oracle_grab_frame, app)
+        post = await asyncio.to_thread(_hook("_oracle_grab_frame", _oracle_grab_frame), app)
         if post is not None:
             ok, buffer = cv2.imencode(".jpg", post, [cv2.IMWRITE_JPEG_QUALITY, 92])
             if ok:
