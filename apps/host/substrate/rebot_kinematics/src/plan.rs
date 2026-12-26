@@ -249,8 +249,6 @@ fn resolve_marker_action(raw: Option<&Value>, index_1based: usize) -> &'static s
 }
 
 struct TwistCfg {
-    twist_deg: f64,
-    twist_step_deg: f64,
     twist_lift_mm: f64,
     twist_rewind_lift_mm: f64,
     twist_open_width_mm: Option<f64>,
@@ -348,8 +346,6 @@ fn resolve_twist_params(target_meta: &Value, index_1based: usize) -> TwistCfg {
     let n_turns = ((twist_deg.abs() / twist_step_deg).ceil().max(1.0)) as usize;
     let step_rad = twist_deg.to_radians() / (n_turns as f64);
     TwistCfg {
-        twist_deg,
-        twist_step_deg,
         twist_lift_mm,
         twist_rewind_lift_mm,
         twist_open_width_mm,
@@ -1547,18 +1543,6 @@ impl<'a> Planner<'a> {
                 self.try_ik_to(place, rotation, fallback_seed, label)
             }
         }
-    }
-
-    fn ik_with_fallback(
-        &mut self,
-        place: &V3,
-        rotation: &M3,
-        seed: &[f64],
-        fallback_seed: &[f64],
-        label: &str,
-    ) -> [f64; 6] {
-        self.try_ik_with_fallback(place, rotation, seed, fallback_seed, label)
-            .unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Read-only IK + safety probe for refusal advice: does not perturb `worst_residual`.

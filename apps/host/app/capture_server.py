@@ -5273,15 +5273,6 @@ def _pg_mirror_rig(app, rig):
             logging.warning("rig mirror failed: %s", exc)
 
 
-def _pg_mirror_sag(app, map_doc):
-    mirror = app.get("pg_mirror")
-    if mirror is not None:
-        try:
-            mirror.mirror_sag(app.get("arm_id", "b601"), map_doc)
-        except Exception as exc:  # noqa: BLE001
-            logging.warning("sag mirror failed: %s", exc)
-
-
 def _accuracy_map(app):
     """The accuracy envelope: PG-only in PG mode (the cells are the record);
     the file map only in file mode."""
@@ -5294,39 +5285,6 @@ def _accuracy_map(app):
             logging.warning("accuracy map PG read failed: %s", exc)
             return {}
     return identify_mod.load_accuracy_map(app["accuracy_map_path"])
-
-
-def _load_active_rig(app):
-    """Reconstruct the active rig from PG (lossless rig_doc); None if absent/error.
-
-    Materializes the rig doc + witness frame into the scratch calib cache so the
-    file-based consumers (witness.load_for, the trace manifest's rig copy) work
-    after a cache wipe. PG remains the system of record."""
-    store = app.get("pg_store")
-    if store is None:
-        return None
-    try:
-        row = store.read_active_rig_row(app.get("pg_workspace", "default"))
-        if row is None or row["rig_doc"] is None:
-            return None
-        doc = row["rig_doc"]
-        rig = extrinsics.Rig.from_dict(doc)
-        calib = Path(app["calib"])
-        calib.mkdir(parents=True, exist_ok=True)
-        (calib / "extrinsics-fixed.json").write_text(json.dumps(doc), encoding="utf-8")
-        record = getattr(rig, "witness", None) or {}
-        image = record.get("image")
-        if image and row["witness_sha"]:
-            data = store.get_blob(row["witness_sha"])
-            name = Path(image).name
-            (calib / name).write_bytes(data)
-            if Path(image).is_absolute():
-                Path(image).parent.mkdir(parents=True, exist_ok=True)
-                Path(image).write_bytes(data)
-        return rig
-    except Exception as exc:  # noqa: BLE001
-        logging.warning("PG rig load failed: %s", exc)
-        return None
 
 
 def grab_one(app, camera_url=None, commit=True, camera_key="cam1", frame=None, turn_override=None):

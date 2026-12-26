@@ -39,16 +39,6 @@ class ProbeThresholds:
     cap_hold_min_jaw_rad: float = 0.15
     free_spin_tq6_nm: float = 0.12
 
-    def as_dict(self) -> dict:
-        return {
-            "lift_arm_tau_err_nm": self.lift_arm_tau_err_nm,
-            "lift_follow_err_rad": self.lift_follow_err_rad,
-            "so101_load_delta_pct": self.so101_load_delta_pct,
-            "cap_hold_min_torque_nm": self.cap_hold_min_torque_nm,
-            "cap_hold_min_jaw_rad": self.cap_hold_min_jaw_rad,
-            "free_spin_tq6_nm": self.free_spin_tq6_nm,
-        }
-
 
 def _finite_float(raw, name: str, lo: float, hi: float) -> float:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):

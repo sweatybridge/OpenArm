@@ -153,16 +153,6 @@ def forward(q5, with_links: bool = False):
     return T_tool
 
 
-def _position_jacobian(q5: np.ndarray, eps: float = 1e-5) -> np.ndarray:
-    p0 = forward(q5)[:3, 3]
-    J = np.zeros((3, 5), dtype=float)
-    for j in range(5):
-        qp = q5.copy()
-        qp[j] += eps
-        J[:, j] = (forward(qp)[:3, 3] - p0) / eps
-    return J
-
-
 def _default_horizontal_wrist_roll(q_seed=None) -> float:
     """Pick ±pi/2 wrist_roll (vertical jaw hinge -> jaws open left-right) closest to q_seed."""
     if q_seed is not None and len(q_seed) >= 5 and math.isfinite(float(q_seed[4])):

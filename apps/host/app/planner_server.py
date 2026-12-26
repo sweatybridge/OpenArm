@@ -1658,34 +1658,7 @@ def check_inter_arm_request(body):
 
 
 def _persist_group_record(group_id: str, record: dict) -> str:
-    """Persist a multi-arm plan group to OUT_DIR and (when configured) Postgres."""
-    mirror = pg_mirror()
-    if mirror is not None:
-        try:
-            with multi_arm._pg_connect(mirror.store) as conn:
-                ep_id = group_id
-                conn.execute(
-                    "INSERT INTO evidence.episode (episode_id, workspace_id, arm_ids, kind) "
-                    "VALUES (%s, %s, %s::jsonb, 'execution') ON CONFLICT (episode_id) DO NOTHING",
-                    (ep_id, PG_WORKSPACE, json.dumps(sorted(record["plans"].keys()))),
-                )
-                conn.execute(
-                    "INSERT INTO evidence.plan_group (group_id, episode_id, workspace_id, arm_ids) "
-                    "VALUES (%s, %s, %s, %s::jsonb) ON CONFLICT (group_id) DO NOTHING",
-                    (group_id, ep_id, PG_WORKSPACE, json.dumps(sorted(record["plans"].keys()))),
-                )
-                arm_ids = sorted(record["plans"].keys())
-                if record.get("sync") == "rendezvous" and len(arm_ids) >= 2:
-                    row = conn.execute(
-                        "INSERT INTO coord.rendezvous (group_id, arm_a, arm_b) "
-                        "VALUES (%s, %s, %s) RETURNING id",
-                        (group_id, arm_ids[0], arm_ids[1]),
-                    ).fetchone()
-                    rv_id = multi_arm._row_first(row, "id")
-                    if rv_id is not None:
-                        record["rendezvous_id"] = int(rv_id)
-        except Exception as exc:  # noqa: BLE001
-            logging.warning("PG plan_group persist for %s failed: %s", group_id, exc)
+    """Persist a multi-arm plan group to OUT_DIR (offline file-mode fallback)."""
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     path = OUT_DIR / ("%s.group.json" % group_id)
     path.write_text(json.dumps(record, separators=(",", ":")), encoding="utf-8")
@@ -1940,7 +1913,6 @@ def execute_group_request(body):
         return _b601_play_query(body)
 
     rv_id = record.get("rendezvous_id")
-    mirror = pg_mirror()
 
     def on_rv(event: str):
         if rv_id is None or mirror is None:

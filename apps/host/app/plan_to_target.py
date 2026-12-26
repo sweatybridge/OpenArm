@@ -1899,38 +1899,6 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
     return payload, summary
 
 
-def describe_sequence(summary):
-    lines = ["Marker sequence: %d markers, gripper open -> close/odd -> open/even"
-             % summary["markers"]]
-    for index, (point, radius) in enumerate(zip(summary["targets"], summary["radii"]),
-                                            start=1):
-        tap_heights = summary.get("tap_heights_m") or []
-        tap_height = tap_heights[index - 1] if index <= len(tap_heights) else None
-        tip_offsets = summary.get("tip_offsets_m") or []
-        tip_offset = tip_offsets[index - 1] if index <= len(tip_offsets) else None
-        if tap_height is not None:
-            height_text = "tap %.0f mm" % (float(tap_height) * 1000)
-        elif abs(float(summary["hovers_m"][index - 1])) > 1e-9:
-            height_text = "offset %.0f mm" % (summary["hovers_m"][index - 1] * 1000)
-        else:
-            height_text = ""
-        tip_text = "" if tip_offset is None else ", tip +%.0f mm" % (float(tip_offset) * 1000)
-        via_counts = summary.get("via_counts") or []
-        via_count = via_counts[index - 1] if index <= len(via_counts) else 0
-        via_text = "" if not via_count else ", %d via" % via_count
-        lines.append("  marker %2d : [%+.4f %+.4f %+.4f] m (%.3f m from the base axis), "
-                     "%s%s%s" % (index, point[0], point[1], point[2], radius,
-                                 height_text, tip_text, via_text))
-    lines += [
-        "  waypoints  : %d over %.2f s" % (summary["waypoints"], summary["duration_s"]),
-        "  worst IK   : %.4f m at %s" % (summary["worst_ik_m"],
-                                          summary["worst_ik_at"] or "-"),
-        "  peak |tau| : %.2f N.m" % summary["peak_tau"],
-        "  max step   : %.3f rad" % summary["max_step_rad"],
-    ]
-    return "\n".join(lines)
-
-
 def describe(summary):
     lines = ["Pinocchio plan for a tapped target",
              "  start tcp   : [%+.4f %+.4f %+.4f] m" % tuple(summary["start_tcp"])]

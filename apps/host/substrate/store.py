@@ -628,9 +628,6 @@ class SubstrateStore:
                 "WHERE p.plan_id=%s", (plan_id,)).fetchone()
         return self._verify_blob(row["blob_sha"], bytes(row["bytes"])) if row else None
 
-    def read_plan_created_at(self, plan_id: str):
-        return self.scalar("SELECT created_at FROM evidence.plan WHERE plan_id=%s", (plan_id,))
-
     def count_plans(self) -> int:
         return int(self.scalar("SELECT count(*) FROM evidence.plan") or 0)
 
@@ -651,15 +648,6 @@ class SubstrateStore:
                 "INSERT INTO evidence.still(episode_id, sha256, arm_id, purpose, t, width, height) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s)",
                 (episode_id, sha, arm_id, purpose, t, width, height),
-            )
-
-    def add_fragment(self, episode_id: str, sha: str, seq: int, t_start: float, t_end: float,
-                     codec=None, width=None, height=None) -> None:
-        with self.conn() as c:
-            c.execute(
-                "INSERT INTO evidence.media_fragment(episode_id, sha256, seq, t_start, t_end, codec, width, height) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (episode_id, seq) DO NOTHING",
-                (episode_id, sha, seq, t_start, t_end, codec, width, height),
             )
 
     def ingest_execution_segments(self, exec_id: str, blobs: list[bytes], durations: list[float],
@@ -772,11 +760,6 @@ class SubstrateStore:
                  json.dumps(calib_doc) if calib_doc is not None else None),
             )
 
-    def read_active_rig_doc(self, workspace_id: str):
-        return self.scalar(
-            "SELECT rig_doc FROM world.shared_rig WHERE workspace_id=%s AND status='active' "
-            "ORDER BY fitted DESC NULLS LAST LIMIT 1", (workspace_id,))
-
     def read_active_rig_row(self, workspace_id: str):
         with self.conn() as c:
             return c.execute(
@@ -808,11 +791,6 @@ class SubstrateStore:
                 (key, json.dumps(value)),
             )
 
-    def get_kv(self, key: str, default=None):
-        with self.conn() as c:
-            row = c.execute("SELECT value FROM substrate_kv WHERE key=%s", (key,)).fetchone()
-        return row["value"] if row else default
-
     def set_monitor_state(self, arm_id: str, ewma_pixel_error_mm=None, ewma_tag_rms_px=None, last_doc=None) -> None:
         with self.conn() as c:
             c.execute(
@@ -823,10 +801,6 @@ class SubstrateStore:
                 (arm_id, ewma_pixel_error_mm, ewma_tag_rms_px,
                  json.dumps(last_doc) if last_doc is not None else None),
             )
-
-    def get_monitor_state(self, arm_id: str):
-        with self.conn() as c:
-            return c.execute("SELECT * FROM learning.monitor_state WHERE arm_id=%s", (arm_id,)).fetchone()
 
     def upsert_tag(self, tag_id: str, workspace_id: str, kind: str, side_mm: float, pose_world=None) -> None:
         with self.conn() as c:
@@ -866,16 +840,6 @@ class SubstrateStore:
         )
 
     # -- oracle / telemetry catalog ------------------------------------- #
-    def add_oracle_verdict(self, plan_id: str, arm_id: str, verdict: dict, doc: dict, exec_id=None) -> None:
-        with self.conn() as c:
-            c.execute(
-                "INSERT INTO evidence.oracle_verdict(plan_id, exec_id, arm_id, layer, confidence, problems, doc) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                (plan_id, exec_id, arm_id, verdict.get("layer", "none"),
-                 verdict.get("confidence", "low"), json.dumps(verdict.get("problems", [])),
-                 json.dumps(doc)),
-            )
-
     def record_oracle(self, plan_id: str, arm_id: str, doc: dict,
                       rig_fingerprint=None, exec_id=None) -> int:
         """Item 6: atomic oracle verdict + accuracy fold + monitor_observe in 1 SQL call."""
@@ -908,15 +872,6 @@ class SubstrateStore:
                 "validated_at": r["validated_at"].isoformat() if r["validated_at"] else None,
             }
         return {"version": 1, "cells": cells}
-
-    def add_telemetry(self, exec_id: str, plan_id: str, arm_id: str, blob_sha: str,
-                      kp_key: str, summary: dict) -> None:
-        with self.conn() as c:
-            c.execute(
-                "INSERT INTO evidence.telemetry(exec_id, plan_id, arm_id, blob_sha, kp_key, summary) "
-                "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (exec_id) DO NOTHING",
-                (exec_id, plan_id, arm_id, blob_sha, kp_key, json.dumps(summary)),
-            )
 
     def read_sag_map_doc(self, arm_id: str, rig_fingerprint: str | None = None):
         with self.conn() as c:

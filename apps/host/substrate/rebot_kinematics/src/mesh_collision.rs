@@ -14,7 +14,6 @@ use parry3d_f64::shape::ConvexPolyhedron;
 use crate::meshes::B601_LINK_HULLS;
 use crate::model::ArmModel;
 use crate::so101_meshes::SO101_LINK_HULLS;
-use k::prelude::*;
 use nalgebra::{Translation3, UnitQuaternion};
 
 /// Non-adjacent link index pairs into `B601_LINK_HULLS` checked for self-collision.
