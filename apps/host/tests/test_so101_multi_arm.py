@@ -1148,6 +1148,111 @@ class TestDualArmOrchestration(unittest.TestCase):
         self.assertFalse(abort_res["detached"])
         self.assertEqual(abort_res["cycles_completed"], 1)
 
+    def test_object_priors_grasp_summary_and_mcp_runtime_tools(self):
+        import asyncio
+        import object_priors
+        import runtime_tools
+
+        # 1. ObjectPriorStore: upsert, exact key lookup, diameter lookup, fail-closed validation.
+        store = planner_server._prior_store()
+        self.assertIsNone(store.lookup(object_key="amber-vial-29mm"))
+        saved = store.upsert({
+            "object_key": "Amber Vial 29mm",
+            "cap_diameter_mm": 29.0,
+            "stiffness_nm_per_rad": 18.5,
+            "recommended_force_profile": "standard",
+            "uncap_turns": 1.25,
+            "breakaway_tq6_nm": 0.42,
+        })
+        self.assertEqual(saved["object_key"], "amber-vial-29mm")
+        self.assertEqual(saved["sample_count"], 1)
+
+        hit_key = store.lookup(object_key="amber-vial-29mm")
+        self.assertIsNotNone(hit_key)
+        self.assertEqual(hit_key["match_kind"], "exact_key")
+        self.assertAlmostEqual(hit_key["uncap_turns"], 1.25, places=3)
+
+        hit_diam = store.lookup(cap_diameter_mm=31.0, tolerance_mm=4.0)
+        self.assertIsNotNone(hit_diam)
+        self.assertEqual(hit_diam["match_kind"], "diameter_mm")
+        self.assertIsNone(store.lookup(cap_diameter_mm=45.0, tolerance_mm=4.0))
+
+        with self.assertRaises(ValueError):
+            store.upsert({"object_key": "bad", "recommended_force_profile": "crush"})
+
+        # 2. summarize_grasp_telemetry classifies gentle / firm / standard cleanly.
+        gs_soft = planner_server.summarize_grasp_telemetry({
+            "gripper_contacts": [{"reason": "deformation_cap", "stiffness_nm_per_rad": 6.5, "deformation_rad": 0.16}],
+            "samples": [{"tau": [0, 0, 0, 0, 0, 0.12, -1.1]}],
+        })
+        self.assertEqual(gs_soft["suggested_profile"], "gentle")
+        self.assertEqual(gs_soft["latched_reason"], "deformation_cap")
+
+        gs_slip = planner_server.summarize_grasp_telemetry({
+            "gripper_contacts": [
+                {"reason": "max_torque", "stiffness_nm_per_rad": 25.0},
+                {"reason": "slip_escalate"},
+                {"reason": "slip_escalate"},
+            ],
+            "samples": [{"tau": [0, 0, 0, 0, 0, 0.35, -2.1]}],
+        })
+        self.assertEqual(gs_slip["suggested_profile"], "firm")
+        self.assertEqual(gs_slip["slip_escalations"], 2)
+
+        # 3. Planner /priors request helpers round-trip.
+        up = planner_server.priors_upsert_request({
+            "cap_diameter_mm": 29.0,
+            "uncap_turns": 1.5,
+            "recommended_force_profile": "gentle",
+        })
+        self.assertTrue(up["ok"])
+        got = planner_server.priors_get_request({"cap_diameter_mm": ["29"]})
+        self.assertTrue(got["found"])
+        self.assertTrue(got["calibrated"])
+
+        # 4. Runtime tools manifest & MCP JSON-RPC 2.0 handler.
+        manifest = runtime_tools.runtime_tools_manifest()
+        self.assertTrue(manifest["ok"])
+        self.assertIn("probe_uncap", manifest["protocol_instructions"])
+        self.assertIn("lookup_object_prior", manifest["protocol_instructions"])
+
+        async def fake_call(name, args):
+            if name == "lookup_object_prior":
+                return True, {"ok": True, "found": False, "calibrated": False, "prior": None}
+            return False, {"ok": False, "error": "boom"}
+
+        init_resp = asyncio.run(runtime_tools.handle_mcp_rpc(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            call_tool_fn=fake_call,
+        ))
+        self.assertIn("probe_uncap", init_resp["result"]["instructions"])
+
+        list_resp = asyncio.run(runtime_tools.handle_mcp_rpc(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            call_tool_fn=fake_call,
+        ))
+        tool_names = {t["name"] for t in list_resp["result"]["tools"]}
+        self.assertTrue({"probe_uncap", "lookup_object_prior", "plan_and_execute_twist", "plan_and_execute_grasp", "stop_arms"}.issubset(tool_names))
+
+        call_resp = asyncio.run(runtime_tools.handle_mcp_rpc(
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "lookup_object_prior", "arguments": {"object_key": "new-bottle"}}},
+            call_tool_fn=fake_call,
+        ))
+        self.assertFalse(call_resp["result"]["isError"])
+        self.assertFalse(call_resp["result"]["structuredContent"]["calibrated"])
+
+        bad_resp = asyncio.run(runtime_tools.handle_mcp_rpc(
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "nonexistent_tool", "arguments": {}}},
+            call_tool_fn=fake_call,
+        ))
+        self.assertEqual(bad_resp["error"]["code"], -32602)
+
+        notif_resp = asyncio.run(runtime_tools.handle_mcp_rpc(
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            call_tool_fn=fake_call,
+        ))
+        self.assertIsNone(notif_resp)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

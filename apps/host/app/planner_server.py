@@ -66,6 +66,7 @@ import numpy as np  # noqa: E402
 
 import b601_ik  # noqa: E402
 import multi_arm  # noqa: E402
+import object_priors  # noqa: E402
 import so101_ik  # noqa: E402
 import sweep  # noqa: E402
 import traj  # noqa: E402
@@ -833,6 +834,15 @@ def plan_targets(body):
             )
         summary = res["summary"]
         summary["compute_s"] = round(time.time() - started, 2)
+        if any(
+            t.get("action") == "twist"
+            and abs(float(t.get("twist_deg", 360.0))) >= 180.0
+            and float(t.get("twist_probe_lift_mm") or 0.0) <= 0.0
+            for t in targets
+        ):
+            summary["advice_note"] = (
+                "Uncalibrated multi-turn twist: if required turns are unknown, prefer POST /uncap_probe first."
+            )
         logging.info("plan %s (substrate): %d waypoints, %.2f s, %.2f s to compute",
                      plan_id, summary["waypoints"], summary["duration_s"],
                      time.time() - started)
@@ -886,6 +896,15 @@ def plan_targets(body):
                      summary["duration_s"], time.time() - started)
 
     summary["compute_s"] = round(time.time() - started, 2)
+    if any(
+        t.get("action") == "twist"
+        and abs(float(t.get("twist_deg", 360.0))) >= 180.0
+        and float(t.get("twist_probe_lift_mm") or 0.0) <= 0.0
+        for t in targets
+    ):
+        summary["advice_note"] = (
+            "Uncalibrated multi-turn twist: if required turns are unknown, prefer POST /uncap_probe first."
+        )
     resp = {"ok": True, "id": plan_id, "path": location, "bytes": size,
             "summary": summary, "execute": EXECUTE}
     if inter_arm is not None:
@@ -1133,6 +1152,9 @@ def move_one(body):
               "poses": len(targets), "sag_mrad": applied, "pose": dump_pose()}
     if telemetry is not None:
         answer["telemetry"] = telemetry
+        gs = summarize_grasp_telemetry(telemetry)
+        if gs is not None:
+            answer["grasp_summary"] = gs
     return answer
 
 
@@ -1221,6 +1243,71 @@ GRIPPER_FORCE_PROFILES = {
     "standard": 2.2,  # plastic bottles, boxes, everyday bench objects
     "firm": 3.5,      # heavy/dense rigid tools and full containers
 }
+
+
+def summarize_grasp_telemetry(telemetry) -> dict | None:
+    """Extract compact contact, stiffness, deformation, and slip signals for agents."""
+    if not isinstance(telemetry, dict):
+        return None
+    contacts = [c for c in (telemetry.get("gripper_contacts") or []) if isinstance(c, dict)]
+    slips = [s for s in (telemetry.get("grasp_slips") or []) if isinstance(s, dict)]
+    samples = [s for s in (telemetry.get("samples") or []) if isinstance(s, dict)]
+    if not contacts and not slips and not samples:
+        return None
+
+    latched_reason = None
+    stiffness = None
+    max_deform = None
+    slip_escalations = 0
+    for c in contacts:
+        r = c.get("reason")
+        if r:
+            latched_reason = str(r)
+        if r == "slip_escalate":
+            slip_escalations += 1
+        if c.get("stiffness_nm_per_rad") is not None:
+            stiffness = round(float(c["stiffness_nm_per_rad"]), 2)
+        if c.get("deformation_rad") is not None:
+            d = float(c["deformation_rad"])
+            max_deform = round(d if max_deform is None else max(max_deform, d), 4)
+
+    peak_j7 = 0.0
+    peak_tq6 = 0.0
+    for s in samples:
+        tau = s.get("tau")
+        if isinstance(tau, list):
+            if len(tau) >= 6:
+                peak_tq6 = max(peak_tq6, abs(float(tau[5])))
+            if len(tau) >= 7:
+                peak_j7 = max(peak_j7, max(0.0, -float(tau[6])))
+
+    if latched_reason == "deformation_cap" or (stiffness is not None and stiffness < 12.0):
+        suggested_profile = "gentle"
+    elif slip_escalations >= 2 or len(slips) > 0:
+        suggested_profile = "firm"
+    else:
+        suggested_profile = "standard"
+
+    return {
+        "contacts_count": len(contacts),
+        "latched_reason": latched_reason,
+        "stiffness_nm_per_rad": stiffness,
+        "deformation_rad": max_deform,
+        "slip_escalations": slip_escalations,
+        "grasp_slips": len(slips),
+        "peak_j7_torque_nm": round(peak_j7, 3),
+        "peak_tq6_nm": round(peak_tq6, 3),
+        "suggested_profile": suggested_profile,
+    }
+
+
+def _prior_store() -> object_priors.ObjectPriorStore:
+    mirror = pg_mirror()
+    return object_priors.ObjectPriorStore(
+        OUT_DIR.parent / "object_priors.json",
+        pg_store=mirror.store if mirror is not None else None,
+        workspace_id=PG_WORKSPACE,
+    )
 
 
 def _b601_play_query(body) -> str:
@@ -1329,6 +1416,9 @@ def execute_one(body):
         )
     if telemetry is not None:
         answer["telemetry"] = telemetry
+        gs = summarize_grasp_telemetry(telemetry)
+        if gs is not None:
+            answer["grasp_summary"] = gs
     return answer
 
 
@@ -1617,15 +1707,61 @@ def execute_group_request(body):
     for arm_id, arm_res in result["arms"].items():
         if arm_res.get("telemetry") is not None:
             save_telemetry(record["plans"][arm_id], arm_res["telemetry"])
+            gs = summarize_grasp_telemetry(arm_res["telemetry"])
+            if gs is not None:
+                arm_res["grasp_summary"] = gs
     return result
+
+
+def priors_get_request(query: dict):
+    """Lookup one object prior (by object_key or cap_diameter_mm) or list recent priors."""
+    store = _prior_store()
+    raw_key = (query.get("object_key") or [None])[0]
+    raw_diam = (query.get("cap_diameter_mm") or [None])[0]
+    raw_tol = (query.get("tolerance_mm") or [None])[0]
+    if raw_key or raw_diam is not None:
+        try:
+            diam = float(raw_diam) if raw_diam is not None else None
+            tol = float(raw_tol) if raw_tol is not None else 4.0
+            match = store.lookup(object_key=raw_key, cap_diameter_mm=diam, tolerance_mm=tol)
+        except ValueError as error:
+            raise GatewayError(str(error), 400) from error
+        return {
+            "ok": True,
+            "found": match is not None,
+            "calibrated": match is not None,
+            "prior": match,
+        }
+    return {"ok": True, "priors": store.list_priors()}
+
+
+def priors_upsert_request(body: dict):
+    """Persist or update a calibrated physical object prior."""
+    try:
+        saved = _prior_store().upsert(body)
+    except ValueError as error:
+        raise GatewayError(str(error), 400) from error
+    return {"ok": True, "prior": saved}
 
 
 def uncap_probe_request(body):
     """Run closed-loop incremental twist + gentle lift-probe uncapping calibration."""
     reg = get_arm_registry()
     read_partner = (lambda: dump_pose(arm="so101")) if "so101" in reg else None
+    store = _prior_store()
+    obj_key = body.get("object_key") if isinstance(body, dict) else None
+    cap_diam = body.get("cap_diameter_mm") if isinstance(body, dict) else None
+    existing_prior = None
+    if obj_key or cap_diam is not None:
+        try:
+            existing_prior = store.lookup(
+                object_key=str(obj_key) if obj_key else None,
+                cap_diameter_mm=float(cap_diam) if cap_diam is not None else None,
+            )
+        except (TypeError, ValueError):
+            existing_prior = None
     try:
-        return uncap_probe.run_uncap_probe(
+        res = uncap_probe.run_uncap_probe(
             body,
             plan_fn=plan_targets,
             load_traj_fn=_load_plan_payload,
@@ -1637,6 +1773,39 @@ def uncap_probe_request(body):
         raise GatewayError(str(error), 400) from error
     except PermissionError as error:
         raise GatewayError(str(error), 403) from error
+    res["prior"] = existing_prior
+    res["calibrated"] = existing_prior is not None
+    if (
+        not res.get("dry_run")
+        and res.get("detached")
+        and (obj_key or cap_diam is not None)
+    ):
+        cycles = res.get("cycles") or []
+        breakaway = None
+        for cyc in cycles:
+            pk = cyc.get("twist_tq6_peak_nm")
+            if pk is not None:
+                breakaway = float(pk) if breakaway is None else max(breakaway, float(pk))
+        prof = body.get("gripper_force_profile") or uncap_probe.DEFAULT_FORCE_PROFILE
+        if str(prof).strip().lower() not in object_priors.VALID_FORCE_PROFILES:
+            prof = None
+        try:
+            saved = store.upsert({
+                "object_key": obj_key,
+                "label": body.get("label") or obj_key,
+                "cap_diameter_mm": cap_diam,
+                "recommended_force_profile": prof,
+                "recommended_max_torque_nm": body.get("gripper_max_torque"),
+                "uncap_turns": res.get("uncap_turns"),
+                "uncap_step_deg": abs(float(res.get("step_deg") or 90.0)),
+                "breakaway_tq6_nm": breakaway,
+                "pitch_mm_per_rev": body.get("pitch_mm_per_rev", uncap_probe.DEFAULT_PITCH_MM_PER_REV),
+                "last_plan_id": cycles[-1].get("plan_id") if cycles else None,
+            })
+            res["saved_prior"] = saved
+        except Exception as exc:  # noqa: BLE001 - never fail a successful probe on prior persist
+            logging.warning("uncap_probe: failed to persist object prior: %s", exc)
+    return res
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1718,6 +1887,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/pose":
                 arm = (query.get("arm") or [None])[0]
                 self._send(200, {"ok": True, "arm": arm or PG_ARM, "pose": dump_pose(arm=arm)})
+            elif path == "/priors":
+                self._send(200, priors_get_request(query))
             elif path.startswith("/telemetry/"):
                 # GET is open on the other routes, but a playback log carries
                 # the whole motion record: the token is checked here explicitly.
@@ -1751,6 +1922,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, execute_group_request(self._body()))
             elif path == "/uncap_probe":
                 self._send(200, uncap_probe_request(self._body()))
+            elif path == "/priors":
+                self._send(200, priors_upsert_request(self._body()))
             elif path == "/check_inter_arm":
                 self._send(200, check_inter_arm_request(self._body()))
             elif path == "/stop":

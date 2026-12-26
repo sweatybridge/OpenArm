@@ -62,6 +62,7 @@ import mediamtx
 import oracle as oracle_mod
 import oracle_vision
 import b601_ik
+import runtime_tools
 import sweep
 import trace as trace_mod
 import vlm_boundary
@@ -3161,7 +3162,11 @@ async def handle_execute(request: web.Request) -> web.Response:
     # no longer schedules live hold grabs, so nothing here races playback.
     workflow_url = app.get("workflow_url")
     store = app.get("pg_store")
-    if store is not None and workflow_url and CAPTURE_ID.match(plan_id):
+    has_custom_grip = (
+        body.get("gripper_force_profile") is not None
+        or body.get("gripper_max_torque") is not None
+    )
+    if store is not None and workflow_url and CAPTURE_ID.match(plan_id) and not has_custom_grip:
         import sys
         substrate_dir = str(ROOT / "substrate")
         if substrate_dir not in sys.path:
@@ -5803,7 +5808,11 @@ async def _replay_sequence_spec(
 
     workflow_url = app.get("workflow_url")
     store = app.get("pg_store")
-    if store is not None and workflow_url and CAPTURE_ID.match(plan_id):
+    has_custom_grip = (
+        body.get("gripper_force_profile") is not None
+        or body.get("gripper_max_torque") is not None
+    )
+    if store is not None and workflow_url and CAPTURE_ID.match(plan_id) and not has_custom_grip:
         substrate_dir = str(ROOT / "substrate")
         if substrate_dir not in sys.path:
             sys.path.insert(0, substrate_dir)
@@ -5951,6 +5960,212 @@ async def handle_home(request: web.Request) -> web.Response:
     sid = request.headers.get("X-Rebot-Session", "")
     status, payload = await planner_call(app, "/home", body, timeout=120, sid=sid)
     return web.json_response(payload, status=status)
+
+
+async def handle_runtime_tools(request: web.Request) -> web.Response:
+    """`GET /runtime/tools` -- single-source runtime tool schemas & probe protocol rules."""
+    return web.json_response(runtime_tools.runtime_tools_manifest())
+
+
+async def handle_priors_get(request: web.Request) -> web.Response:
+    """`GET /priors` -- query calibrated physical object priors from planner/substrate."""
+    app = request.app
+    qs = request.query_string
+    path = "/priors" + (("?" + qs) if qs else "")
+    sid = request.headers.get("X-Rebot-Session", "")
+    status, payload = await planner_call(app, path, None, timeout=30, method="GET", sid=sid)
+    return web.json_response(payload, status=status)
+
+
+async def handle_priors_post(request: web.Request) -> web.Response:
+    """`POST /priors` -- persist calibrated physical object prior."""
+    app = request.app
+    try:
+        body = await request.json()
+    except json.JSONDecodeError as exc:
+        raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="body must be a JSON object")
+    sid = request.headers.get("X-Rebot-Session", "")
+    status, payload = await planner_call(app, "/priors", body, timeout=30, sid=sid)
+    return web.json_response(payload, status=status)
+
+
+async def handle_uncap_probe(request: web.Request) -> web.Response:
+    """`POST /uncap_probe` -- closed-loop incremental twist + lift-probe uncapping."""
+    app = request.app
+    try:
+        body = await request.json()
+    except json.JSONDecodeError as exc:
+        raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="body must be a JSON object")
+    dry_run = bool(body.get("dry_run", False))
+    if not dry_run and not app["execute"]:
+        raise web.HTTPForbidden(text="execution is disabled on this host (REBOT_EXECUTE=1 to allow it)")
+    sid = request.headers.get("X-Rebot-Session", "")
+    timeout_s = 60 if dry_run else int(float(os.environ.get("REBOT_PLAY_TIMEOUT", "900")))
+    status, payload = await planner_call(app, "/uncap_probe", body, timeout=timeout_s, sid=sid)
+    if not dry_run:
+        await trace_event(
+            app, sid, "uncap_probe",
+            status=status,
+            ok=bool(isinstance(payload, dict) and payload.get("ok")),
+            detached=bool(isinstance(payload, dict) and payload.get("detached")),
+            cycles_completed=payload.get("cycles_completed") if isinstance(payload, dict) else None,
+            uncap_turns=payload.get("uncap_turns") if isinstance(payload, dict) else None,
+            error=payload.get("error") if isinstance(payload, dict) else None,
+        )
+    return web.json_response(payload, status=status)
+
+
+async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: dict) -> tuple[bool, dict]:
+    """Execute one runtime MCP tool against the planner while enforcing host execute gates."""
+    if name == "bench_health":
+        status, payload = await planner_call(app, "/health", None, timeout=15, method="GET", sid=sid)
+        return (status == 200 and bool(payload.get("ok")), payload)
+
+    if name == "get_arm_pose":
+        arm = str(args.get("arm") or "b601").strip().lower()
+        path = "/pose" + (f"?arm={arm}" if arm else "")
+        status, payload = await planner_call(app, path, None, timeout=20, method="GET", sid=sid)
+        return (status == 200 and bool(payload.get("ok")), payload)
+
+    if name == "lookup_object_prior":
+        params = {}
+        if args.get("object_key"):
+            params["object_key"] = str(args["object_key"])
+        if args.get("cap_diameter_mm") is not None:
+            params["cap_diameter_mm"] = str(args["cap_diameter_mm"])
+        if args.get("tolerance_mm") is not None:
+            params["tolerance_mm"] = str(args["tolerance_mm"])
+        qs = urllib.parse.urlencode(params)
+        path = "/priors" + (("?" + qs) if qs else "")
+        status, payload = await planner_call(app, path, None, timeout=20, method="GET", sid=sid)
+        return (status == 200 and bool(payload.get("ok")), payload)
+
+    if name == "save_object_prior":
+        status, payload = await planner_call(app, "/priors", args, timeout=20, sid=sid)
+        return (status == 200 and bool(payload.get("ok")), payload)
+
+    if name == "probe_uncap":
+        if not isinstance(args.get("execute"), bool):
+            return False, {"ok": False, "error": "'execute' must be a boolean (true or false)"}
+        execute = args["execute"] is True
+        if execute and not app["execute"]:
+            return False, {"ok": False, "error": "execution is disabled on this host (REBOT_EXECUTE=1 to allow it)"}
+        req_body = {k: v for k, v in args.items() if k != "execute"}
+        req_body["dry_run"] = not execute
+        timeout_s = 60 if not execute else int(float(os.environ.get("REBOT_PLAY_TIMEOUT", "900")))
+        status, payload = await planner_call(app, "/uncap_probe", req_body, timeout=timeout_s, sid=sid)
+        return (status == 200 and bool(payload.get("ok")), payload)
+
+    if name == "plan_and_execute_twist":
+        if not isinstance(args.get("execute"), bool):
+            return False, {"ok": False, "error": "'execute' must be a boolean (true or false)"}
+        execute = args["execute"] is True
+        if execute and not app["execute"]:
+            return False, {"ok": False, "error": "execution is disabled on this host (REBOT_EXECUTE=1 to allow it)"}
+        target = {
+            "tip": args.get("tip"),
+            "action": "twist",
+            "twist_deg": args.get("twist_deg"),
+            "twist_open_width_mm": args.get("twist_open_width_mm", 55.0),
+            "twist_rewind_lift_mm": args.get("twist_rewind_lift_mm", 30.0),
+        }
+        for opt_k in ("twist_step_deg", "twist_lift_mm", "twist_probe_lift_mm", "twist_release", "close_width_mm", "yaw_deg"):
+            if args.get(opt_k) is not None:
+                target[opt_k] = args[opt_k]
+        plan_req = {
+            "targets": [target],
+            "tip_offset_m": float(args.get("tip_offset_m", 0.165)),
+            "gripper": "alternate",
+            "options": {"tool_axis": "x+", "approach": 0.06},
+        }
+        if args.get("partner_static_q") is not None:
+            plan_req["partner_static_q"] = args["partner_static_q"]
+        p_status, p_pay = await planner_call(app, "/plan", plan_req, timeout=120, sid=sid)
+        if p_status != 200 or not p_pay.get("ok"):
+            return False, p_pay
+        if not execute:
+            return True, {"ok": True, "executed": False, "plan": p_pay}
+        exec_req = {"id": p_pay["id"]}
+        if args.get("gripper_force_profile") is not None:
+            exec_req["gripper_force_profile"] = args["gripper_force_profile"]
+        if args.get("gripper_max_torque") is not None:
+            exec_req["gripper_max_torque"] = args["gripper_max_torque"]
+        e_status, e_pay = await planner_call(app, "/execute", exec_req, timeout=360, sid=sid)
+        return (e_status == 200 and bool(e_pay.get("ok")), {"plan_id": p_pay["id"], **e_pay})
+
+    if name == "plan_and_execute_grasp":
+        if not isinstance(args.get("execute"), bool):
+            return False, {"ok": False, "error": "'execute' must be a boolean (true or false)"}
+        execute = args["execute"] is True
+        if execute and not app["execute"]:
+            return False, {"ok": False, "error": "execution is disabled on this host (REBOT_EXECUTE=1 to allow it)"}
+        plan_req = {
+            "targets": args.get("targets") or [],
+            "tip_offset_m": float(args.get("tip_offset_m", 0.165)),
+            "gripper": args.get("gripper", "alternate"),
+            "options": dict(args.get("options") or {}),
+        }
+        if args.get("arm"):
+            plan_req["arm"] = args["arm"]
+        if args.get("partner_static_q") is not None:
+            plan_req["partner_static_q"] = args["partner_static_q"]
+        p_status, p_pay = await planner_call(app, "/plan", plan_req, timeout=120, sid=sid)
+        if p_status != 200 or not p_pay.get("ok"):
+            return False, p_pay
+        if not execute:
+            return True, {"ok": True, "executed": False, "plan": p_pay}
+        exec_req = {"id": p_pay["id"]}
+        if args.get("arm"):
+            exec_req["arm"] = args["arm"]
+        if args.get("gripper_force_profile") is not None:
+            exec_req["gripper_force_profile"] = args["gripper_force_profile"]
+        if args.get("gripper_max_torque") is not None:
+            exec_req["gripper_max_torque"] = args["gripper_max_torque"]
+        e_status, e_pay = await planner_call(app, "/execute", exec_req, timeout=360, sid=sid)
+        return (e_status == 200 and bool(e_pay.get("ok")), {"plan_id": p_pay["id"], **e_pay})
+
+    if name == "home_arm":
+        if not isinstance(args.get("execute"), bool):
+            return False, {"ok": False, "error": "'execute' must be a boolean (true or false)"}
+        execute = args["execute"] is True
+        if execute and not app["execute"]:
+            return False, {"ok": False, "error": "execution is disabled on this host (REBOT_EXECUTE=1 to allow it)"}
+        req_body = {"arm": args.get("arm", "so101"), "dry_run": not execute}
+        if args.get("partner_static_q") is not None:
+            req_body["partner_static_q"] = args["partner_static_q"]
+        status, payload = await planner_call(app, "/home", req_body, timeout=120, sid=sid)
+        return (status == 200 and bool(payload.get("ok")), payload)
+
+    if name == "stop_arms":
+        req_body = {"arm": str(args.get("arm") or "all")}
+        status, payload = await planner_call(app, "/stop", req_body, timeout=20, sid=sid)
+        return (status == 200 and bool(payload.get("ok")), payload)
+
+    return False, {"ok": False, "error": f"unknown tool: {name}"}
+
+
+async def handle_mcp(request: web.Request) -> web.Response:
+    """`POST /mcp` -- JSON-RPC 2.0 Streamable HTTP MCP server for external agent harnesses."""
+    app = request.app
+    try:
+        body = await request.json()
+    except json.JSONDecodeError as exc:
+        return web.json_response(
+            {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}},
+            status=400,
+        )
+    sid = request.headers.get("X-Rebot-Session", "")
+    resp = await runtime_tools.handle_mcp_rpc(
+        body,
+        call_tool_fn=lambda tool_name, tool_args: _dispatch_mcp_tool(app, sid, tool_name, tool_args),
+    )
+    if resp is None:
+        return web.Response(status=202)
+    return web.json_response(resp)
 
 
 async def handle_stop(request: web.Request) -> web.Response:
@@ -6777,6 +6992,11 @@ def build_app(args) -> web.Application:
     app.router.add_post("/check_inter_arm", handle_check_inter_arm)
     app.router.add_post("/home", handle_home)
     app.router.add_post("/stop", handle_stop)
+    app.router.add_get("/runtime/tools", handle_runtime_tools)
+    app.router.add_get("/priors", handle_priors_get)
+    app.router.add_post("/priors", handle_priors_post)
+    app.router.add_post("/uncap_probe", handle_uncap_probe)
+    app.router.add_post("/mcp", handle_mcp)
     app.router.add_get("/library/skills", handle_library_skills_list)
     app.router.add_post("/library/skills", handle_library_skill_create)
     app.router.add_get("/library/skills/{id}", handle_library_skill_get)

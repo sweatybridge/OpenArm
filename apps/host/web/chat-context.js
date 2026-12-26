@@ -104,7 +104,7 @@
     const parsedArgs = typeof rawArgs === "string"
       ? safeParseJson(rawArgs)
       : (rawArgs && typeof rawArgs === "object" ? rawArgs : null);
-    const isPhysTool = name === "move_arm" || name === "move_group" || name === "run_library_item";
+    const isPhysTool = name === "move_arm" || name === "move_group" || name === "run_library_item" || name === "probe_uncap";
     if (!parsed || typeof parsed !== "object") {
       const requestedExec = isPhysTool && Boolean(parsedArgs && parsedArgs.execute === true);
       return { ok: true, isExecution: requestedExec, label: name || "tool", effectStatus: "" };
@@ -132,6 +132,9 @@
     if (!result || typeof result !== "object") return "ok";
     if (result.ok === false) return "error: " + String(result.error || "failed").slice(0, 100);
     if (result.grasp_missed) return "grasp missed";
+    if (result.detached === true && Number.isFinite(Number(result.uncap_turns))) {
+      return "detached in " + Number(result.uncap_turns).toFixed(2) + " turns (" + (result.cycles_completed || 0) + " cycles)";
+    }
     if (result.executed) {
       const eff = result.effect && result.effect.status ? " (effect: " + result.effect.status + ")" : "";
       return "executed" + eff;
@@ -294,6 +297,15 @@
       if (parsed.executed !== undefined) compact.executed = Boolean(parsed.executed);
       if (parsed.grasp_missed) compact.grasp_missed = true;
       if (parsed.effect && parsed.effect.status) compact.effect = { status: parsed.effect.status };
+      if (parsed.grasp_summary && typeof parsed.grasp_summary === "object") {
+        compact.grasp_summary = {
+          latched_reason: parsed.grasp_summary.latched_reason || null,
+          stiffness_nm_per_rad: parsed.grasp_summary.stiffness_nm_per_rad ?? null,
+          suggested_profile: parsed.grasp_summary.suggested_profile || null,
+        };
+      }
+      if (parsed.detached !== undefined) compact.detached = Boolean(parsed.detached);
+      if (parsed.uncap_turns !== undefined) compact.uncap_turns = parsed.uncap_turns;
       const encoded = JSON.stringify(compact);
       if (encoded.length < msg.content.length) {
         msg.content = encoded;
@@ -636,7 +648,7 @@
   function evaluateExecutionPolicy(toolName, args, mode) {
     const cleanMode = VALID_EXEC_MODES.has(mode) ? mode : "auto";
     const name = String(toolName || "");
-    const isPhysTool = name === "move_arm" || name === "move_group" || name === "run_library_item";
+    const isPhysTool = name === "move_arm" || name === "move_group" || name === "run_library_item" || name === "probe_uncap";
     const wantsExec = isPhysTool && Boolean(args && args.execute === true);
     if (!wantsExec) {
       return { action: "allow", isPhysical: false, mode: cleanMode };
