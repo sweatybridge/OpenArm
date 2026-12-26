@@ -11,7 +11,6 @@
 # Held out of scope here (documented as env-dependent/manual elsewhere):
 #   - browser_check.py   (needs a Chromium; autodetects only Windows paths)
 #   - agent_eval.py      (needs the live model endpoint)
-#   - the Postgres/substrate suites (need a live database)
 
 name: host
 
@@ -160,3 +159,67 @@ jobs:
           python benchmarks/runner.py record-sample --out "$RUNNER_TEMP/b601_sample.npz"
           python benchmarks/runner.py run --replay "$RUNNER_TEMP/b601_sample.npz" --program benchmarks/programs/reference_replay.py
           python benchmarks/runner.py run --replay "$RUNNER_TEMP/b601_sample.npz" --memory-removed --program benchmarks/programs/reference_replay.py
+
+  substrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build rebot_kinematics builder stage & run Rust unit tests
+        uses: docker/build-push-action@v6
+        with:
+          context: apps/host/substrate
+          target: builder
+          load: true
+          tags: rebot-substrate-builder:ci
+          cache-from: type=gha,scope=substrate
+          cache-to: type=gha,scope=substrate,mode=max
+      - name: Run rebot_kinematics Rust unit tests
+        run: docker run --rm rebot-substrate-builder:ci cargo test --lib
+      - name: Build rebot-substrate:pg18 image
+        uses: docker/build-push-action@v6
+        with:
+          context: apps/host/substrate
+          load: true
+          tags: rebot-substrate:pg18
+          cache-from: type=gha,scope=substrate
+          cache-to: type=gha,scope=substrate,mode=max
+      - name: Start Postgres substrate container
+        run: |
+          docker run -d --name rebot-substrate-ci \
+            -e POSTGRES_PASSWORD=rebot \
+            -p 127.0.0.1:5433:5432 \
+            rebot-substrate:pg18 \
+            postgres -c shared_preload_libraries=pg_durable \
+                     -c pg_durable.http_security=unrestricted
+          for i in $(seq 1 30); do
+            if docker exec rebot-substrate-ci pg_isready -U postgres >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs rebot-substrate-ci
+          exit 1
+      - name: Install glib (needed by headless OpenCV)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libglib2.0-0
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: apps/host/requirements.txt
+      - name: Install Python + Postgres dependencies
+        run: python -m pip install -r requirements.txt "psycopg[binary]>=3.1" "psycopg_pool>=3.2"
+      - name: Run full fresh-DB substrate suite (SQL + parity + RPCs)
+        run: |
+          python substrate/tests/run_all.py \
+            --dsn "postgresql://postgres:rebot@127.0.0.1:5433/postgres" \
+            --fresh-db --suite sql substrate rpcs
+      - name: Dump substrate logs on failure
+        if: failure()
+        run: docker logs rebot-substrate-ci || true
+      - name: Stop Postgres substrate container
+        if: always()
+        run: docker rm -f rebot-substrate-ci || true

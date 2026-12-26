@@ -789,11 +789,8 @@ fn rebot_triangulate_pixel(
     pgrx::JsonB(val)
 }
 
-#[cfg(any(test, feature = "pg_test"))]
-#[pg_schema]
+#[cfg(test)]
 mod tests {
-    use pgrx::prelude::*;
-
     const SAMPLE_URDF: &str = r#"
 <robot name="test">
   <link name="base"/>
@@ -812,12 +809,12 @@ mod tests {
 </robot>
 "#;
 
-    #[pg_test]
+    #[test]
     fn test_dof() {
         assert_eq!(crate::rebot_dof(SAMPLE_URDF), 2);
     }
 
-    #[pg_test]
+    #[test]
     fn test_fk_zero() {
         let pose = crate::rebot_fk(SAMPLE_URDF, vec![0.0, 0.0], "j2");
         assert_eq!(pose.len(), 7);

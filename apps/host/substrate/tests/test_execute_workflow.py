@@ -75,7 +75,7 @@ def cleanup(store):
     capture_execs = ("20261124T000000Z-abc123", "20261124T000001Z-def456",
                      "20261124T000002Z-aaa111", "20261124T000003Z-bbb222",
                      "20261124T000004Z-ccc333", "20261124T000005Z-ddd444")
-    with store._conn() as c:
+    with store.conn() as c:
         # Coverage-workflow fixture from the ad-hoc validation, if present.
         c.execute("DELETE FROM evidence.execution_hold WHERE exec_id='wfc_exec'")
         c.execute("DELETE FROM evidence.execution WHERE exec_id='wfc_exec'")
@@ -131,7 +131,7 @@ def seed(store):
         "capture": {"targets": []},
     }
     raw = json.dumps(plan).encode("utf-8")
-    with store._conn() as c:
+    with store.conn() as c:
         c.execute("INSERT INTO evidence.blob(sha256,kind,bytes,size_bytes,status) "
                   "VALUES (%s,'trajectory',%s,%s,'verified') ON CONFLICT DO NOTHING",
                   (PLAN_SHA, raw, len(raw)))
@@ -232,7 +232,7 @@ def run_checks(store):
           json.dumps(out)[:300])
     check("receipt carries the extracted hold count", int(out.get("holds") or 0) == 1,
           "holds=%s" % out.get("holds"))
-    with store._conn() as c:
+    with store.conn() as c:
         step = c.execute(
             "SELECT count(*) AS n FROM df.nodes WHERE instance_id=%s "
             "AND node_type='HTTP' AND right(query::jsonb->>'url', 8)='/execute' "
@@ -240,7 +240,7 @@ def run_checks(store):
             (receipt.get("instance"),)).fetchone()["n"]
     check("play step timeout uses the play budget, not the record budget", step == 1,
           "matching play nodes=%s" % step)
-    with store._conn() as c:
+    with store.conn() as c:
         b64_nodes = c.execute(
             "SELECT count(*) AS n FROM df.nodes WHERE instance_id=%s "
             "AND (COALESCE(query::text, '') LIKE '%%frame_b64%%' "
@@ -259,7 +259,7 @@ def run_checks(store):
 
     # Replay the same instance start: the claim is refused and the learned flag
     # means no second play, no duplicate still, no second accuracy-cell fold.
-    with store._conn() as c:
+    with store.conn() as c:
         before = c.execute("SELECT count(*) AS n FROM evidence.oracle_verdict "
                            "WHERE exec_id=%s", (EXEC,)).fetchone()["n"]
         cells = c.execute("SELECT coalesce(sum(n),0) AS n FROM learning.accuracy_cell "
@@ -269,7 +269,7 @@ def run_checks(store):
         timeout_s=10, play_timeout_s=30, poll_s=1, await_s=90, label="wf2_replay")
     check("replay completed idempotently", again.get("status") == "completed",
           json.dumps(again)[:300])
-    with store._conn() as c:
+    with store.conn() as c:
         after = c.execute("SELECT count(*) AS n FROM evidence.oracle_verdict "
                           "WHERE exec_id=%s", (EXEC,)).fetchone()["n"]
         cells2 = c.execute("SELECT coalesce(sum(n),0) AS n FROM learning.accuracy_cell "

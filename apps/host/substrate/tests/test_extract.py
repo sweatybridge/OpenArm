@@ -21,8 +21,10 @@ import subprocess
 import sys
 import time
 import urllib.request
+from pathlib import Path
 
-sys.path.insert(0, "/app/substrate")
+_SUB = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_SUB))
 import cv2
 import numpy as np
 import extract
@@ -155,7 +157,7 @@ def part2():
 
     port = 8799
     env = {k: v for k, v in os.environ.items() if k not in ("REBOT_PG_DSN", "REBOT_ACTIVITY_TOKEN")}
-    proc = subprocess.Popen([sys.executable, "/app/substrate/workflow_service.py", "--port", str(port)],
+    proc = subprocess.Popen([sys.executable, str(_SUB / "workflow_service.py"), "--port", str(port)],
                             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         base = "http://127.0.0.1:%d" % port

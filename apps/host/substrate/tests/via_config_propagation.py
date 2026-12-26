@@ -1,13 +1,15 @@
 """Propagation check for the via/stream-rate config keys (isolated process;
 never edits the table). Verifies apply_config re-syncs traj's aliases and the
 call-time-resolved defaults, and that Rust refuses a non-integer sample count."""
-import sys, json
-sys.path.insert(0, "/app/app")
+import os, sys, json
+from pathlib import Path
+_HOST = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_HOST / "app"))
 import psycopg
 import b601_ik
 import traj
 
-DSN = "postgresql://postgres:rebot@substrate:5432/postgres"
+DSN = os.environ.get("REBOT_PG_DSN", "postgresql://postgres:rebot@substrate:5432/postgres")
 conn = psycopg.connect(DSN)
 cfg = conn.execute("SELECT config_doc FROM world.arm_config WHERE arm_id='b601'").fetchone()[0]
 if isinstance(cfg, str):

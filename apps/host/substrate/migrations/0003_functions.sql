@@ -1182,10 +1182,7 @@ DECLARE
   jp jsonb := '[]'::jsonb;
   i int;
 BEGIN
-  SELECT urdf INTO urdf_text FROM world.robot_model ORDER BY created_at LIMIT 1;
-  IF urdf_text IS NULL THEN
-    RAISE EXCEPTION 'no robot model seeded (world.robot_model)';
-  END IF;
+  urdf_text := _robot_urdf_for(p_arm_id);
   q6 := p_q[1:6];
   tip := rebot_fk_tip(urdf_text, q6);
   pts := rebot_joint_points(urdf_text, q6);
@@ -1203,10 +1200,7 @@ DECLARE
   urdf_text text;
   calib_cfg jsonb;
 BEGIN
-  SELECT urdf INTO urdf_text FROM world.robot_model ORDER BY created_at LIMIT 1;
-  IF urdf_text IS NULL THEN
-    RAISE EXCEPTION 'no robot model seeded (world.robot_model)';
-  END IF;
+  urdf_text := _robot_urdf_for(p_arm_id);
   SELECT config_doc->'calibration' INTO calib_cfg
     FROM world.arm_config WHERE arm_id = p_arm_id;
   IF calib_cfg IS NULL THEN
@@ -2042,7 +2036,10 @@ BEGIN
       FROM evidence.plan p
       JOIN evidence.blob b ON b.sha256 = p.blob_sha
      WHERE p.plan_id = p_plan_id;
-    SELECT urdf INTO v_urdf FROM world.robot_model ORDER BY created_at LIMIT 1;
+    SELECT urdf INTO v_urdf
+      FROM world.robot_model
+     WHERE lower(model_id) NOT LIKE 'so101%'
+     ORDER BY created_at DESC LIMIT 1;
     IF v_traj_bytes IS NOT NULL AND v_urdf IS NOT NULL THEN
       v_traj := convert_from(v_traj_bytes, 'UTF8')::jsonb;
       v_pr := rebot_evaluate_probe(v_urdf, v_traj, v_tel, p_so101_baseline, p_so101_samples, p_thresholds);
@@ -2106,10 +2103,7 @@ CREATE OR REPLACE FUNCTION evidence.regrade_probe_observations(
 DECLARE
   v_urdf text;
 BEGIN
-  SELECT urdf INTO v_urdf FROM world.robot_model ORDER BY created_at LIMIT 1;
-  IF v_urdf IS NULL THEN
-    RAISE EXCEPTION 'no robot model seeded (world.robot_model)';
-  END IF;
+  v_urdf := _robot_urdf_for('b601');
 
   RETURN QUERY
   WITH scored AS (
@@ -2485,7 +2479,7 @@ BEGIN
     SELECT urdf INTO v_urdf
       FROM world.robot_model
      WHERE lower(model_id) NOT LIKE 'so101%'
-     ORDER BY created_at ASC
+     ORDER BY created_at DESC
      LIMIT 1;
   END IF;
   IF v_urdf IS NULL THEN

@@ -60,6 +60,18 @@ class WorkflowRepo:
             "receipt": receipt,
         }
 
+    def run_durable_graph(self, graph_sql: str, label: str, timeout_s: int = 60) -> str:
+        """Start a pg_durable DSL graph, await completion, and return instance id."""
+        with self.conn() as c:
+            iid = c.execute(f"SELECT df.start({graph_sql}, %s) AS iid", (label,)).fetchone()["iid"]
+        with self.conn() as c:
+            c.execute("SELECT df.await_instance(%s, %s)", (iid, int(timeout_s)))
+            status = c.execute("SELECT df.status(%s) AS s", (iid,)).fetchone()["s"]
+            result = c.execute("SELECT df.result(%s) AS r", (iid,)).fetchone()["r"]
+        if status != "completed":
+            raise RuntimeError("%s workflow %s ended %s: %s" % (label, iid, status, result))
+        return iid
+
     # -- media segments & extraction / detection ------------------------ #
     def ingest_execution_segments(self, exec_id: str, blobs: list[bytes], durations: list[float],
                                   t_offset: float, codec: str = "mp4") -> dict:

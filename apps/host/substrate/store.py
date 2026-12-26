@@ -161,9 +161,6 @@ class SubstrateStore(
             with self._pool.connection() as c:
                 yield c
 
-    # Backwards-compatible alias kept for legacy tests.
-    _conn = conn
-
     def scalar(self, sql: str, args=()):
         """Execute a single-row, single-column query and return its value."""
         with self.conn() as c:

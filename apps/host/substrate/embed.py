@@ -88,12 +88,4 @@ def embed_workflow_sql(still_sha: str, service_url: str, by_ref: bool = True) ->
 def start_embed_workflow(store, still_sha: str, service_url: str, timeout: int = 60,
                          by_ref: bool = True) -> str:
     graph = embed_workflow_sql(still_sha, service_url, by_ref=by_ref)
-    with store.conn() as c:
-        iid = c.execute(f"SELECT df.start({graph}, 'embed_still') AS iid").fetchone()["iid"]
-    with store.conn() as c:
-        c.execute("SELECT df.await_instance(%s, %s)", (iid, timeout))
-        status = c.execute("SELECT df.status(%s) AS s", (iid,)).fetchone()["s"]
-        result = c.execute("SELECT df.result(%s) AS r", (iid,)).fetchone()["r"]
-    if status != "completed":
-        raise RuntimeError("embed workflow %s ended %s: %s" % (iid, status, result))
-    return iid
+    return store.run_durable_graph(graph, "embed_still", timeout_s=timeout)

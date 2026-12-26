@@ -12,7 +12,6 @@ crate-type = ["cdylib", "lib"]
 [features]
 default = ["pg18"]
 pg18 = ["pgrx/pg18"]
-pg_test = []
 
 [dependencies]
 # Pin pgrx to the version pg_durable uses (PG17/18 support).
@@ -25,12 +24,13 @@ parry3d-f64 = "0.8"
 urdf-rs = "0.9"
 serde_json = "1"
 
-[dev-dependencies]
-pgrx-tests = "=0.16.1"
-
 [profile.release]
 opt-level = 3
 lto = "thin"
 # pgrx catches panics at the FFI boundary and turns them into SQL ERRORs; this
 # requires unwind (never set panic = "abort").
 panic = "unwind"
+
+[lints.rust]
+# cargo-pgrx passes --cfg pgrx_embed when building the SQL-generator binary.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(pgrx_embed)'] }

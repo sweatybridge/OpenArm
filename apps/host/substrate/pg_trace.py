@@ -11,12 +11,14 @@ import binascii
 import hashlib
 import json
 import re
+from collections import OrderedDict
 from pathlib import Path
 
 DATA_URL = re.compile(r"^data:image/[a-zA-Z0-9.+-]+;base64,")
 BLOB_REF = re.compile(r'"\$blob":\s*"([0-9a-f]{64})"')
 MAX_BATCH = 64
 MAX_LOCKS = 256
+MAX_SEEN_EPISODES = 1024
 
 
 class PgTraceRecorder:
@@ -25,7 +27,7 @@ class PgTraceRecorder:
         self.workspace_id = workspace_id
         self._snapshot = snapshot
         self._locks: dict[str, asyncio.Lock] = {}
-        self._seen_episodes: set[str] = set()
+        self._seen_episodes: OrderedDict[str, None] = OrderedDict()
         store.ensure_workspace(workspace_id)
 
     # Path compat (no filesystem writes in PG mode; callers check is_pg).
@@ -91,7 +93,10 @@ class PgTraceRecorder:
             snap = dict(self._snapshot(sid) or {}, session=sid)
         async with self._lock(sid):
             seqs = await asyncio.to_thread(self._events_sync, sid, items, snap)
-            self._seen_episodes.add(sid)
+            self._seen_episodes[sid] = None
+            self._seen_episodes.move_to_end(sid)
+            while len(self._seen_episodes) > MAX_SEEN_EPISODES:
+                self._seen_episodes.popitem(last=False)
             return seqs
 
     def _events_sync(self, sid: str, items: list, snap: dict | None) -> list:

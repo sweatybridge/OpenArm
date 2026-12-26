@@ -1,14 +1,16 @@
 """FK parity: b601_ik.forward (numpy) vs rebot_fk_tip + rebot_joint_points (Rust).
 The /fk gateway endpoint switches to the substrate in PG mode; both must agree.
 Run in the planner container (has b601_ik + psycopg)."""
-import sys, json
-sys.path.insert(0, "/app/app")
+import os, sys, json
+from pathlib import Path
+_HOST = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_HOST / "app"))
 import numpy as np
 import psycopg
 import b601_ik
 
-URDF = open("/app/app/cad/ReBot_Arm_RS.urdf").read()
-DSN = "postgresql://postgres:rebot@substrate:5432/postgres"
+URDF = (_HOST / "app" / "cad" / "ReBot_Arm_RS.urdf").read_text(encoding="utf-8")
+DSN = os.environ.get("REBOT_PG_DSN", "postgresql://postgres:rebot@substrate:5432/postgres")
 conn = psycopg.connect(DSN)
 
 qs = [[0.0, 0.5, 0.8, 0.0, 0.3, 0.0], [0.3, 0.6, 0.8, 0.2, 0.5, 0.3],

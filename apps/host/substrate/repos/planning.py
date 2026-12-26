@@ -36,12 +36,12 @@ class PlanningRepo:
         if (arm_id or "").lower().startswith("so101"):
             return self.scalar(
                 "SELECT urdf FROM world.robot_model "
-                "WHERE lower(model_id) LIKE %s ORDER BY created_at ASC LIMIT 1",
+                "WHERE lower(model_id) LIKE %s ORDER BY created_at DESC LIMIT 1",
                 ("so101%",),
             )
         return self.scalar(
             "SELECT urdf FROM world.robot_model "
-            "WHERE lower(model_id) NOT LIKE %s ORDER BY created_at ASC LIMIT 1",
+            "WHERE lower(model_id) NOT LIKE %s ORDER BY created_at DESC LIMIT 1",
             ("so101%",),
         )
 
