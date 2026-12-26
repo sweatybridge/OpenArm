@@ -20,8 +20,8 @@ from pathlib import Path
 import numpy as np
 
 APP_DIR = Path(__file__).resolve().parent.parent / "app"
-HOST_APP_DIR = Path(__file__).resolve().parents[2] / "host" / "app"
-for _p in (APP_DIR, HOST_APP_DIR):
+HOST_LIB_DIR = Path(__file__).resolve().parents[2] / "host" / "lib"
+for _p in (APP_DIR, HOST_LIB_DIR):
     if _p.is_dir() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 

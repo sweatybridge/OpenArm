@@ -5,13 +5,15 @@ Run in the planner container.
 import os, sys, json, math
 from pathlib import Path
 _HOST = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(_HOST / "app"))
+for _p in (str(_HOST / "lib"), str(_HOST / "gateway")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 sys.path.insert(0, "/opt/reBotArm_control_py")
 import numpy as np
 import psycopg
 import oracle, traj, sweep, b601_ik, locate_target, witness
 
-URDF = (_HOST / "app" / "cad" / "ReBot_Arm_RS.urdf").read_text(encoding="utf-8")
+URDF = (_HOST / "lib" / "cad" / "ReBot_Arm_RS.urdf").read_text(encoding="utf-8")
 DSN = os.environ.get("REBOT_PG_DSN", "postgresql://postgres:rebot@substrate:5432/postgres")
 conn = psycopg.connect(DSN)
 def rust(sql, args): return conn.execute(sql, args).fetchone()[0]

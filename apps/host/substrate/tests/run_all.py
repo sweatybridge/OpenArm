@@ -82,7 +82,7 @@ def _create_fresh_db(base_dsn: str, dbname: str) -> str:
         c.execute(f'DROP DATABASE IF EXISTS "{dbname}" WITH (FORCE)')
         c.execute(f'CREATE DATABASE "{dbname}"')
     fresh_dsn = _replace_db(base_dsn, dbname)
-    urdf = HOST_DIR / "app" / "cad" / "ReBot_Arm_RS.urdf"
+    urdf = HOST_DIR / "lib" / "cad" / "ReBot_Arm_RS.urdf"
     # Fresh boot + forced idempotent re-run proof.
     migrate.migrate(fresh_dsn, urdf_path=urdf, force=False)
     migrate.migrate(fresh_dsn, urdf_path=urdf, force=True)

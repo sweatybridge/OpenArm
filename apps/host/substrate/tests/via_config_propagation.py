@@ -4,7 +4,9 @@ call-time-resolved defaults, and that Rust refuses a non-integer sample count.""
 import os, sys, json
 from pathlib import Path
 _HOST = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(_HOST / "app"))
+for _p in (str(_HOST / "lib"), str(_HOST / "gateway")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 import psycopg
 import b601_ik
 import traj

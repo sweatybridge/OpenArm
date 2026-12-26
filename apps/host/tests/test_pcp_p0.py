@@ -18,7 +18,11 @@ import cv2
 import numpy as np
 
 HOST_ROOT = Path(__file__).resolve().parent.parent
-APP_DIR = HOST_ROOT / "app"
+APP_DIR = HOST_ROOT / "lib"
+for _sub in ("lib", "gateway", "cli"):
+    _p = str(HOST_ROOT / _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 SUBSTRATE_DIR = HOST_ROOT / "substrate"
 for d in (str(APP_DIR), str(SUBSTRATE_DIR)):
     if d not in sys.path:

@@ -2,14 +2,16 @@
 vs rebot_joint_move/rebot_joint_sequence/rebot_move_build. Run in planner container.
 """
 import sys, json, tempfile, os
-sys.path.insert(0, "/app/app")
+for _p in ("/app/lib", "/app/gateway"):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 sys.path.insert(0, "/opt/reBotArm_control_py")
 import numpy as np
 import psycopg
 import traj, sweep
 import planner_server as ps
 
-URDF = open("/app/app/cad/ReBot_Arm_RS.urdf").read()
+URDF = open("/app/lib/cad/ReBot_Arm_RS.urdf").read()
 DSN = "postgresql://postgres:rebot@substrate:5432/postgres"
 conn = psycopg.connect(DSN)
 CFG = json.dumps(conn.execute(

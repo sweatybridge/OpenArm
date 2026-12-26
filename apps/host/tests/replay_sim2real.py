@@ -22,7 +22,11 @@ from pathlib import Path
 import numpy as np
 
 TESTS_DIR = Path(__file__).resolve().parent
-HOST_APP = TESTS_DIR.parent / "app"
+HOST_APP = TESTS_DIR.parent / "lib"
+for _sub in ("lib", "gateway", "cli"):
+    _p = str(TESTS_DIR.parent / _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 for p in (str(TESTS_DIR), str(HOST_APP)):
     if p not in sys.path:
         sys.path.insert(0, p)

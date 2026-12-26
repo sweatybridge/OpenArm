@@ -3,7 +3,7 @@
 """The arm gateway: pose, plan, execute -- one HTTP service, no web framework.
 
 Runs inside the Pinocchio image (see Dockerfile.pinocchio). Domain logic lives
-under `apps/host/app/planner/`:
+under `apps/host/gateway/planner/`:
   - `planner/state.py`     — options schema, config, PG/file plan & telemetry store
   - `planner/edge.py`      — arm registry, edge HTTP transport, CAN gate, /pose, /stop
   - `planner/planning.py`  — /fk, /plan, /move, /home
@@ -45,8 +45,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
+for _p in (str(HERE), str(HERE.parent / "lib")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import multi_arm  # noqa: E402
 from planner import (  # noqa: E402, F401

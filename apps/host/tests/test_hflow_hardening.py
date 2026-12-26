@@ -24,7 +24,11 @@ from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
 HOST_DIR = TESTS_DIR.parent
-APP_DIR = HOST_DIR / "app"
+APP_DIR = HOST_DIR / "lib"
+for _sub in ("lib", "gateway", "cli"):
+    _p = str(HOST_DIR / _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 SUBSTRATE_DIR = HOST_DIR / "substrate"
 for _p in (str(APP_DIR), str(SUBSTRATE_DIR)):
     if _p not in sys.path:

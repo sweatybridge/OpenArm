@@ -16,7 +16,9 @@ import os
 import re
 import sys
 
-sys.path.insert(0, "/app/app")
+for _p in ("/app/lib", "/app/gateway"):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 import psycopg
 import sweep
 

@@ -8,7 +8,7 @@
 #
 #   docker build -t rebot-pino -f apps/host/Dockerfile.pinocchio .
 #   docker run --rm -v "$PWD:/work" rebot-pino \
-#       python /work/apps/host/app/plan_to_target.py \
+#       python /work/apps/host/lib/plan_to_target.py \
 #       --joints /work/current.json --target /work/target.json --out /work/seq.json
 FROM python:3.11-slim
 
@@ -30,5 +30,5 @@ ARG REBOT_COMMIT=d4f3591bc0183de03f3ae8651298db0269aadfdd
 RUN git clone https://github.com/Seeed-Projects/reBotArm_control_py /opt/reBotArm_control_py \
     && cd /opt/reBotArm_control_py && git checkout "$REBOT_COMMIT"
 
-ENV PYTHONPATH=/opt/reBotArm_control_py
+ENV PYTHONPATH=/opt/reBotArm_control_py:/app/lib:/app/gateway:/app/substrate
 WORKDIR /work

@@ -4,16 +4,16 @@ on:
   push:
     paths:
       - "apps/teleop/**"
-      - "apps/host/app/b601_ik.py"
-      - "apps/host/app/so101_ik.py"
-      - "apps/host/app/multi_arm.py"
+      - "apps/host/lib/b601_ik.py"
+      - "apps/host/lib/so101_ik.py"
+      - "apps/host/lib/multi_arm.py"
       - ".github/workflows/teleop.yml"
   pull_request:
     paths:
       - "apps/teleop/**"
-      - "apps/host/app/b601_ik.py"
-      - "apps/host/app/so101_ik.py"
-      - "apps/host/app/multi_arm.py"
+      - "apps/host/lib/b601_ik.py"
+      - "apps/host/lib/so101_ik.py"
+      - "apps/host/lib/multi_arm.py"
       - ".github/workflows/teleop.yml"
 
 permissions:

@@ -29,7 +29,7 @@ Before reading code, classify every file in scope into one of four trust tiers:
 | Tier | Role | Repo Examples | Trust Assumption |
 | :--- | :--- | :--- | :--- |
 | **T0 — Safety Kernel** | Real-time actuator control & hardware limits | `apps/edge-b601/`, `apps/edge-so101/` | **Trusted Computing Base (TCB).** Must unconditionally protect hardware even if all higher layers are buggy, frozen, or malicious. |
-| **T1 — Control Proxy / Planner** | Retargeting, IK, filtering, lease coordination | `apps/teleop/app/teleop.py`, `teleop_server.py`, `teleop_webrtc.py`, `apps/host/app/` | **Untrusted by T0**, but responsible for deadman gating, collision checks, lease liveness, and safe error recovery. |
+| **T1 — Control Proxy / Planner** | Retargeting, IK, filtering, lease coordination | `apps/teleop/app/teleop.py`, `teleop_server.py`, `teleop_webrtc.py`, `apps/host/gateway/`, `apps/host/lib/` | **Untrusted by T0**, but responsible for deadman gating, collision checks, lease liveness, and safe error recovery. |
 | **T2 — Client / Operator UI** | Leader input, deadman clutch, E-Stop trigger | `apps/teleop/web/teleop.js`, `index.html` | **Untrusted.** Browser tabs can freeze, lose focus, unplug USB, or drop packets at any millisecond. |
 | **T3 — Media & Support** | Video capture, fan-out, tooling, docs | `apps/teleop/app/teleop_video.py`, `webcodecs-player.js` | **Isolated.** Must never block, crash, or starve T0/T1 or expose host SSRF / process leaks. |
 

@@ -43,7 +43,7 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
 import b601_ik  # noqa: E402  - pure numpy FK, the same chain the gateway uses
 

@@ -19,7 +19,10 @@ import numpy as np
 TESTS_DIR = Path(__file__).resolve().parent
 SUBSTRATE_DIR = TESTS_DIR.parent
 HOST_DIR = SUBSTRATE_DIR.parent
-APP_DIR = HOST_DIR / "app"
+APP_DIR = HOST_DIR / "lib"
+GATEWAY_DIR = HOST_DIR / "gateway"
+if str(GATEWAY_DIR) not in sys.path:
+    sys.path.insert(0, str(GATEWAY_DIR))
 for p in (str(SUBSTRATE_DIR), str(APP_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)

@@ -53,7 +53,11 @@ if hasattr(sys.stdout, "reconfigure"):
 
 HERE = Path(__file__).resolve().parent
 HOST = HERE.parent
-APP = HOST / "app"
+APP = HOST / "lib"
+for _sub in ("lib", "gateway", "cli"):
+    _p = str(HOST / _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 sys.path.insert(0, str(APP))
 sys.path.insert(0, str(HERE))
 

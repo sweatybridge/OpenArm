@@ -3,7 +3,9 @@ Synthetic clicks from a known rig + poses; both solvers must recover the same ri
 Run in the capture container (has numpy + extrinsics + psycopg).
 """
 import sys, json, math, os
-sys.path.insert(0, "/app/app")
+for _p in ("/app/lib", "/app/gateway"):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 import numpy as np
 import psycopg
 import extrinsics as ex
@@ -13,7 +15,7 @@ import b601_ik
 # which would otherwise route ex.fit through the PG dispatch being tested).
 os.environ["REBOT_PG_DSN"] = ""
 
-URDF = open("/app/app/cad/ReBot_Arm_RS.urdf").read()
+URDF = open("/app/lib/cad/ReBot_Arm_RS.urdf").read()
 DSN = "postgresql://postgres:rebot@substrate:5432/postgres"
 conn = psycopg.connect(DSN)
 CALIB_CFG = json.dumps(conn.execute(

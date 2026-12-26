@@ -8,7 +8,7 @@
 #
 #   cp .env.example .env        # REBOT_HOST_IP, tag placement, REBOT_EDGE_URL
 #   docker compose up -d --build
-#   docker compose --profile tools run --rm tools app/calibrate_intrinsics.py
+#   docker compose --profile tools run --rm tools cli/calibrate_intrinsics.py
 #
 # The phone only ever talks to :8443 and :8189/udp. MediaMTX's signaling stays
 # on the compose network and is reached through the relay in capture_server.py;
@@ -162,7 +162,9 @@ services:
       # Mounted as well as copied, so a change to the server or the panel takes
       # effect on restart instead of a rebuild. The image still stands alone
       # where the checkout is not present.
-      - ./app:/app/app:ro
+      - ./lib:/app/lib:ro
+      - ./gateway:/app/gateway:ro
+      - ./cli:/app/cli:ro
       - ./web:/app/web:ro
       - ./substrate:/app/substrate:ro
       # Disposable scratch (§8 flatten): cv2 materializations + spool. PG is
@@ -172,7 +174,7 @@ services:
       - ./config:/app/config
       - ./export:/app/export
     healthcheck:
-      test: ["CMD", "python", "app/healthcheck.py"]
+      test: ["CMD", "python", "gateway/healthcheck.py"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -212,7 +214,7 @@ services:
       REBOT_KP: ${REBOT_KP:-50,2:150,3:150}
       REBOT_KD: ${REBOT_KD:-3,2:10,3:10,4:5,5:4,6:4,7:4}
     volumes:
-      - ./app:/app/app:ro
+      - ./lib:/app/lib:ro
       - ./substrate:/app/substrate:ro
       - ./work:/app/work
     healthcheck:
@@ -225,7 +227,7 @@ services:
   planner:
     build:
       # Pinocchio publishes no win_amd64 wheels, so the arm gateway is its own
-      # image; the app is mounted, not copied, so edits need no rebuild.
+      # image; the code is mounted, not copied, so edits need no rebuild.
       context: ../..
       dockerfile: apps/host/Dockerfile.pinocchio
     image: rebot-pino
@@ -233,7 +235,7 @@ services:
     depends_on:
       substrate:
         condition: service_healthy
-    command: ["python", "/app/app/planner_server.py"]
+    command: ["python", "/app/gateway/planner_server.py"]
     working_dir: /app
     environment:
       REBOT_EDGE_URL: ${REBOT_EDGE_URL:-http://raspberrypi:8081}
@@ -253,7 +255,8 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - ./app:/app/app:ro
+      - ./lib:/app/lib:ro
+      - ./gateway:/app/gateway:ro
       - ./substrate:/app/substrate:ro
       - ./work:/app/work
     healthcheck:
@@ -275,7 +278,9 @@ services:
       REBOT_PG_WORKSPACE: ${REBOT_PG_WORKSPACE:-default}
       REBOT_PG_ARM: ${REBOT_PG_ARM:-b601}
     volumes:
-      - ./app:/app/app:ro
+      - ./lib:/app/lib:ro
+      - ./gateway:/app/gateway:ro
+      - ./cli:/app/cli:ro
       - ./web:/app/web:ro
       - ./substrate:/app/substrate:ro
       - ./tests:/app/tests:ro

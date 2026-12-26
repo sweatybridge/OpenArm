@@ -12,8 +12,8 @@ import b601_ik
 
 from .common import (
     CAPTURE_ID,
-    HERE,
     MEDIA_SECURITY_HEADERS,
+    ROOT,
     SAFE_NAME,
     WEB_DIR,
     resolve_contained_file,
@@ -37,7 +37,7 @@ WEB_JS_ASSETS = frozenset({
 })
 
 
-CAD_DIR = HERE / "cad"
+CAD_DIR = ROOT / "lib" / "cad"
 
 
 CAD_MESH_DIR = CAD_DIR / "meshes"

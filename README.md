@@ -27,7 +27,7 @@ Multi-arm robotics stack built for **[Seeed Studio reBot Arm B601-RS](https://gi
 
 | Role | Supported Hardware | Notes |
 |---|---|---|
-| **Primary Arm** | **Seeed reBot Arm B601-RS** (RobStride RS-06 × 3, RS-00 × 4) | Built against Seeed's official [`ReBot_Arm_RS.urdf`](apps/host/app/cad/SOURCES.md) with measured link & finger inertials |
+| **Primary Arm** | **Seeed reBot Arm B601-RS** (RobStride RS-06 × 3, RS-00 × 4) | Built against Seeed's official [`ReBot_Arm_RS.urdf`](apps/host/lib/cad/SOURCES.md) with measured link & finger inertials |
 | **Edge Board & CAN** | Raspberry Pi Zero W / Pi 4 / Pi 5 + **MCP2515 SPI CAN HAT** (or Linux SocketCAN USB-CAN) | Runs a single ~650 KB static Rust binary (`rebot-edge`) over `can0` @ 1 Mbit/s — no Python/ROS required on the Pi |
 | **Workstation** | Linux, macOS, or Windows (Docker + Python 3.11+) | Runs vision calibration, Pinocchio/Postgres planning, `/live` UI, or standalone teleop |
 | **Camera(s)** | Smartphone browser (iOS/Android), native iOS app, or USB UVC / RTSP camera | Supports single-camera or dual-camera triangulation & ArUco/tool-tip extrinsics calibration |
@@ -93,7 +93,7 @@ See [`apps/README.md`](apps/README.md) for the full architecture map, Pi cross-c
 Control code is separated into strict review tiers (see [`AGENTS.md`](AGENTS.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), and [`skills/robot-safety-review/SKILL.md`](skills/robot-safety-review/SKILL.md)):
 
 - **T0 — Safety Kernel (`apps/edge-b601/`, `apps/edge-so101/`):** Hardware limits, torque/slew ceilings, dry-run default, E-Stop (`/stop`), single-writer bus locking, gentle B601 return-home on stop/idle timeout, and motor proprioception.
-- **T1 — Control Proxy & Planner (`apps/host/app/`, `apps/teleop/app/`):** Deadman gating, IK & worktop-clearance checks, `parry3d` inter-arm collision sweeps, SHA-256 calibration pinning, and lease liveness.
+- **T1 — Control Proxy & Planner (`apps/host/gateway/`, `apps/host/lib/`, `apps/teleop/app/`):** Deadman gating, IK & worktop-clearance checks, `parry3d` inter-arm collision sweeps, SHA-256 calibration pinning, and lease liveness.
 - **T2 — Operator UI (`apps/host/web/`, `apps/teleop/web/`):** Untrusted client with fail-closed clutch and unconditional E-Stop (`Esc`).
 - **T3 — Media & Evidence:** Dual-camera MediaMTX recording and Postgres ingestion, isolated so media faults never block T0/T1.
 
@@ -121,7 +121,7 @@ node apps/mobile/tools/gen_fixtures.js /tmp/fixtures . && (cd apps/mobile/RebotC
 - [Durable State Spec](docs/rebot-durable-state-spec.md) — Postgres substrate (`pg_durable` + `pgvector` + `rebot_kinematics`)
 - [Trace Collector Spec](docs/rebot-trace-collector-spec.md) — Collector, oracle, and offline replay design
 - [Kitchen Deployment Manuals](manuals/README.md) — Three kitchen layouts, hood/under-cabinet cameras, and 15 mess-cleaning scenarios for the B601-RS
-- [CAD & URDF Provenance](apps/host/app/cad/SOURCES.md) — Pinned Seeed B601-RS and SO-101 URDF commits and SHA-256 checksums
+- [CAD & URDF Provenance](apps/host/lib/cad/SOURCES.md) — Pinned Seeed B601-RS and SO-101 URDF commits and SHA-256 checksums
 
 ## Hardware Setup — B601-RS (`setup/b601/`)
 
@@ -171,4 +171,4 @@ Built on the open-source hardware and robotics ecosystem:
 
 - Repository code is licensed under the **[MIT License](LICENSE)** (matching `apps/edge-b601` and `apps/edge-so101`).
 - The Postgres kinematics extension (`apps/host/substrate/rebot_kinematics/`) is licensed under **[Apache-2.0](apps/host/substrate/rebot_kinematics/Cargo.toml)**.
-- Upstream B601-RS and SO-101 URDF/CAD files retain their respective upstream licenses and provenance as documented in [`apps/host/app/cad/SOURCES.md`](apps/host/app/cad/SOURCES.md).
+- Upstream B601-RS and SO-101 URDF/CAD files retain their respective upstream licenses and provenance as documented in [`apps/host/lib/cad/SOURCES.md`](apps/host/lib/cad/SOURCES.md).

@@ -73,7 +73,10 @@ import cv2
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+ROOT = HERE.parent
+for _p in (str(ROOT / "lib"), str(HERE)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import auto_calibrate  # noqa: E402
 import base_marker  # noqa: E402
@@ -86,8 +89,8 @@ import b601_ik  # noqa: E402
 import sweep  # noqa: E402
 import sweep_video  # noqa: E402
 
-STATE = Path(os.environ.get("REBOT_STATE", HERE.parent / "work"))
-CAD_DIR = HERE / "cad"
+STATE = Path(os.environ.get("REBOT_STATE", ROOT / "work"))
+CAD_DIR = ROOT / "lib" / "cad"
 
 
 class IdentifyError(Exception):

@@ -12,7 +12,11 @@ from types import SimpleNamespace
 from unittest import mock
 
 HOST_DIR = Path(__file__).resolve().parents[1]
-APP_DIR = HOST_DIR / "app"
+APP_DIR = HOST_DIR / "lib"
+for _sub in ("lib", "gateway", "cli"):
+    _p = str(HOST_DIR / _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 sys.path.insert(0, str(APP_DIR))
 
 import capture_server  # noqa: E402

@@ -7,7 +7,7 @@ TLS endpoint the phone talks to; it also relays the WebRTC signaling to MediaMTX
 so the page is same-origin and MediaMTX can stay on plain loopback. Nothing here
 touches the arm -- the output is a directory on disk that the planner reads.
 
-    python apps/host/app/capture_server.py --cert tls/cert.pem --key tls/key.pem
+    python apps/host/gateway/capture_server.py --cert tls/cert.pem --key tls/key.pem
 
 Writes one directory per capture:
 
@@ -37,8 +37,9 @@ import time
 from aiohttp import web
 
 HERE = Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
+for _p in (str(HERE), str(HERE.parent / "lib")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import auto_calibrate  # noqa: E402, F401
 import b601_ik  # noqa: E402

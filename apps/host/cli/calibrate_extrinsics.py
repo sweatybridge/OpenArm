@@ -53,8 +53,10 @@ import cv2
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
 ROOT = HERE.parent
+for _p in (str(ROOT / "lib"), str(HERE)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 WORK = ROOT / "work"  # flattened (§8): transient tool scratch, not authoritative state
 
 import base_marker  # noqa: E402

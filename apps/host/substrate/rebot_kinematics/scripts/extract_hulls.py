@@ -20,7 +20,7 @@ import struct
 import numpy as np
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]  # apps/host
-CAD = ROOT / "app" / "cad"
+CAD = ROOT / "lib" / "cad"
 OUT = pathlib.Path(__file__).resolve().parents[1] / "src" / "meshes.rs"
 
 # Ordered parent-to-child along the B601-RS chain.

@@ -60,7 +60,11 @@ from types import SimpleNamespace
 import aiohttp
 
 HERE = Path(__file__).resolve().parent
-APP = HERE.parent / "app"
+APP = HERE.parent / "lib"
+for _sub in ("lib", "gateway", "cli"):
+    _p = str(HERE.parent / _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 WINDOWS_CANDIDATES = [
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",

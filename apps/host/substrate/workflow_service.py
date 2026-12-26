@@ -21,8 +21,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-APP = ROOT / "app"
-for _path in (str(HERE), str(APP)):
+LIB = ROOT / "lib"
+for _path in (str(HERE), str(LIB)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 

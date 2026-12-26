@@ -17,7 +17,11 @@ from pathlib import Path
 import numpy as np
 
 HOST_ROOT = Path(__file__).resolve().parents[1]
-HOST_APP = HOST_ROOT / "app"
+HOST_APP = HOST_ROOT / "lib"
+for _sub in ("lib", "gateway", "cli"):
+    _p = str(HOST_ROOT / _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 HOST_TESTS = HOST_ROOT / "tests"
 for p in (str(HOST_APP), str(HOST_TESTS)):
     if p not in sys.path:

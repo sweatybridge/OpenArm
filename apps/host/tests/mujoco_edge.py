@@ -34,7 +34,11 @@ from pathlib import Path
 
 import numpy as np
 
-HOST_APP = Path(__file__).resolve().parents[1] / "app"
+HOST_APP = Path(__file__).resolve().parents[1] / "lib"
+for _sub in ("lib", "gateway", "cli"):
+    _p = str(Path(__file__).resolve().parents[1] / _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 if str(HOST_APP) not in sys.path:
     sys.path.insert(0, str(HOST_APP))
 

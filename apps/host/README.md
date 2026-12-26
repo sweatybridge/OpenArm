@@ -24,8 +24,9 @@ phone / workstation  --tap-->  capture_server (opencv)  -->  planner_server (Pin
 
 `docker compose up -d --build` starts the first four; `tools` is a profile.
 Paths inside and outside the containers are the same: the project root is `/app`,
-the code lives in `app/`, the pages in `web/`, and authoritative state lives in
-the substrate (Postgres); `work/` is disposable scratch.
+shared libraries live in `lib/`, HTTP gateways in `gateway/`, one-shot tools in `cli/`,
+the pages in `web/`, and authoritative state lives in the substrate (Postgres);
+`work/` is disposable scratch.
 
 ## Two pipelines, one trajectory format
 
@@ -36,7 +37,7 @@ Both end in `rebot-joint-trajectory` JSON, validated by the player on the board.
 ```bash
 docker build -t rebot-pino -f apps/host/Dockerfile.pinocchio .
 docker run --rm -v "$PWD:/work" rebot-pino python \
-    /work/apps/host/app/plan_to_target.py \
+    /work/apps/host/lib/plan_to_target.py \
     --joints /work/current.json --target /work/target.json --out /work/seq.json
 ```
 
@@ -74,43 +75,65 @@ stills, and writes the rig or refuses with the reason.
 
 ```
 compose.yaml              the host stack
-Dockerfile                host image: aiohttp + opencv  (capture, tools, tests)
+Dockerfile                host image: aiohttp + opencv  (capture, activities, tools, tests)
 Dockerfile.pinocchio      planner image: Pinocchio + reBotArm_control_py
 requirements.txt          the host image only; the planner installs its own
 .env.example              REBOT_HOST_IP, REBOT_EDGE_URL, camera, tag, gates
 
-app/
-  capture_server.py       HTTPS endpoint, /capture, /plan, /execute, WHIP relay
-  planner_server.py       arm gateway: edge /pose, plan(), gated execute
-  locate_target.py        capture -> base-frame point (rig or tag PnP + plane)
-  calib.py                intrinsics: load, rescale, fingerprint
+gateway/                  long-running HTTP / WebRTC / MCP servers & app-layer stores
+  capture_server.py       HTTPS endpoint facade + capture/{common,assets,planning,calibration,agent,mcp,...}
+  planner_server.py       arm gateway facade + planner/{state,edge,planning,execution,groups,priors}
+  runtime_tools.py        MCP tool catalog and JSON-RPC handler
+  library.py              saved skill/task store
+  trace.py                file-mode session trace recorder
+  object_priors.py        calibrated physical object prior store
+  arm_config.py           world.arm_config loader
+  healthcheck.py          compose healthcheck for the capture service
+
+cli/                      pure one-shot operator CLIs
   calibrate_intrinsics.py checkerboard fit -> work/calib/<device>.json
   calibrate_extrinsics.py capture -> base-tag rig or tool-tip sweep -> extrinsics-<mount>.json
-  extrinsics.py           the rig: DLT + LM, burst/pinning guards, covariance, predicted click error
-  calib_guard.py          12-DOF Huber-IRLS eye-to-hand tag solver with conditioning & hold-out checks
-  live_trace.py           non-blocking binary servo telemetry, ordinal freshness tracker, camera-servo join
-  tool_props.py           G-code printed mass/COM/inertia integrator & parallel-axis combiner
-  witness.py              did the camera move? background patches, arm masked
-  sweep.py                the fixed eight-pose calibration sweep + clearance check
-  auto_calibrate.py       drives the sweep, grabs the stills, finds the tip
-  camera.py               RTSP / HTTP snapshot / device frames for that sweep
-  mediamtx.py             MediaMTX control API: record a sweep, find its segments
-  sweep_video.py          the sweep's pose log -> the recorded frame for each pose
-  plan_to_target.py       plan(): target + pose -> trajectory (CLI and gateway)
-  traj.py                 payload assembly, friction feedforward + the player's schema checks
+  identify_cad.py         whole-pose CAD projection hillclimb CLI
+  make_cert.py            local CA + leaf certificate for the phone (writes config/tls/)
+
+lib/                      shared Python IK, vision, calib, oracle, media safety, CAD (imported downward by gateway/, cli/, substrate/, benchmarks/, teleop/)
   b601_ik.py              the B601-RS URDF transcription, FK/IK & gravity model
   so101_ik.py             the SO-101 URDF transcription & FK/IK model
   multi_arm.py            multi-arm workspace & partner-arm coordination helpers
+  traj.py                 payload assembly, friction feedforward + the player's schema checks
+  sweep.py                the fixed eight-pose calibration sweep + clearance check
+  plan_to_target.py       Pinocchio offline/fallback planner facade + pinocchio_plan/
+  probe_telemetry.py      generalized grasp/twist/press/slide telemetry evaluator
+  uncap_probe.py          uncap probe windowing and partner load polling
+  locate_target.py        capture -> base-frame point (rig or tag PnP + plane)
+  calib.py                intrinsics: load, rescale, fingerprint
+  extrinsics.py           the rig: DLT + LM, burst/pinning guards, covariance, predicted click error
+  calib_guard.py          12-DOF Huber-IRLS eye-to-hand tag solver with conditioning & hold-out checks
   base_marker.py          the base ArUco tag: printable sheet, placement spec, PnP pose
-  make_cert.py            local CA + leaf certificate for the phone (writes config/tls/)
-  healthcheck.py          compose healthcheck for the capture service
+  witness.py              did the camera move? background patches, arm masked
+  auto_calibrate.py       drives the sweep, grabs the stills, finds the tip
+  identify.py             accuracy map, sag-map fitting, coverage planning
+  oracle.py               hold matching, residual attribution, verdict rules
+  oracle_vision.py        green-tip detection, grasp verification, single/dual-cam measurement
+  camera.py               RTSP / HTTP snapshot / device frames
+  mediamtx.py             MediaMTX control API: record a sweep, find its segments
+  sweep_video.py          the sweep's pose log -> the recorded frame for each pose
+  media_safety.py         FFmpeg / H.264 / response safety guards
+  field_guards.py         bounded numeric/string validators
+  vlm_boundary.py         strict JSON & VLM payload boundary checks
+  mcap_export.py          canonical MCAP episode writer & doctor validator
+  live_trace.py           non-blocking binary servo telemetry, ordinal freshness tracker, camera-servo join
+  tool_props.py           G-code printed mass/COM/inertia integrator & parallel-axis combiner
+  pg_bridge.py            shared substrate sys.path & SubstrateStore session helper
+  cad/                    pinned B601-RS & SO-101 URDFs, visuals.json, fetch.py, SOURCES.md
 
-substrate/                Postgres substrate: pgrx rebot_kinematics, 6 migrations, migrate.py,
-                          store/RPC client, workflow activity service, unified test runner
+substrate/                Postgres substrate: pgrx rebot_kinematics, migrations/, migrate.py,
+                          store.py + repos/, workflow_service.py + activities/, unified test runner
 web/                      phone page, shared api/stream/video/geometry modules, reach, locate, WebGL CAD viewer
 tests/                    selftest.py (full offline pipeline), mujoco_edge.py (CPU MIT digital twin),
                           preflight_check.py (read-only FK ruler check), servo_report.py, sysid.py,
                           test_pingpong_p0_p1.py, test_pingpong_non_rl_v2.py, browser_check.py, agent_eval.py
+benchmarks/               X-Harness CPU evaluation suites and reference programs
 deploy/                   mediamtx.yml
 docs/                     phone-camera.md, xharness-benchmarks.md, arm_model.png
 config/                   tls + bootstrap + calib/ (bench-default intrinsics, durable)
@@ -119,7 +142,7 @@ work/                     captures, calib cache, tags, out, recordings (disposab
 
 ## Notes
 
-- The planner image mounts `app/` read-only instead of copying it, so editing a
+- The planner image mounts `lib/` and `gateway/` read-only instead of copying them, so editing a
   planner does not need a rebuild: `docker compose restart planner`.
 - `capture` and `tools` share one image; `tools` overrides the entry point.
 - The arm gateway is the only process that talks to the board, and it publishes

@@ -12,8 +12,10 @@ from pathlib import Path
 import psycopg
 
 HOST_DIR = Path(__file__).resolve().parents[2]
-CAD_DIR = HOST_DIR / "app" / "cad"
-sys.path.insert(0, str(HOST_DIR / "app"))
+CAD_DIR = HOST_DIR / "lib" / "cad"
+for _p in (str(HOST_DIR / "lib"), str(HOST_DIR / "gateway")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import so101_ik  # noqa: E402
 

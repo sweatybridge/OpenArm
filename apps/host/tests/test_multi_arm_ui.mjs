@@ -162,7 +162,7 @@ test("cad-renderer.js SO-101 URDF link transforms match so101-model.js (even in 
   delete require.cache[require.resolve(cadPath)];
   const CadRenderer = require(cadPath);
 
-  const urdfText = fs.readFileSync(path.resolve(__dirname, "../app/cad/SO101_Arm.urdf"), "utf8");
+  const urdfText = fs.readFileSync(path.resolve(__dirname, "../lib/cad/SO101_Arm.urdf"), "utf8");
   const parseVec = (s, def) => (s ? s.trim().split(/\s+/).map(Number) : def.slice());
   const joints = [];
   for (const m of urdfText.matchAll(/<joint\s+name="([^"]+)"\s+type="([^"]+)">([\s\S]*?)<\/joint>/g)) {
@@ -216,7 +216,7 @@ test("cad-renderer.js SO-101 URDF link transforms match so101-model.js (even in 
   }
 
   // B601-RS forward-ordered URDF must resolve link6, gripper_end, and both prismatic fingers.
-  const b601Text = fs.readFileSync(path.resolve(__dirname, "../app/cad/ReBot_Arm_RS.urdf"), "utf8");
+  const b601Text = fs.readFileSync(path.resolve(__dirname, "../lib/cad/ReBot_Arm_RS.urdf"), "utf8");
   const b601Joints = [];
   for (const m of b601Text.matchAll(/<joint\s+name="([^"]+)"\s+type="([^"]+)">([\s\S]*?)<\/joint>/g)) {
     const [, name, type, body] = m;

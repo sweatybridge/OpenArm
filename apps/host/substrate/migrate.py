@@ -18,8 +18,8 @@ import psycopg
 
 HERE = Path(__file__).resolve().parent
 MIGRATIONS_DIR = HERE / "migrations"
-DEFAULT_URDF = HERE.parent / "app" / "cad" / "ReBot_Arm_RS.urdf"
-DEFAULT_SO101_URDF = HERE.parent / "app" / "cad" / "SO101_Arm.urdf"
+DEFAULT_URDF = HERE.parent / "lib" / "cad" / "ReBot_Arm_RS.urdf"
+DEFAULT_SO101_URDF = HERE.parent / "lib" / "cad" / "SO101_Arm.urdf"
 
 
 def _seed_urdf(conn, path: Path | None, prefix: str) -> None:

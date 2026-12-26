@@ -28,9 +28,9 @@ import sys
 import numpy as np
 
 _HERE = Path(__file__).resolve().parent
-_HOST_APP = _HERE.parents[1] / "host" / "app"
-if _HOST_APP.is_dir() and str(_HOST_APP) not in sys.path:
-    sys.path.append(str(_HOST_APP))
+_HOST_LIB = _HERE.parents[1] / "host" / "lib"
+if _HOST_LIB.is_dir() and str(_HOST_LIB) not in sys.path:
+    sys.path.append(str(_HOST_LIB))
 
 import multi_arm
 import b601_ik

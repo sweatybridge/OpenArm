@@ -10,7 +10,9 @@ durations. Iterative IK is not literally byte-identical across solvers, so parit
 is physical equivalence within the acceptance band, not raw bytes.
 """
 import sys, json
-sys.path.insert(0, "/app/app")
+for _p in ("/app/lib", "/app/gateway"):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 sys.path.insert(0, "/opt/reBotArm_control_py")
 import numpy as np
 import psycopg
@@ -19,7 +21,7 @@ from reBotArm_control_py.kinematics.robot_model import (
     load_robot_model, get_end_effector_frame_id, pad_q_for_model)
 from reBotArm_control_py.kinematics.forward_kinematics import compute_fk
 
-URDF = open("/app/app/cad/ReBot_Arm_RS.urdf").read()
+URDF = open("/app/lib/cad/ReBot_Arm_RS.urdf").read()
 DSN = "postgresql://postgres:rebot@substrate:5432/postgres"
 model = load_robot_model(None)
 frame = get_end_effector_frame_id(model)

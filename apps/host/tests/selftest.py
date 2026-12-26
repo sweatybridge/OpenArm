@@ -31,8 +31,11 @@ import cv2
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-APP = HERE.parent / "app"
-sys.path.insert(0, str(APP))
+APP = HERE.parent / "lib"
+for _sub in ("lib", "gateway", "cli"):
+    _p = str(HERE.parent / _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import auto_calibrate  # noqa: E402
 import base_marker  # noqa: E402

@@ -64,11 +64,15 @@ if hasattr(sys.stdout, "reconfigure"):
 
 HERE = Path(__file__).resolve().parent
 HOST = HERE.parent
-APP = HOST / "app"
+LIB = HOST / "lib"
+GATEWAY = HOST / "gateway"
+APP = LIB
 STATE = HOST / "state"
 CASES = HERE / "agent_cases"
 STILLS = HERE / "stills"
-sys.path.insert(0, str(APP))
+for _p in (str(LIB), str(GATEWAY)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
@@ -330,7 +334,7 @@ class MockEdge:
         self.work = Path(tempfile.mkdtemp(prefix="agent-eval-"))
         self.token = args.token or "eval-token"
         self.base = "http://127.0.0.1:%d" % free_port()
-        command = [sys.executable, str(APP / "capture_server.py"),
+        command = [sys.executable, str(GATEWAY / "capture_server.py"),
                    "--host", "127.0.0.1", "--port", self.base.rsplit(":", 1)[1],
                    "--token", self.token, "--planner", self.url, "--execute", "--no-whip",
                    "--quiet", "--captures", str(self.work / "captures"),

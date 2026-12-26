@@ -29,10 +29,10 @@ from .contract import (
 )
 from .safety import validate_joint_chunk
 
-# Ensure apps/host/app is importable for b601_ik
-_APP_DIR = Path(__file__).resolve().parent.parent / "app"
-if str(_APP_DIR) not in sys.path:
-    sys.path.insert(0, str(_APP_DIR))
+# Ensure apps/host/lib is importable for b601_ik
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib"
+if str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
 
 import b601_ik  # noqa: E402
 

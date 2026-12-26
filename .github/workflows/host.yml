@@ -56,11 +56,11 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
       # The selftest's CAD-model checks load the visual STLs, which are ~37 MB
-      # and deliberately gitignored (see .gitignore + app/cad/SOURCES.md).
+      # and deliberately gitignored (see .gitignore + lib/cad/SOURCES.md).
       # Fetch them from the pinned Seeed commit before the suite runs;
       # fetch.py verifies the URDF checksum and no-ops on files already present.
       - name: Fetch CAD meshes
-        run: python app/cad/fetch.py
+        run: python lib/cad/fetch.py
       # The selftest's identify_cad plan->execute check builds a Bench, which
       # requires a fitted rig (work/calib/extrinsics-fixed.json) whose
       # calib_fingerprint matches an intrinsics file in the same directory.
@@ -76,7 +76,7 @@ jobs:
           from pathlib import Path
           import numpy as np
           import sys
-          sys.path.insert(0, "app")
+          sys.path.insert(0, "lib")
           import extrinsics
           import calib as calib_mod
           size = (640, 480)

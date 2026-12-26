@@ -32,8 +32,8 @@ from aiohttp import web
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 WEB_DIR = ROOT / "web"
-HOST_APP = ROOT.parent / "host" / "app"
-for _p in (HERE, HOST_APP):
+HOST_LIB = ROOT.parent / "host" / "lib"
+for _p in (HERE, HOST_LIB):
     if _p.is_dir() and str(_p) not in sys.path:
         sys.path.append(str(_p))
 

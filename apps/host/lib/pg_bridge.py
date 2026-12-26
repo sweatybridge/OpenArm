@@ -1,7 +1,7 @@
-"""Shared bridge from `apps/host/app/` to the Postgres `substrate/` directory.
+"""Shared bridge from `apps/host/lib/` (and `gateway/`, `cli/`) to `substrate/`.
 
 Centralizes the `sys.path` hook and lazy `SubstrateStore` / `pg_cli` imports so
-individual app modules don't duplicate path wiring.
+individual host modules don't duplicate path wiring.
 """
 from __future__ import annotations
 
@@ -9,8 +9,9 @@ import contextlib
 import sys
 from pathlib import Path
 
-APP_DIR = Path(__file__).resolve().parent
-HOST_ROOT = APP_DIR.parent
+LIB_DIR = Path(__file__).resolve().parent
+APP_DIR = LIB_DIR  # backward-compat alias
+HOST_ROOT = LIB_DIR.parent
 SUBSTRATE_DIR = HOST_ROOT / "substrate"
 
 
