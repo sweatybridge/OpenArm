@@ -698,10 +698,7 @@ def predicted_error(theta, covariance, free, K, dist, plane_z, options: FitOptio
 def _fit_pg(observations, K, dist, options, calib_fingerprint, device, mount, dsn):
     """PG-mode fit: single-call calibrate_fit_one (Rust DLT+LM) builds the rig.
     Raises ExtrinsicsError on a substrate refusal; caller falls back to Python on DB outage."""
-    sub_dir = str(Path(__file__).resolve().parent.parent / "substrate")
-    if sub_dir not in sys.path:
-        sys.path.insert(0, sub_dir)
-    from store import SubstrateStore
+    import pg_bridge
     arm_id = os.environ.get("REBOT_PG_ARM", "b601")
     obs = [{"q": [float(v) for v in o.q], "uv": [float(o.uv[0]), float(o.uv[1])]}
            for o in observations]
@@ -710,7 +707,7 @@ def _fit_pg(observations, K, dist, options, calib_fingerprint, device, mount, ds
             "max_iterations": options.max_iterations, "max_weak_mm": options.max_weak_mm,
             "work_radius": options.work_radius,
             "image_size": list(options.image_size) if options.image_size else None}
-    store = SubstrateStore(dsn, pool_size=1)
+    store = pg_bridge.open_store(dsn, pool_size=1)
     try:
         r = store.calibrate_fit_one(
             obs,

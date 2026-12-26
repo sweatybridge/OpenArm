@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import math
 import re
-from pathlib import Path
 
 import numpy as np
 
@@ -137,10 +136,6 @@ def gcode_mass_inertia(
         "inertia_kg_m2": [[round(float(v), 9) for v in row] for row in inertia_kg_m2],
         "extrusion_segments": seg_count,
     }
-
-
-def gcode_file_mass_inertia(path: Path | str, **kwargs) -> dict:
-    return gcode_mass_inertia(Path(path).read_text(encoding="utf-8", errors="replace"), **kwargs)
 
 
 def combine_inertias(parts: list[tuple[float, list[float] | np.ndarray, list[list[float]] | np.ndarray]]) -> dict:

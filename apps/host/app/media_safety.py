@@ -101,14 +101,6 @@ class MediaCommandResult:
     elapsed_s: float = 0.0
 
 
-def protocol_whitelist_args(protocols: Sequence[str] = ("file", "pipe")) -> list[str]:
-    """Return FFmpeg CLI arguments restricting allowed I/O protocols."""
-    cleaned = [str(p).strip() for p in protocols if str(p).strip()]
-    if not cleaned:
-        raise ValueError("protocols must be non-empty")
-    return ["-protocol_whitelist", ",".join(cleaned)]
-
-
 def ffmpeg_decoder_maximum_pixels(
     max_pixels: int = DEFAULT_MAXIMUM_FRAME_PIXELS,
 ) -> int:

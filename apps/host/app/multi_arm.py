@@ -31,9 +31,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-import numpy as np
-
-import b601_ik
 import so101_ik
 
 HERE = Path(__file__).resolve().parent

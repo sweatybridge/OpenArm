@@ -76,10 +76,6 @@ RADIUS_MAX = 0.60          # the tip's distance from the base axis
 LINK_RADIUS_MAX = b601_ik.LINK_RADIUS_MAX   # any link centre, for the interpolation check
 
 
-class SweepError(Exception):
-    """The sweep would hit something, or the arm is not where it must start."""
-
-
 def joint_points(q):
     """Joint origins plus the tool point, in the base frame. (7, 3)."""
     tool, frames, _links = b601_ik.forward(np.asarray(q, dtype=float).reshape(6),

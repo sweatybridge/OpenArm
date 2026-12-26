@@ -67,15 +67,6 @@ class UnparsedVlmOutcome:
     usage: dict[str, int] = field(default_factory=dict)
 
 
-@dataclass(frozen=True)
-class SkippedBlackFrameOutcome:
-    """Short-circuit outcome when a camera frame is all-black before calling a VLM."""
-
-    reason: str = "black_frame"
-    black_share: float = 1.0
-    frame_index: int = 0
-
-
 def require_bounded_bytes(
     data: bytes | str,
     *,

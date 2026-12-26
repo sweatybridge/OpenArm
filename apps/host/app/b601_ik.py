@@ -461,15 +461,6 @@ def ik(target, seed, tol_pos=1e-4, tol_rot=1e-3, max_iters=200, damping=0.02,
     }
 
 
-def translation_target(current_pose, delta_xyz, keep_orientation=True):
-    """Target pose = current pose shifted by `delta_xyz` in the base frame."""
-    target = np.array(current_pose, dtype=float, copy=True)
-    target[:3, 3] = target[:3, 3] + np.asarray(delta_xyz, dtype=float)
-    if not keep_orientation:
-        target[:3, :3] = np.eye(3)
-    return target
-
-
 # --------------------------------------------------------------------------- #
 # Canonical arm config (world.arm_config). b601_ik is the single Python source
 # for the physical-model constants; the table is the system of record in PG mode.

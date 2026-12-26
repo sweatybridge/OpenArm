@@ -7,18 +7,13 @@ In file mode it returns `b601_ik.default_config()` unchanged.
 from __future__ import annotations
 
 import os
-import sys
-from pathlib import Path
 
 import b601_ik
+import pg_bridge
 
 
 def _open_store(dsn: str):
-    sub_dir = str(Path(__file__).resolve().parent.parent / "substrate")
-    if sub_dir not in sys.path:
-        sys.path.insert(0, sub_dir)
-    from store import SubstrateStore
-    return SubstrateStore(dsn, pool_size=1)
+    return pg_bridge.open_store(dsn, pool_size=1)
 
 
 def load_config(dsn=None, arm_id=None, apply=True, store=None):
