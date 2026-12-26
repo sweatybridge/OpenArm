@@ -9,9 +9,15 @@ Serves BOTH:
      JSON-RPC 2.0 Streamable HTTP MCP server returning the exact same tool semantics
      and `InitializeResult.instructions`).
 
-Keeping runtime manipulation protocols here (in the host control plane) keeps repo
-`skills/` cleanly scoped to engineering/development workflows while guaranteeing
-that `/live` chat and external harnesses follow the same probe-before-commit rules.
+Experimental probing is composed from atomic single-stroke primitives rather than
+a monolithic multi-cycle server loop:
+  - `lookup_object_prior` checks `world.object_priors` for known calibrations,
+  - `action="twist"` with `twist_deg=90`, `twist_open_width_mm=55`, and
+    `twist_probe_lift_mm=12` plays one bounded stroke through `/plan` -> `/execute`
+    (`move_arm` / `plan_and_execute_twist`), which automatically returns
+    `probe_result` (`detached`, `verdict`, `lift_arm_tau_err_nm`, `so101_load_delta_pct`,
+    `cap_held_in_lift`) + `grasp_summary`,
+  - `save_object_prior` persists the calibrated turn count and force profile once verified.
 """
 from __future__ import annotations
 
@@ -28,15 +34,16 @@ FORCE_PROFILES = {
 }
 
 RUNTIME_PROTOCOL_LINES = [
-    "Experimental probing & adaptive grasping protocol (probe before committing):",
+    "Experimental probing & adaptive grasping protocol (atomic probe-before-commit):",
     "- Before uncapping/unscrewing or grasping an unfamiliar container, call lookup_object_prior(object_key?, cap_diameter_mm?) first.",
     "- If no prior exists (found: false / calibrated: false):",
-    "  * For screw caps with unknown turn count, ALWAYS use probe_uncap(execute=false) to dry-run IK and inter-arm clearance, then probe_uncap(execute=true) to discover the turn count experimentally via bounded incremental twists + closed-jaw lift probe. Do NOT guess a multi-turn twist_deg blindly.",
+    "  * For screw caps with unknown turn count, do NOT guess a large multi-turn twist_deg blindly. Run one atomic probe stroke at a time: action='twist', twist_deg=90, twist_step_deg=90, twist_lift_mm=0.6, twist_open_width_mm=55, twist_probe_lift_mm=12, twist_release=true with gripper_force_profile='standard' (dry-run execute=false first, then execute=true).",
+    "  * After each stroke, read probe_result (detached, verdict, lift_arm_tau_err_nm, so101_load_delta_pct, cap_held_in_lift, twist_tq6_peak_nm) and optionally capture_view(). If detached=false, advance height_m by ~0.0006 m per 90 deg and repeat up to a hard cap of 5 turns; stop immediately as soon as probe_result.detached=true and call save_object_prior(...).",
     "  * For unfamiliar or thin/hollow objects, start with gripper_force_profile='gentle' (1.5 Nm) or 'standard' (2.2 Nm); never start with 'firm' unless rigidity is known.",
-    "- If a calibrated prior exists (found: true), reuse its recommended_force_profile and uncap_turns (still keeping a small twist_probe_lift_mm for completion verification).",
+    "- If a calibrated prior exists (found: true), reuse its recommended_force_profile and uncap_turns (keeping twist_probe_lift_mm=12 for completion verification).",
     "- After every physical B601 move, inspect grasp_summary (latched_reason, stiffness_nm_per_rad, deformation_rad, slip_escalations, suggested_profile): if latched_reason='deformation_cap' or stiffness < 12 Nm/rad, switch to 'gentle'; if slip_escalations >= 2, step up one profile.",
-    "- When twisting near a partner arm (SO-101), keep twist_open_width_mm compact (default 55 mm) and twist_rewind_lift_mm >= 25 mm so fin-ray tips clear the partner wrist camera.",
-    "- Always dry-run (execute=false) before live hardware motion (execute=true), and never claim the arm moved unless the tool result reports executed=true or cycles_completed >= 1.",
+    "- When twisting near a partner arm (SO-101), keep twist_open_width_mm compact (55 mm) and twist_rewind_lift_mm >= 25 mm so fin-ray tips clear the partner wrist camera.",
+    "- Always dry-run (execute=false) before live hardware motion (execute=true), and never claim the arm moved unless the tool result reports executed=true.",
 ]
 
 RUNTIME_PROTOCOL_INSTRUCTIONS = "\n".join(RUNTIME_PROTOCOL_LINES)
@@ -52,7 +59,8 @@ LIVE_CHAT_EXTRA_TOOLS = [
                 "Check Postgres/host calibrated physical priors (uncap_turns, breakaway torque, "
                 "stiffness, recommended_force_profile) before uncapping or grasping an unfamiliar "
                 "object. Pass object_key and/or cap_diameter_mm; omit both to list known priors. "
-                "When found=false, run probe_uncap or start with gripper_force_profile='gentle'|'standard'."
+                "When found=false, probe one 90 deg stroke at a time with twist_probe_lift_mm=12 "
+                "or start with gripper_force_profile='gentle'|'standard'."
             ),
             "parameters": {
                 "type": "object",
@@ -77,55 +85,30 @@ LIVE_CHAT_EXTRA_TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "probe_uncap",
+            "name": "save_object_prior",
             "description": (
-                "Default experimental protocol for uncapping/unscrewing a container whose required "
-                "turns or breakaway torque are unknown (or when lookup_object_prior returns found=false). "
-                "Runs bounded single-stroke twists (+step_deg) with axial climb lead, compact jaw opening "
-                "(55 mm), and a gentle 12 mm closed-jaw lift probe checking B601 lift torque/following error, "
-                "SO-101 holding load delta, and motor-7 jaw retention. Call execute=false first to dry-run "
-                "IK, probe windows, and inter-arm clearance; then call execute=true. Auto-saves calibrated "
-                "priors when object_key or cap_diameter_mm is provided."
+                "Persist calibrated physical parameters (uncap_turns, breakaway_tq6_nm, "
+                "stiffness_nm_per_rad, recommended_force_profile, cap_diameter_mm) after "
+                "probe_result.detached=true or an adaptive grasp so future runs reuse them."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "execute": {
-                        "type": "boolean",
-                        "description": "false to dry-run cycle 1 plan + collision check without moving; true to run the live probe loop.",
-                    },
-                    "u": {"type": "number", "description": "Cap center pixel column in Cam 1 (optional if tip_m is passed or a B601 marker is queued)."},
-                    "v": {"type": "number", "description": "Cap center pixel row in Cam 1."},
-                    "u2": {"type": "number", "description": "Optional cap center pixel column in Cam 2 for dual-view triangulation."},
-                    "v2": {"type": "number", "description": "Optional cap center pixel row in Cam 2."},
-                    "height_m": {"type": "number", "description": "Optional cap top height above worktop in metres (ignored when u2/v2 triangulate)."},
-                    "tip": {
-                        "type": "array",
-                        "items": {"type": "number"},
-                        "minItems": 3,
-                        "maxItems": 3,
-                        "description": "Optional explicit [x, y, z] cap tip in B601 base frame (metres).",
-                    },
-                    "step_deg": {"type": "number", "description": "Twist increment per cycle in degrees (+CCW unscrew, default 90)."},
-                    "max_turns": {"type": "number", "description": "Hard safety turn ceiling in [0.25, 5.0] (default 3.0)."},
-                    "pitch_mm_per_rev": {"type": "number", "description": "Axial climb lead in mm/rev (default 2.5)."},
-                    "probe_lift_mm": {"type": "number", "description": "Gentle closed-jaw lift probe height in [5, 35] mm (default 12)."},
-                    "close_width_mm": {"type": "number", "description": "Optional jaw close target width in mm."},
-                    "twist_open_width_mm": {"type": "number", "description": "Compact jaw open span in mm (default 55)."},
-                    "yaw_deg": {"type": "number", "description": "Optional wrist yaw alignment in degrees."},
-                    "gripper_force_profile": {
+                    "object_key": {"type": "string", "description": "Normalized object key (e.g. 'amber-vial-29mm')."},
+                    "label": {"type": "string", "description": "Human-readable object label."},
+                    "cap_diameter_mm": {"type": "number", "description": "Measured cap/object diameter in [5, 120] mm."},
+                    "stiffness_nm_per_rad": {"type": "number", "description": "Measured stiffness from grasp_summary."},
+                    "recommended_force_profile": {
                         "type": "string",
                         "enum": ["gentle", "standard", "firm"],
-                        "description": "Motor-7 torque ceiling profile: gentle (1.5 Nm), standard (2.2 Nm, default), firm (3.5 Nm).",
+                        "description": "Recommended B601 torque ceiling profile.",
                     },
-                    "gripper_max_torque": {
-                        "type": "number",
-                        "description": "Optional explicit motor-7 torque ceiling in [0.5, 6.0] Nm (overrides profile).",
-                    },
-                    "object_key": {"type": "string", "description": "Optional key under which to save calibrated uncap_turns on success."},
-                    "cap_diameter_mm": {"type": "number", "description": "Optional cap diameter in mm for prior lookup & persistence."},
+                    "recommended_max_torque_nm": {"type": "number", "description": "Optional explicit motor-7 torque limit in [0.5, 6.0] Nm."},
+                    "uncap_turns": {"type": "number", "description": "Calibrated turns to detach (e.g. 1.25)."},
+                    "uncap_step_deg": {"type": "number", "description": "Step angle used during probing (e.g. 90)."},
+                    "breakaway_tq6_nm": {"type": "number", "description": "Peak breakaway wrist torque from probe_result."},
+                    "pitch_mm_per_rev": {"type": "number", "description": "Estimated thread pitch in mm/rev."},
                 },
-                "required": ["execute"],
                 "additionalProperties": False,
             },
         },
@@ -158,83 +141,38 @@ MCP_TOOLS = [
     },
     {
         "name": "save_object_prior",
-        "description": "Persist calibrated physical parameters (uncap_turns, stiffness, recommended_force_profile, breakaway_tq6_nm) to world.object_priors.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "object_key": {"type": "string"},
-                "label": {"type": "string"},
-                "cap_diameter_mm": {"type": "number"},
-                "stiffness_nm_per_rad": {"type": "number"},
-                "recommended_force_profile": {"type": "string", "enum": ["gentle", "standard", "firm"]},
-                "recommended_max_torque_nm": {"type": "number"},
-                "uncap_turns": {"type": "number"},
-                "uncap_step_deg": {"type": "number"},
-                "breakaway_tq6_nm": {"type": "number"},
-                "pitch_mm_per_rev": {"type": "number"},
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "probe_uncap",
         "description": LIVE_CHAT_EXTRA_TOOLS[1]["function"]["description"],
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "execute": {"type": "boolean", "description": "false to dry-run plan/clearance check; true to run live probe loop."},
-                "tip": {
-                    "type": "array",
-                    "items": {"type": "number"},
-                    "minItems": 3,
-                    "maxItems": 3,
-                    "description": "Cap center [x, y, z] in B601 base frame (metres).",
-                },
-                "tip_offset_m": {"type": "number", "description": "Flange-to-tip offset in metres (default 0.165)."},
-                "step_deg": {"type": "number", "description": "Twist step per cycle in deg (+CCW, default 90)."},
-                "max_turns": {"type": "number", "description": "Hard turn ceiling in [0.25, 5.0] (default 3.0)."},
-                "pitch_mm_per_rev": {"type": "number", "description": "Axial climb lead in mm/rev (default 2.5)."},
-                "probe_lift_mm": {"type": "number", "description": "Closed-jaw lift probe height in [5, 35] mm (default 12)."},
-                "close_width_mm": {"type": "number"},
-                "twist_open_width_mm": {"type": "number", "description": "Compact jaw open width in mm (default 55)."},
-                "yaw_deg": {"type": "number"},
-                "gripper_force_profile": {"type": "string", "enum": ["gentle", "standard", "firm"]},
-                "gripper_max_torque": {"type": "number"},
-                "object_key": {"type": "string"},
-                "cap_diameter_mm": {"type": "number"},
-                "partner_static_q": {"type": "object", "description": "Optional stationary partner arm pose {arm, q, min_clearance_m?} for parry3d clearance."},
-                "pose": {"type": "object", "description": "Optional explicit start pose {ids, q} for offline dry-run verification."},
-                "monitor_partner": {"type": "boolean", "description": "Poll SO-101 load_pct during probe lift (default true)."},
-            },
-            "required": ["execute", "tip"],
-            "additionalProperties": False,
-        },
+        "inputSchema": LIVE_CHAT_EXTRA_TOOLS[1]["function"]["parameters"],
     },
     {
         "name": "plan_and_execute_twist",
         "description": (
-            "Plan (and optionally execute) a calibrated screw-cap twist on B601 with lifted multi-turn "
-            "rewind clearance. Use ONLY when twist_deg is already calibrated via lookup_object_prior "
-            "or probe_uncap; otherwise call probe_uncap first."
+            "Plan (execute=false) or execute (execute=true) one B601 twist stroke or calibrated "
+            "multi-turn twist with lifted rewind clearance. When required turns are unknown "
+            "(lookup_object_prior found=false), call one 90 deg stroke at a time with "
+            "twist_probe_lift_mm=12 and twist_open_width_mm=55: execution automatically returns "
+            "probe_result (detached, verdict, lift_arm_tau_err_nm, so101_load_delta_pct, "
+            "cap_held_in_lift) and grasp_summary. Repeat until detached=true, then call save_object_prior."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "execute": {"type": "boolean", "description": "false to plan only; true to execute after planning."},
                 "tip": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
-                "tip_offset_m": {"type": "number"},
-                "twist_deg": {"type": "number", "description": "Calibrated total twist in deg (+CCW)."},
-                "twist_step_deg": {"type": "number", "description": "Per-stroke angle in [15, 180] deg (default 150)."},
-                "twist_lift_mm": {"type": "number", "description": "Total axial climb in [-20, 40] mm."},
+                "tip_offset_m": {"type": "number", "description": "Gripper tip offset below URDF gripper_end in metres (defaults to host rig tip_m, e.g. 0.035)."},
+                "twist_deg": {"type": "number", "description": "Twist angle in deg (+CCW unscrew). Use 90 for incremental probing."},
+                "twist_step_deg": {"type": "number", "description": "Per-stroke angle in [15, 180] deg (default 150; use 90 for single-stroke probe)."},
+                "twist_lift_mm": {"type": "number", "description": "Axial climb in [-20, 40] mm (e.g. 0.6 mm per 90 deg)."},
                 "twist_open_width_mm": {"type": "number", "description": "Compact open span in [10, 120] mm (default 55)."},
                 "twist_rewind_lift_mm": {"type": "number", "description": "Vertical clearance lift before rewinding j6 (default 30 mm)."},
-                "twist_probe_lift_mm": {"type": "number", "description": "Optional final closed-jaw lift probe in [0, 35] mm."},
-                "twist_release": {"type": "boolean"},
+                "twist_probe_lift_mm": {"type": "number", "description": "Bounded closed-jaw upward lift probe in [0, 35] mm (use 12 to get probe_result.detached)."},
+                "twist_release": {"type": "boolean", "description": "Open jaws after lift probe (default true)."},
                 "close_width_mm": {"type": "number"},
                 "yaw_deg": {"type": "number"},
                 "gripper_force_profile": {"type": "string", "enum": ["gentle", "standard", "firm"]},
                 "gripper_max_torque": {"type": "number"},
-                "partner_static_q": {"type": "object"},
+                "partner_static_q": {"type": "object", "description": "Stationary partner arm pose {arm, q, min_clearance_m?} for parry3d clearance."},
+                "pose": {"type": "object", "description": "Optional explicit start pose {ids, q} for offline dry-run verification."},
             },
             "required": ["execute", "tip", "twist_deg"],
             "additionalProperties": False,
@@ -244,7 +182,8 @@ MCP_TOOLS = [
         "name": "plan_and_execute_grasp",
         "description": (
             "Plan (and optionally execute) a B601 or SO-101 target sequence with typed gripper_force_profile "
-            "('gentle'|'standard'|'firm'). Returns grasp_summary (stiffness, deformation, slip escalations) on B601 execution."
+            "('gentle'|'standard'|'firm'). Returns grasp_summary (stiffness, deformation, slip escalations) "
+            "and probe_result (when twist_probe_lift_mm > 0) on B601 execution."
         ),
         "inputSchema": {
             "type": "object",

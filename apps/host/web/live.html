@@ -1525,6 +1525,7 @@ async function runSequence(execute, options) {
     if (armId && armId !== "b601") execBody.arm = armId;
     if (options && options.gripper_force_profile) execBody.gripper_force_profile = options.gripper_force_profile;
     if (options && Number.isFinite(Number(options.gripper_max_torque))) execBody.gripper_max_torque = Number(options.gripper_max_torque);
+    if (targets.some((t) => t && Number(t.twist_probe_lift_mm) > 0)) execBody.probe = true;
     const answer = await api("/execute", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1546,6 +1547,7 @@ async function runSequence(execute, options) {
     result.effect = effect;
     result.grasp_verification = body.grasp_verification || null;
     if (body.grasp_summary) result.grasp_summary = body.grasp_summary;
+    if (body.probe_result) result.probe_result = body.probe_result;
     if (plan.id) {
       state.lastExecId = plan.id;
       const saveBtn = $("#saveSkillFooter");
@@ -1834,7 +1836,7 @@ const AGENT_TOOLS = [
           action: { type: "string", enum: ["grasp", "release", "press", "slide_to", "hover", "keep", "twist"], description: "optional per-marker action: grasp (stage + close), release (open), press (close above + vertical press down + lift), slide_to (direct lateral move keeping gripper), hover/keep (move without changing gripper), twist (stage above + grip + multi-turn wrist roll + optional release/lift for bottle caps/knobs). Omit for default odd=grasp, even=release." },
           yaw_deg: { type: "number", description: "optional tool yaw in base-frame degrees (e.g. grasp_yaw_deg from measure_object); omit for natural radial azimuth" },
           close_width_mm: { type: "number", description: "optional jaw closing width in mm for grasp, press, or twist (e.g. suggested_close_width_mm from measure_object); omit for default" },
-          twist_deg: { type: "number", description: "for action='twist': calibrated total wrist rotation in degrees (+CCW unscrew, -CW screw; |twist_deg| in [5, 1440]). Use ONLY when required turns are known via lookup_object_prior or probe_uncap; otherwise call probe_uncap first." },
+          twist_deg: { type: "number", description: "for action='twist': wrist rotation in degrees (+CCW unscrew, -CW screw; |twist_deg| in [5, 1440]). When required turns are unknown (lookup_object_prior found=false), probe one 90 deg stroke at a time with twist_probe_lift_mm=12 and inspect probe_result." },
           twist_step_deg: { type: "number", description: "for action='twist': max degrees per grip-twist stroke before re-gripping (default 150, range [15, 180])" },
           twist_lift_mm: { type: "number", description: "for action='twist': optional total vertical Z lift in mm across the twist to follow thread pitch (default 0, range [-20, 40])" },
           twist_open_width_mm: { type: "number", description: "for action='twist': compact jaw open span in [10, 120] mm used during descend, rewind, and release (e.g. 55 mm to stay clear of SO-101)" },
@@ -1883,7 +1885,7 @@ const AGENT_TOOLS = [
     type: "function",
     function: {
       name: "move_arm",
-      description: "Plan one arm's queued markers into a trajectory. execute=false plans only and returns the summary -- do that first. execute=true also moves the arm when the host allows it, and returns visual effect verification (effect.status) plus B601 grasp_summary (stiffness_nm_per_rad, deformation_rad, latched_reason, slip_escalations, suggested_profile). Pass gripper_force_profile ('gentle' 1.5 Nm for hollow/soft objects, 'standard' 2.2 Nm for bottles/everyday objects, 'firm' 3.5 Nm for rigid tools). If planning fails with verified IK advice, the page updates the pin/mode in place and returns adjusted: true.",
+      description: "Plan one arm's queued markers into a trajectory. execute=false plans only and returns the summary -- do that first. execute=true also moves the arm when the host allows it, and returns visual effect verification (effect.status), B601 grasp_summary (stiffness_nm_per_rad, deformation_rad, latched_reason, slip_escalations, suggested_profile), and probe_result (detached, verdict, lift_arm_tau_err_nm, so101_load_delta_pct, cap_held_in_lift) whenever a queued twist marker sets twist_probe_lift_mm > 0. Pass gripper_force_profile ('gentle' 1.5 Nm for hollow/soft objects, 'standard' 2.2 Nm for bottles/everyday objects, 'firm' 3.5 Nm for rigid tools).",
       parameters: {
         type: "object",
         properties: {
@@ -1920,7 +1922,7 @@ const AGENT_TOOLS = [
     type: "function",
     function: {
       name: "lookup_object_prior",
-      description: "Check calibrated physical priors (uncap_turns, breakaway torque, stiffness, recommended_force_profile) before uncapping or grasping an unfamiliar object. Pass object_key and/or cap_diameter_mm; omit both to list known priors. When found=false, run probe_uncap or start with gripper_force_profile='gentle'|'standard'.",
+      description: "Check calibrated physical priors (uncap_turns, breakaway torque, stiffness, recommended_force_profile) before uncapping or grasping an unfamiliar object. Pass object_key and/or cap_diameter_mm; omit both to list known priors. When found=false, probe one 90 deg twist stroke at a time with twist_probe_lift_mm=12 or start with gripper_force_profile='gentle'|'standard'.",
       parameters: {
         type: "object",
         properties: {
@@ -1935,31 +1937,22 @@ const AGENT_TOOLS = [
   {
     type: "function",
     function: {
-      name: "probe_uncap",
-      description: "Default experimental protocol for uncapping/unscrewing a container whose required turns or breakaway torque are unknown (or when lookup_object_prior returns found=false). Runs bounded single-stroke twists (+step_deg) with axial climb lead, compact jaw opening (55 mm), and a gentle 12 mm closed-jaw lift probe checking B601 lift torque/following error, SO-101 holding load delta, and motor-7 jaw retention. Call execute=false first to dry-run IK, probe windows, and inter-arm clearance; then call execute=true. Auto-saves calibrated priors when object_key or cap_diameter_mm is given.",
+      name: "save_object_prior",
+      description: "Persist calibrated physical parameters (uncap_turns, breakaway_tq6_nm, stiffness_nm_per_rad, recommended_force_profile, cap_diameter_mm) after probe_result.detached=true or an adaptive grasp so future runs reuse them.",
       parameters: {
         type: "object",
         properties: {
-          execute: { type: "boolean", description: "false to dry-run cycle 1 plan + collision check; true to run the live incremental probe loop" },
-          u: { type: "number", description: "cap center pixel column in Cam 1 (optional if tip is given or a B601 marker is queued)" },
-          v: { type: "number", description: "cap center pixel row in Cam 1" },
-          u2: { type: "number", description: "optional cap center pixel column in Cam 2 for dual-view triangulation" },
-          v2: { type: "number", description: "optional cap center pixel row in Cam 2" },
-          height_m: { type: "number", description: "optional cap top height above worktop in metres (ignored when u2/v2 triangulate)" },
-          tip: { type: "array", items: { type: "number" }, description: "optional explicit [x, y, z] cap tip in B601 base frame (metres)" },
-          step_deg: { type: "number", description: "twist increment per cycle in deg (+CCW unscrew, default 90)" },
-          max_turns: { type: "number", description: "hard safety turn ceiling in [0.25, 5.0] (default 3.0)" },
-          pitch_mm_per_rev: { type: "number", description: "axial climb lead in mm/rev (default 2.5)" },
-          probe_lift_mm: { type: "number", description: "gentle closed-jaw lift probe height in [5, 35] mm (default 12)" },
-          close_width_mm: { type: "number", description: "optional jaw close target width in mm" },
-          twist_open_width_mm: { type: "number", description: "compact jaw open span in mm (default 55)" },
-          yaw_deg: { type: "number", description: "optional wrist yaw alignment in deg" },
-          gripper_force_profile: { type: "string", enum: ["gentle", "standard", "firm"], description: "B601 torque ceiling profile (default standard 2.2 Nm)" },
-          gripper_max_torque: { type: "number", description: "optional explicit motor-7 torque ceiling in [0.5, 6.0] Nm" },
-          object_key: { type: "string", description: "optional key under which to save calibrated uncap_turns on detachment" },
-          cap_diameter_mm: { type: "number", description: "optional cap diameter in mm for prior lookup and persistence" },
+          object_key: { type: "string", description: "normalized object key (e.g. 'amber-vial-29mm')" },
+          label: { type: "string", description: "human-readable object label" },
+          cap_diameter_mm: { type: "number", description: "measured cap/object diameter in [5, 120] mm" },
+          stiffness_nm_per_rad: { type: "number", description: "measured stiffness from grasp_summary" },
+          recommended_force_profile: { type: "string", enum: ["gentle", "standard", "firm"], description: "recommended B601 torque profile" },
+          recommended_max_torque_nm: { type: "number", description: "optional explicit motor-7 torque limit in [0.5, 6.0] Nm" },
+          uncap_turns: { type: "number", description: "calibrated turns to detach (e.g. 1.25)" },
+          uncap_step_deg: { type: "number", description: "step angle used during probing (e.g. 90)" },
+          breakaway_tq6_nm: { type: "number", description: "peak breakaway wrist torque from probe_result" },
+          pitch_mm_per_rev: { type: "number", description: "estimated thread pitch in mm/rev" },
         },
-        required: ["execute"],
         additionalProperties: false,
       },
     },
@@ -2017,6 +2010,10 @@ let RUNTIME_PROTOCOL_LINES = null;
         const idx = AGENT_TOOLS.findIndex((t) => t && t.function && t.function.name === name);
         if (idx >= 0) AGENT_TOOLS[idx] = spec;
         else AGENT_TOOLS.push(spec);
+        const props = spec.function.parameters && spec.function.parameters.properties;
+        if (props && typeof props === "object") {
+          TOOL_ALLOWED_ARGS[name] = Object.keys(props);
+        }
       }
     }
   } catch (_err) {}
@@ -3156,9 +3153,9 @@ function systemPrompt() {
     "- add_marker(u, v, height_m?, action?, yaw_deg?, close_width_mm?, twist_deg?, twist_step_deg?, twist_lift_mm?, twist_release?, camera?, u2?, v2?, arm?): queue a numbered target (pass arm='b601'|'so101' in multi-arm mode; defaults to odd=grasp, even=release per arm). When the object is visible in both cameras, pass its center in Cam 1 as (u, v) AND its center in Cam 2 as (u2, v2) to triangulate the exact 3D center across both views. Pass action='press' for closed-gripper vertical presses (buttons/bells/staplers), action='slide_to' for direct lateral slides, action='twist' for multi-turn bottle caps/knobs (twist_deg>0 CCW unscrew, twist_release=false to keep gripping and lift off), or action='hover'/'keep' to move without changing the gripper.",
     "- add_via(u, v, height_m?, camera?, arm?): attach a pass-through point to the last marker (optionally scoped to arm); the arm crosses it without stopping on the way to that marker (max 5 per marker).",
     "- clear_markers(arm?): drop queued targets (all arms by default, or pass arm='b601'|'so101' to clear just one arm).",
-    "- move_arm(execute, arm?, gripper_force_profile?, gripper_max_torque?): plan one arm's queued markers; execute=false plans without moving. execute=true moves the arm and returns visual effect verification (effect.status) plus B601 grasp_summary (stiffness_nm_per_rad, deformation_rad, latched_reason, slip_escalations, suggested_profile). On a reachable-advice refusal, may return adjusted: true with advice and adjusted_pixel.",
+    "- move_arm(execute, arm?, gripper_force_profile?, gripper_max_torque?): plan one arm's queued markers; execute=false plans without moving. execute=true moves the arm and returns visual effect verification (effect.status), B601 grasp_summary (stiffness_nm_per_rad, deformation_rad, latched_reason, slip_escalations, suggested_profile), and probe_result (detached, verdict, lift_arm_tau_err_nm, so101_load_delta_pct, cap_held_in_lift) when twist_probe_lift_mm > 0.",
     "- lookup_object_prior(object_key?, cap_diameter_mm?): check calibrated physical priors before uncapping or grasping an unfamiliar object.",
-    "- probe_uncap(execute, u?, v?, u2?, v2?, tip?, step_deg?, max_turns?, probe_lift_mm?, gripper_force_profile?, object_key?, cap_diameter_mm?): default experimental uncapping protocol when required turns or breakaway torque are unknown (or lookup_object_prior returns found=false). Dry-run with execute=false first, then run execute=true.",
+    "- save_object_prior(...): persist calibrated uncap_turns, stiffness, and force profile after probing succeeds.",
     ...(isMultiArm ? [
       "- move_group(execute, sync?, arms?, min_clearance_m?, start_lead_ms?): plan and optionally execute a coordinated multi-arm group with exact parry3d inter-arm collision checking. Use sync='simultaneous' for concurrent motion (time-aligned + synchronized start_at_ms) or sync='rendezvous' for staged handover. Always dry-run with execute=false first; if inter_arm reports a clearance violation, read worst_t_s / b601_link / so101_link, add an elevated add_via(..., arm=...) or switch to sync='rendezvous', and re-plan.",
     ] : []),
@@ -3193,9 +3190,9 @@ function systemPrompt() {
     "- For multi-object tasks (stacking, sorting in a row), execute one object at a time and call capture_view() / measure_object() after each placement so the next object aligns to where the previous one actually landed.",
     ...(Array.isArray(RUNTIME_PROTOCOL_LINES) && RUNTIME_PROTOCOL_LINES.length ? ["", ...RUNTIME_PROTOCOL_LINES] : [
       "",
-      "Experimental probing & adaptive grasping protocol (probe before committing):",
+      "Experimental probing & adaptive grasping protocol (atomic probe-before-commit):",
       "- Before uncapping/unscrewing or grasping an unfamiliar container, call lookup_object_prior(object_key?, cap_diameter_mm?) first.",
-      "- When lookup_object_prior returns found=false: use probe_uncap(execute=false) then probe_uncap(execute=true) for screw caps instead of guessing twist_deg blindly, and start with gripper_force_profile='gentle' (1.5 Nm) or 'standard' (2.2 Nm).",
+      "- When lookup_object_prior returns found=false: probe screw caps one 90 deg stroke at a time (action='twist', twist_deg=90, twist_step_deg=90, twist_open_width_mm=55, twist_probe_lift_mm=12) via move_arm(false) then move_arm(true), read probe_result.detached + capture_view() between strokes, stop on detached=true (cap 5 turns), and call save_object_prior(...).",
       "- After every physical B601 move, inspect grasp_summary (latched_reason, stiffness_nm_per_rad, deformation_rad, slip_escalations, suggested_profile) and adapt gripper_force_profile if deformation_cap or repeated slip occurred.",
     ]),
     "",
@@ -3457,11 +3454,10 @@ const TOOL_ALLOWED_ARGS = {
   move_arm: ["execute", "arm", "gripper_force_profile", "gripper_max_torque"],
   move_group: ["execute", "sync", "arms", "min_clearance_m", "start_lead_ms", "gripper_force_profile", "gripper_max_torque"],
   lookup_object_prior: ["object_key", "cap_diameter_mm", "tolerance_mm"],
-  probe_uncap: [
-    "execute", "u", "v", "u2", "v2", "height_m", "tip",
-    "step_deg", "max_turns", "pitch_mm_per_rev", "probe_lift_mm",
-    "close_width_mm", "twist_open_width_mm", "yaw_deg",
-    "gripper_force_profile", "gripper_max_torque", "object_key", "cap_diameter_mm",
+  save_object_prior: [
+    "object_key", "label", "cap_diameter_mm", "stiffness_nm_per_rad",
+    "recommended_force_profile", "recommended_max_torque_nm",
+    "uncap_turns", "uncap_step_deg", "breakaway_tq6_nm", "pitch_mm_per_rev",
   ],
   capture_view: [],
   list_library: [],
@@ -4200,6 +4196,9 @@ async function toolMoveArm(args) {
   if (result.grasp_summary) {
     out.grasp_summary = result.grasp_summary;
   }
+  if (result.probe_result) {
+    out.probe_result = result.probe_result;
+  }
   if (summary.advice_note) {
     out.advice_note = summary.advice_note;
   }
@@ -4221,79 +4220,13 @@ async function toolLookupObjectPrior(args) {
   return data;
 }
 
-async function toolProbeUncap(args) {
-  if (!args || typeof args.execute !== "boolean") {
-    return { ok: false, error: "execute must be a boolean (true or false)" };
-  }
-  const execute = args.execute === true;
-  let tip = null;
-  let config = null;
-  if (Array.isArray(args.tip) && args.tip.length === 3 && args.tip.every((v) => Number.isFinite(Number(v)))) {
-    tip = args.tip.map((v) => Number(v));
-    config = await loadRigConfig().catch(() => null);
-  } else if (Number.isFinite(Number(args.u)) && Number.isFinite(Number(args.v))) {
-    const u = Number(args.u);
-    const v = Number(args.v);
-    if (Number.isFinite(Number(args.u2)) && Number.isFinite(Number(args.v2))) {
-      const c1 = await resolveCamPose("cam1");
-      const c2 = await resolveCamPose("cam2");
-      config = c1.config;
-      const tri = window.BrowserLocate.triangulateTips(
-        c1.calibration, c1.T, u, v, c1.width, c1.height, c1.turn,
-        c2.calibration, c2.T, Number(args.u2), Number(args.v2), c2.width, c2.height, c2.turn,
-        config.plane_z
-      );
-      const hasExplicitH = args.height_m !== undefined && args.height_m !== null && args.height_m !== "";
-      const usedH = hasExplicitH ? Math.max(heightFloor(config), heightFrom(args)) : Math.max(heightFloor(config), tri.height_m);
-      tip = [tri.tip[0], tri.tip[1], Number(config.plane_z) + usedH];
-    } else {
-      const ctx = await resolveCamPose("cam1");
-      config = ctx.config;
-      const usedH = heightFrom(args);
-      const loc = window.BrowserLocate.tipTarget(
-        ctx.calibration, ctx.T, u, v, config.plane_z, usedH, ctx.width, ctx.height, ctx.turn
-      );
-      tip = loc.tip;
-    }
-  } else {
-    const queued = markersOverlay.targetsForArm("b601");
-    if (queued && queued.length && Array.isArray(queued[0].tip)) {
-      tip = queued[0].tip.map((v) => Number(v));
-      config = await loadRigConfig().catch(() => null);
-    }
-  }
-  if (!tip) {
-    return { ok: false, error: "probe_uncap requires tip=[x,y,z], pixel (u,v[,u2,v2]), or a queued B601 marker" };
-  }
-  const reqBody = {
-    tip: tip,
-    tip_offset_m: config && Number.isFinite(Number(config.tip_m)) ? Number(config.tip_m) : 0.165,
-    dry_run: !execute,
-  };
-  for (const k of [
-    "step_deg", "max_turns", "pitch_mm_per_rev", "probe_lift_mm",
-    "close_width_mm", "twist_open_width_mm", "yaw_deg",
-    "gripper_force_profile", "gripper_max_torque", "object_key", "cap_diameter_mm",
-  ]) {
-    if (args[k] !== undefined && args[k] !== null) reqBody[k] = args[k];
-  }
-  const resp = await api("/uncap_probe", {
+async function toolSaveObjectPrior(args) {
+  const resp = await api("/priors", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(reqBody),
+    body: JSON.stringify(args || {}),
   });
-  const data = await resp.json().catch(() => ({ ok: false, error: "uncap_probe failed: " + resp.status }));
-  if (!resp.ok || data.ok === false) {
-    return Object.assign({ ok: false, executed: false }, data, {
-      error: data.error || ("uncap_probe failed: " + resp.status),
-    });
-  }
-  if (execute && !data.dry_run) {
-    data.executed = Number(data.cycles_completed || 0) > 0;
-  } else {
-    data.executed = false;
-  }
-  return data;
+  return resp.json().catch(() => ({ ok: false, error: "priors save failed: " + resp.status }));
 }
 
 async function toolMoveGroup(args) {
@@ -4380,8 +4313,7 @@ async function runToolWithPolicy(name, args) {
     ? window.RebotChatContext.evaluateExecutionPolicy(name, args, CHAT.execMode)
     : { action: "allow", isPhysical: false };
   const execFn = name === "move_arm" ? toolMoveArm
-    : (name === "move_group" ? toolMoveGroup
-      : (name === "probe_uncap" ? toolProbeUncap : toolRunLibraryItem));
+    : (name === "move_group" ? toolMoveGroup : toolRunLibraryItem);
   if (policy.action === "dry_block") {
     const dryRes = await execFn(Object.assign({}, args, { execute: false }));
     pushChat("meta", "dry-run lock blocked physical execution of " + name + " (previewed only)");
@@ -4416,11 +4348,6 @@ async function runToolWithPolicy(name, args) {
         summaryParts.push("clearance " + (Number(dryRes.inter_arm.min_clearance_m) * 1000).toFixed(1) + " mm");
       }
       if (dryRes.group_id) summaryParts.push("group " + dryRes.group_id);
-    } else if (name === "probe_uncap") {
-      summaryParts.push("step=" + (dryRes.step_deg || 90) + "°");
-      summaryParts.push("max " + (dryRes.max_turns || 3) + " turns");
-      summaryParts.push("probe lift " + (dryRes.probe_lift_mm || 12) + " mm");
-      if (dryRes.plan_id) summaryParts.push("cycle1 " + dryRes.plan_id);
     } else {
       summaryParts.push((args.kind || "item") + " '" + (args.id_or_name || "") + "'");
       if (dryRes.note) summaryParts.push(String(dryRes.note));
@@ -4465,7 +4392,7 @@ async function runToolDispatch(name, args) {
     case "move_arm": return runToolWithPolicy("move_arm", args);
     case "move_group": return runToolWithPolicy("move_group", args);
     case "lookup_object_prior": return toolLookupObjectPrior(args);
-    case "probe_uncap": return runToolWithPolicy("probe_uncap", args);
+    case "save_object_prior": return toolSaveObjectPrior(args);
     case "capture_view":
       return { ok: true, note: "fresh camera frame(s) arrive in the next user message" };
     case "list_library": return toolListLibrary();

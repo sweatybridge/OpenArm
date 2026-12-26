@@ -104,7 +104,7 @@
     const parsedArgs = typeof rawArgs === "string"
       ? safeParseJson(rawArgs)
       : (rawArgs && typeof rawArgs === "object" ? rawArgs : null);
-    const isPhysTool = name === "move_arm" || name === "move_group" || name === "run_library_item" || name === "probe_uncap";
+    const isPhysTool = name === "move_arm" || name === "move_group" || name === "run_library_item";
     if (!parsed || typeof parsed !== "object") {
       const requestedExec = isPhysTool && Boolean(parsedArgs && parsedArgs.execute === true);
       return { ok: true, isExecution: requestedExec, label: name || "tool", effectStatus: "" };
@@ -132,12 +132,11 @@
     if (!result || typeof result !== "object") return "ok";
     if (result.ok === false) return "error: " + String(result.error || "failed").slice(0, 100);
     if (result.grasp_missed) return "grasp missed";
-    if (result.detached === true && Number.isFinite(Number(result.uncap_turns))) {
-      return "detached in " + Number(result.uncap_turns).toFixed(2) + " turns (" + (result.cycles_completed || 0) + " cycles)";
-    }
     if (result.executed) {
       const eff = result.effect && result.effect.status ? " (effect: " + result.effect.status + ")" : "";
-      return "executed" + eff;
+      const pr = result.probe_result && result.probe_result.verdict
+        ? " (probe: " + result.probe_result.verdict + ")" : "";
+      return "executed" + eff + pr;
     }
     if (result.plan_id || result.duration_s) {
       return "planned" + (result.duration_s ? " " + Number(result.duration_s).toFixed(1) + "s" : "");
@@ -304,8 +303,13 @@
           suggested_profile: parsed.grasp_summary.suggested_profile || null,
         };
       }
-      if (parsed.detached !== undefined) compact.detached = Boolean(parsed.detached);
-      if (parsed.uncap_turns !== undefined) compact.uncap_turns = parsed.uncap_turns;
+      if (parsed.probe_result && typeof parsed.probe_result === "object") {
+        compact.probe_result = {
+          detached: Boolean(parsed.probe_result.detached),
+          verdict: parsed.probe_result.verdict || null,
+          twist_tq6_peak_nm: parsed.probe_result.twist_tq6_peak_nm ?? null,
+        };
+      }
       const encoded = JSON.stringify(compact);
       if (encoded.length < msg.content.length) {
         msg.content = encoded;
@@ -648,7 +652,7 @@
   function evaluateExecutionPolicy(toolName, args, mode) {
     const cleanMode = VALID_EXEC_MODES.has(mode) ? mode : "auto";
     const name = String(toolName || "");
-    const isPhysTool = name === "move_arm" || name === "move_group" || name === "run_library_item" || name === "probe_uncap";
+    const isPhysTool = name === "move_arm" || name === "move_group" || name === "run_library_item";
     const wantsExec = isPhysTool && Boolean(args && args.execute === true);
     if (!wantsExec) {
       return { action: "allow", isPhysical: false, mode: cleanMode };

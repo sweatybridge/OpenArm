@@ -242,6 +242,15 @@
         if (meta.twist_lift_mm !== undefined && Number.isFinite(Number(meta.twist_lift_mm))) {
           target.twist_lift_mm = Number(meta.twist_lift_mm);
         }
+        if (meta.twist_open_width_mm !== undefined && Number.isFinite(Number(meta.twist_open_width_mm))) {
+          target.twist_open_width_mm = Number(meta.twist_open_width_mm);
+        }
+        if (meta.twist_rewind_lift_mm !== undefined && Number.isFinite(Number(meta.twist_rewind_lift_mm))) {
+          target.twist_rewind_lift_mm = Number(meta.twist_rewind_lift_mm);
+        }
+        if (meta.twist_probe_lift_mm !== undefined && Number.isFinite(Number(meta.twist_probe_lift_mm))) {
+          target.twist_probe_lift_mm = Number(meta.twist_probe_lift_mm);
+        }
         if (typeof meta.twist_release === "boolean") {
           target.twist_release = meta.twist_release;
         }
@@ -350,6 +359,15 @@
           }
           if (meta.twist_lift_mm !== undefined && Number.isFinite(Number(meta.twist_lift_mm))) {
             target.twist_lift_mm = Number(meta.twist_lift_mm);
+          }
+          if (meta.twist_open_width_mm !== undefined && Number.isFinite(Number(meta.twist_open_width_mm))) {
+            target.twist_open_width_mm = Number(meta.twist_open_width_mm);
+          }
+          if (meta.twist_rewind_lift_mm !== undefined && Number.isFinite(Number(meta.twist_rewind_lift_mm))) {
+            target.twist_rewind_lift_mm = Number(meta.twist_rewind_lift_mm);
+          }
+          if (meta.twist_probe_lift_mm !== undefined && Number.isFinite(Number(meta.twist_probe_lift_mm))) {
+            target.twist_probe_lift_mm = Number(meta.twist_probe_lift_mm);
           }
           if (typeof meta.twist_release === "boolean") {
             target.twist_release = meta.twist_release;

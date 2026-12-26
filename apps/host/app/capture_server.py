@@ -1598,6 +1598,27 @@ def compact_target(tip, source=None):
             if not (-20.0 <= float(raw_tl) <= 40.0):
                 raise web.HTTPBadRequest(text="marker 'twist_lift_mm' must be in [-20, 40] mm")
             result["twist_lift_mm"] = float(raw_tl)
+        if source.get("twist_open_width_mm") is not None:
+            raw_ow = source["twist_open_width_mm"]
+            if isinstance(raw_ow, bool) or not isinstance(raw_ow, (int, float)) or not math.isfinite(float(raw_ow)):
+                raise web.HTTPBadRequest(text="marker 'twist_open_width_mm' must be a finite number in mm")
+            if not (10.0 <= float(raw_ow) <= 120.0):
+                raise web.HTTPBadRequest(text="marker 'twist_open_width_mm' must be in [10, 120] mm")
+            result["twist_open_width_mm"] = float(raw_ow)
+        if source.get("twist_rewind_lift_mm") is not None:
+            raw_rl = source["twist_rewind_lift_mm"]
+            if isinstance(raw_rl, bool) or not isinstance(raw_rl, (int, float)) or not math.isfinite(float(raw_rl)):
+                raise web.HTTPBadRequest(text="marker 'twist_rewind_lift_mm' must be a finite number in mm")
+            if not (0.0 <= float(raw_rl) <= 80.0):
+                raise web.HTTPBadRequest(text="marker 'twist_rewind_lift_mm' must be in [0, 80] mm")
+            result["twist_rewind_lift_mm"] = float(raw_rl)
+        if source.get("twist_probe_lift_mm") is not None:
+            raw_pl = source["twist_probe_lift_mm"]
+            if isinstance(raw_pl, bool) or not isinstance(raw_pl, (int, float)) or not math.isfinite(float(raw_pl)):
+                raise web.HTTPBadRequest(text="marker 'twist_probe_lift_mm' must be a finite number in mm")
+            if not (0.0 <= float(raw_pl) <= 35.0):
+                raise web.HTTPBadRequest(text="marker 'twist_probe_lift_mm' must be in [0, 35] mm")
+            result["twist_probe_lift_mm"] = float(raw_pl)
         if source.get("twist_release") is not None:
             if not isinstance(source["twist_release"], bool):
                 raise web.HTTPBadRequest(text="marker 'twist_release' must be a boolean")
@@ -3165,6 +3186,7 @@ async def handle_execute(request: web.Request) -> web.Response:
     has_custom_grip = (
         body.get("gripper_force_profile") is not None
         or body.get("gripper_max_torque") is not None
+        or bool(body.get("probe"))
     )
     if store is not None and workflow_url and CAPTURE_ID.match(plan_id) and not has_custom_grip:
         import sys
@@ -5811,6 +5833,7 @@ async def _replay_sequence_spec(
     has_custom_grip = (
         body.get("gripper_force_profile") is not None
         or body.get("gripper_max_torque") is not None
+        or bool(body.get("probe"))
     )
     if store is not None and workflow_url and CAPTURE_ID.match(plan_id) and not has_custom_grip:
         substrate_dir = str(ROOT / "substrate")
@@ -5991,34 +6014,6 @@ async def handle_priors_post(request: web.Request) -> web.Response:
     return web.json_response(payload, status=status)
 
 
-async def handle_uncap_probe(request: web.Request) -> web.Response:
-    """`POST /uncap_probe` -- closed-loop incremental twist + lift-probe uncapping."""
-    app = request.app
-    try:
-        body = await request.json()
-    except json.JSONDecodeError as exc:
-        raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
-    if not isinstance(body, dict):
-        raise web.HTTPBadRequest(text="body must be a JSON object")
-    dry_run = bool(body.get("dry_run", False))
-    if not dry_run and not app["execute"]:
-        raise web.HTTPForbidden(text="execution is disabled on this host (REBOT_EXECUTE=1 to allow it)")
-    sid = request.headers.get("X-Rebot-Session", "")
-    timeout_s = 60 if dry_run else int(float(os.environ.get("REBOT_PLAY_TIMEOUT", "900")))
-    status, payload = await planner_call(app, "/uncap_probe", body, timeout=timeout_s, sid=sid)
-    if not dry_run:
-        await trace_event(
-            app, sid, "uncap_probe",
-            status=status,
-            ok=bool(isinstance(payload, dict) and payload.get("ok")),
-            detached=bool(isinstance(payload, dict) and payload.get("detached")),
-            cycles_completed=payload.get("cycles_completed") if isinstance(payload, dict) else None,
-            uncap_turns=payload.get("uncap_turns") if isinstance(payload, dict) else None,
-            error=payload.get("error") if isinstance(payload, dict) else None,
-        )
-    return web.json_response(payload, status=status)
-
-
 async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: dict) -> tuple[bool, dict]:
     """Execute one runtime MCP tool against the planner while enforcing host execute gates."""
     if name == "bench_health":
@@ -6027,7 +6022,9 @@ async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: di
 
     if name == "get_arm_pose":
         arm = str(args.get("arm") or "b601").strip().lower()
-        path = "/pose" + (f"?arm={arm}" if arm else "")
+        if arm not in ("b601", "so101"):
+            return False, {"ok": False, "error": f"'arm' must be 'b601' or 'so101' (got {arm!r})"}
+        path = "/pose?" + urllib.parse.urlencode({"arm": arm})
         status, payload = await planner_call(app, path, None, timeout=20, method="GET", sid=sid)
         return (status == 200 and bool(payload.get("ok")), payload)
 
@@ -6048,18 +6045,6 @@ async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: di
         status, payload = await planner_call(app, "/priors", args, timeout=20, sid=sid)
         return (status == 200 and bool(payload.get("ok")), payload)
 
-    if name == "probe_uncap":
-        if not isinstance(args.get("execute"), bool):
-            return False, {"ok": False, "error": "'execute' must be a boolean (true or false)"}
-        execute = args["execute"] is True
-        if execute and not app["execute"]:
-            return False, {"ok": False, "error": "execution is disabled on this host (REBOT_EXECUTE=1 to allow it)"}
-        req_body = {k: v for k, v in args.items() if k != "execute"}
-        req_body["dry_run"] = not execute
-        timeout_s = 60 if not execute else int(float(os.environ.get("REBOT_PLAY_TIMEOUT", "900")))
-        status, payload = await planner_call(app, "/uncap_probe", req_body, timeout=timeout_s, sid=sid)
-        return (status == 200 and bool(payload.get("ok")), payload)
-
     if name == "plan_and_execute_twist":
         if not isinstance(args.get("execute"), bool):
             return False, {"ok": False, "error": "'execute' must be a boolean (true or false)"}
@@ -6076,14 +6061,18 @@ async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: di
         for opt_k in ("twist_step_deg", "twist_lift_mm", "twist_probe_lift_mm", "twist_release", "close_width_mm", "yaw_deg"):
             if args.get(opt_k) is not None:
                 target[opt_k] = args[opt_k]
+        raw_tip_off = args.get("tip_offset_m")
+        tip_off = float(app["tip_m"]) if raw_tip_off is None else float(raw_tip_off)
         plan_req = {
             "targets": [target],
-            "tip_offset_m": float(args.get("tip_offset_m", 0.165)),
+            "tip_offset_m": tip_off,
             "gripper": "alternate",
-            "options": {"tool_axis": "x+", "approach": 0.06},
+            "options": {"tool_axis": "x+", "approach": 0.06, "min_z": float(app["vertical_min_z"])},
         }
         if args.get("partner_static_q") is not None:
             plan_req["partner_static_q"] = args["partner_static_q"]
+        if args.get("pose") is not None:
+            plan_req["pose"] = args["pose"]
         p_status, p_pay = await planner_call(app, "/plan", plan_req, timeout=120, sid=sid)
         if p_status != 200 or not p_pay.get("ok"):
             return False, p_pay
@@ -6095,7 +6084,15 @@ async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: di
         if args.get("gripper_max_torque") is not None:
             exec_req["gripper_max_torque"] = args["gripper_max_torque"]
         e_status, e_pay = await planner_call(app, "/execute", exec_req, timeout=360, sid=sid)
-        return (e_status == 200 and bool(e_pay.get("ok")), {"plan_id": p_pay["id"], **e_pay})
+        ok_exec = bool(e_status == 200 and e_pay.get("ok"))
+        await trace_event(
+            app, sid, "mcp_execute", tool=name, plan_id=p_pay["id"], status=e_status,
+            ok=ok_exec, executed=bool(e_pay.get("executed")),
+            probe_result=e_pay.get("probe_result"),
+            error=e_pay.get("error"),
+        )
+        _remember_execution(app, p_pay["id"], ok=ok_exec, executed=bool(ok_exec and e_pay.get("executed")), effect=None)
+        return (ok_exec, {"plan_id": p_pay["id"], **e_pay})
 
     if name == "plan_and_execute_grasp":
         if not isinstance(args.get("execute"), bool):
@@ -6103,11 +6100,18 @@ async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: di
         execute = args["execute"] is True
         if execute and not app["execute"]:
             return False, {"ok": False, "error": "execution is disabled on this host (REBOT_EXECUTE=1 to allow it)"}
+        raw_tip_off = args.get("tip_offset_m")
+        tip_off = float(app["tip_m"]) if raw_tip_off is None else float(raw_tip_off)
+        opts = dict(args.get("options") or {})
+        axis = str(opts.get("tool_axis") or app.get("tool_axis") or "z-")
+        floor_min_z = float(app["vertical_min_z"]) if axis == "x+" else float(app["min_z"])
+        if opts.get("min_z") is None or float(opts["min_z"]) < floor_min_z:
+            opts["min_z"] = floor_min_z
         plan_req = {
             "targets": args.get("targets") or [],
-            "tip_offset_m": float(args.get("tip_offset_m", 0.165)),
+            "tip_offset_m": tip_off,
             "gripper": args.get("gripper", "alternate"),
-            "options": dict(args.get("options") or {}),
+            "options": opts,
         }
         if args.get("arm"):
             plan_req["arm"] = args["arm"]
@@ -6126,7 +6130,14 @@ async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: di
         if args.get("gripper_max_torque") is not None:
             exec_req["gripper_max_torque"] = args["gripper_max_torque"]
         e_status, e_pay = await planner_call(app, "/execute", exec_req, timeout=360, sid=sid)
-        return (e_status == 200 and bool(e_pay.get("ok")), {"plan_id": p_pay["id"], **e_pay})
+        ok_exec = bool(e_status == 200 and e_pay.get("ok"))
+        await trace_event(
+            app, sid, "mcp_execute", tool=name, plan_id=p_pay["id"], status=e_status,
+            ok=ok_exec, executed=bool(e_pay.get("executed")),
+            error=e_pay.get("error"),
+        )
+        _remember_execution(app, p_pay["id"], ok=ok_exec, executed=bool(ok_exec and e_pay.get("executed")), effect=None)
+        return (ok_exec, {"plan_id": p_pay["id"], **e_pay})
 
     if name == "home_arm":
         if not isinstance(args.get("execute"), bool):
@@ -6138,7 +6149,14 @@ async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: di
         if args.get("partner_static_q") is not None:
             req_body["partner_static_q"] = args["partner_static_q"]
         status, payload = await planner_call(app, "/home", req_body, timeout=120, sid=sid)
-        return (status == 200 and bool(payload.get("ok")), payload)
+        ok_exec = bool(status == 200 and payload.get("ok"))
+        if execute:
+            await trace_event(
+                app, sid, "mcp_execute", tool=name, plan_id=payload.get("id"), status=status,
+                ok=ok_exec, executed=bool(payload.get("executed")),
+                error=payload.get("error"),
+            )
+        return (ok_exec, payload)
 
     if name == "stop_arms":
         req_body = {"arm": str(args.get("arm") or "all")}
@@ -6995,7 +7013,6 @@ def build_app(args) -> web.Application:
     app.router.add_get("/runtime/tools", handle_runtime_tools)
     app.router.add_get("/priors", handle_priors_get)
     app.router.add_post("/priors", handle_priors_post)
-    app.router.add_post("/uncap_probe", handle_uncap_probe)
     app.router.add_post("/mcp", handle_mcp)
     app.router.add_get("/library/skills", handle_library_skills_list)
     app.router.add_post("/library/skills", handle_library_skill_create)

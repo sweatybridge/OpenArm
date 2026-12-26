@@ -50,6 +50,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -841,7 +842,8 @@ def plan_targets(body):
             for t in targets
         ):
             summary["advice_note"] = (
-                "Uncalibrated multi-turn twist: if required turns are unknown, prefer POST /uncap_probe first."
+                "Uncalibrated multi-turn twist: if required turns are unknown, prefer single-stroke "
+                "90 deg twists with twist_probe_lift_mm=12 and inspect probe_result."
             )
         logging.info("plan %s (substrate): %d waypoints, %.2f s, %.2f s to compute",
                      plan_id, summary["waypoints"], summary["duration_s"],
@@ -903,7 +905,8 @@ def plan_targets(body):
         for t in targets
     ):
         summary["advice_note"] = (
-            "Uncalibrated multi-turn twist: if required turns are unknown, prefer POST /uncap_probe first."
+            "Uncalibrated multi-turn twist: if required turns are unknown, prefer single-stroke "
+            "90 deg twists with twist_probe_lift_mm=12 and inspect probe_result."
         )
     resp = {"ok": True, "id": plan_id, "path": location, "bytes": size,
             "summary": summary, "execute": EXECUTE}
@@ -1155,6 +1158,19 @@ def move_one(body):
         gs = summarize_grasp_telemetry(telemetry)
         if gs is not None:
             answer["grasp_summary"] = gs
+        if probe_windows is not None and not aborted:
+            try:
+                thresh = uncap_probe.parse_thresholds(body.get("probe_thresholds"))
+            except ValueError:
+                thresh = uncap_probe.ProbeThresholds()
+            answer["probe_result"] = uncap_probe.evaluate_uncap_cycle(
+                trajectory,
+                telemetry,
+                windows=probe_windows,
+                so101_baseline_loads=so101_baseline_loads,
+                so101_probe_samples=so101_probe_samples,
+                thresholds=thresh,
+            )
     return answer
 
 
@@ -1374,6 +1390,11 @@ def execute_one(body):
         or ("so101" if trajectory.get("arm_kind") == "so101" else "b601")
     ).strip()
     spec = get_arm_spec(arm_id)
+    probe_windows = None
+    so101_baseline_loads = None
+    so101_probe_samples: list[dict] = []
+    poll_stop = threading.Event()
+    poll_thread = None
     if spec.kind == "so101":
         qparams = {}
         if body.get("fast"):
@@ -1384,7 +1405,29 @@ def execute_one(body):
         status, payload = edge_request("POST", path, body=trajectory, timeout=PLAY_TIMEOUT, arm=spec.arm_id)
     else:
         query = _b601_play_query(body)
-        status, payload = edge_request("POST", "/play?" + query, body=trajectory, timeout=PLAY_TIMEOUT)
+        probe_windows = uncap_probe.detect_probe_windows(trajectory)
+        if probe_windows is not None and body.get("monitor_partner", True) is not False:
+            reg = get_arm_registry()
+            if "so101" in reg:
+                try:
+                    partner_pose = dump_pose(arm="so101")
+                    if isinstance(partner_pose.get("load_pct"), list):
+                        so101_baseline_loads = [float(v) for v in partner_pose["load_pct"]]
+                except Exception as exc:  # noqa: BLE001 - best-effort load sampling; collision already checked at /plan
+                    logging.debug("execute_one: could not read SO-101 baseline loads for probe: %s", exc)
+                if so101_baseline_loads is not None:
+                    poll_thread = threading.Thread(
+                        target=uncap_probe.poll_partner_loads,
+                        args=(lambda: dump_pose(arm="so101"), poll_stop, time.monotonic(), so101_probe_samples),
+                        daemon=True,
+                    )
+                    poll_thread.start()
+        try:
+            status, payload = edge_request("POST", "/play?" + query, body=trajectory, timeout=PLAY_TIMEOUT)
+        finally:
+            if poll_thread is not None:
+                poll_stop.set()
+                poll_thread.join(timeout=2.0)
     if status != 200:
         # Same rule as /move: an aborted playback's log is evidence, not noise.
         save_telemetry(plan_id, payload.get("telemetry"))
@@ -1419,6 +1462,19 @@ def execute_one(body):
         gs = summarize_grasp_telemetry(telemetry)
         if gs is not None:
             answer["grasp_summary"] = gs
+        if probe_windows is not None and not aborted:
+            try:
+                thresh = uncap_probe.parse_thresholds(body.get("probe_thresholds"))
+            except ValueError:
+                thresh = uncap_probe.ProbeThresholds()
+            answer["probe_result"] = uncap_probe.evaluate_uncap_cycle(
+                trajectory,
+                telemetry,
+                windows=probe_windows,
+                so101_baseline_loads=so101_baseline_loads,
+                so101_probe_samples=so101_probe_samples,
+                thresholds=thresh,
+            )
     return answer
 
 
@@ -1744,70 +1800,6 @@ def priors_upsert_request(body: dict):
     return {"ok": True, "prior": saved}
 
 
-def uncap_probe_request(body):
-    """Run closed-loop incremental twist + gentle lift-probe uncapping calibration."""
-    reg = get_arm_registry()
-    read_partner = (lambda: dump_pose(arm="so101")) if "so101" in reg else None
-    store = _prior_store()
-    obj_key = body.get("object_key") if isinstance(body, dict) else None
-    cap_diam = body.get("cap_diameter_mm") if isinstance(body, dict) else None
-    existing_prior = None
-    if obj_key or cap_diam is not None:
-        try:
-            existing_prior = store.lookup(
-                object_key=str(obj_key) if obj_key else None,
-                cap_diameter_mm=float(cap_diam) if cap_diam is not None else None,
-            )
-        except (TypeError, ValueError):
-            existing_prior = None
-    try:
-        res = uncap_probe.run_uncap_probe(
-            body,
-            plan_fn=plan_targets,
-            load_traj_fn=_load_plan_payload,
-            execute_fn=execute_one,
-            read_partner_pose_fn=read_partner,
-            execute_enabled=EXECUTE,
-        )
-    except ValueError as error:
-        raise GatewayError(str(error), 400) from error
-    except PermissionError as error:
-        raise GatewayError(str(error), 403) from error
-    res["prior"] = existing_prior
-    res["calibrated"] = existing_prior is not None
-    if (
-        not res.get("dry_run")
-        and res.get("detached")
-        and (obj_key or cap_diam is not None)
-    ):
-        cycles = res.get("cycles") or []
-        breakaway = None
-        for cyc in cycles:
-            pk = cyc.get("twist_tq6_peak_nm")
-            if pk is not None:
-                breakaway = float(pk) if breakaway is None else max(breakaway, float(pk))
-        prof = body.get("gripper_force_profile") or uncap_probe.DEFAULT_FORCE_PROFILE
-        if str(prof).strip().lower() not in object_priors.VALID_FORCE_PROFILES:
-            prof = None
-        try:
-            saved = store.upsert({
-                "object_key": obj_key,
-                "label": body.get("label") or obj_key,
-                "cap_diameter_mm": cap_diam,
-                "recommended_force_profile": prof,
-                "recommended_max_torque_nm": body.get("gripper_max_torque"),
-                "uncap_turns": res.get("uncap_turns"),
-                "uncap_step_deg": abs(float(res.get("step_deg") or 90.0)),
-                "breakaway_tq6_nm": breakaway,
-                "pitch_mm_per_rev": body.get("pitch_mm_per_rev", uncap_probe.DEFAULT_PITCH_MM_PER_REV),
-                "last_plan_id": cycles[-1].get("plan_id") if cycles else None,
-            })
-            res["saved_prior"] = saved
-        except Exception as exc:  # noqa: BLE001 - never fail a successful probe on prior persist
-            logging.warning("uncap_probe: failed to persist object prior: %s", exc)
-    return res
-
-
 class Handler(BaseHTTPRequestHandler):
     server_version = "rebot-arm-gateway/1"
 
@@ -1920,8 +1912,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, execute_one(self._body()))
             elif path == "/execute_group":
                 self._send(200, execute_group_request(self._body()))
-            elif path == "/uncap_probe":
-                self._send(200, uncap_probe_request(self._body()))
             elif path == "/priors":
                 self._send(200, priors_upsert_request(self._body()))
             elif path == "/check_inter_arm":

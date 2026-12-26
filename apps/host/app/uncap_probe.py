@@ -1,29 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Closed-loop incremental uncapping probe for B601-RS (+ optional SO-101 clamp).
+"""Pure closed-jaw lift-probe window extraction and telemetry classifier.
 
-Determines the number of turns required to uncap an arbitrary screw-cap container
-experimentally—and detects cap detachment online—without hardcoding a turn count:
+Used automatically by `planner_server.execute_one()` whenever a trajectory
+contains a closed-jaw lift probe (e.g., `action="twist"` with
+`twist_probe_lift_mm > 0`). Keeping this module pure and single-stroke lets
+the `/live` chat agent or any external MCP harness orchestrate incremental
+probing one stroke at a time—preserving `state.busy`/E-Stop, visual
+`capture_view()` checks between strokes, and `world.object_priors` caching.
 
-Each cycle (bounded by `max_turns`):
-  1. Plans a single-stroke top-down `action="twist"` (+step_deg) with:
-     - compact `twist_open_width_mm` (default 55 mm) so fin-ray tips stay clear
-       of a partner arm's wrist camera,
-     - axial climb lead (`twist_lift_mm = pitch_mm_per_rev * |step_deg| / 360`),
-     - bounded closed-jaw probe lift (`twist_probe_lift_mm`, default 12 mm) +
-       0.40 s stationary hold, followed by safe release before vertical retract.
-  2. Runs full inter-arm collision verification (`partner_static_q`) when a
-     partner arm pose is known.
-  3. Executes B601 with an explicit force profile / torque ceiling (default
-     `standard` = 2.2 Nm, with T0 adaptive deformation cap & slip escalation)
-     while optionally polling SO-101's holding `load_pct`.
-  4. Classifies detachment from four corroborated signals:
-     - B601 lifting-joint torque residual delta (`j2..j5`) vs pre-twist baseline,
-     - B601 arm following-error delta (`j1..j6`) during the probe lift/hold,
-     - SO-101 holding load delta (`load_pct`) during the probe lift/hold,
-     - Motor-7 jaw retention during the lifted hold (prevents false-positive
-       "detached" when jaws slip off a still-threaded cap).
-  5. Stops immediately on detachment, fault/stop, or `max_turns` ceiling.
+Classifies detachment fail-closed from four corroborated signals:
+  1. B601 lifting-joint torque residual delta (`j2..j5`) vs pre-twist baseline,
+  2. B601 arm following-error delta (`j1..j6`) during the probe lift/hold,
+  3. Optional SO-101 holding load delta (`load_pct`) during the probe lift/hold,
+  4. Motor-7 jaw retention during the lifted hold (prevents false-positive
+     `detached=True` when jaws slip off a still-threaded cap or telemetry is missing).
 """
 from __future__ import annotations
 
@@ -37,16 +28,6 @@ from typing import Callable
 import numpy as np
 
 import b601_ik
-
-
-DEFAULT_STEP_DEG = 90.0
-DEFAULT_MAX_TURNS = 3.0
-DEFAULT_PITCH_MM_PER_REV = 2.5
-DEFAULT_PROBE_LIFT_MM = 12.0
-DEFAULT_TWIST_OPEN_WIDTH_MM = 55.0
-DEFAULT_APPROACH_M = 0.06
-DEFAULT_TIP_OFFSET_M = 0.165
-DEFAULT_FORCE_PROFILE = "standard"
 
 
 @dataclass(frozen=True)
@@ -112,111 +93,26 @@ def parse_thresholds(raw) -> ProbeThresholds:
     )
 
 
-def parse_probe_config(body: dict) -> dict:
-    """Validate `/uncap_probe` request parameters fail-closed."""
-    if not isinstance(body, dict):
-        raise ValueError("request body must be a JSON object")
-    raw_tip = body.get("tip")
-    if not isinstance(raw_tip, list) or len(raw_tip) != 3:
-        raise ValueError("'tip' must be a 3-element [x, y, z] list in metres")
-    tip = []
-    for idx, val in enumerate(raw_tip):
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
-            raise ValueError(f"'tip[{idx}]' must be a finite number")
-        tip.append(float(val))
-
-    tip_offset_m = _finite_float(
-        body.get("tip_offset_m", DEFAULT_TIP_OFFSET_M), "tip_offset_m", 0.0, 0.35
-    )
-    raw_step = body.get("step_deg", DEFAULT_STEP_DEG)
-    if isinstance(raw_step, bool) or not isinstance(raw_step, (int, float)) or not math.isfinite(float(raw_step)):
-        raise ValueError("'step_deg' must be a finite number")
-    step_deg = float(raw_step)
-    if not (30.0 <= abs(step_deg) <= 180.0):
-        raise ValueError(f"|'step_deg'| must be in [30, 180] deg (got {raw_step!r})")
-
-    max_turns = _finite_float(body.get("max_turns", DEFAULT_MAX_TURNS), "max_turns", 0.25, 5.0)
-    pitch_mm_per_rev = _finite_float(
-        body.get("pitch_mm_per_rev", DEFAULT_PITCH_MM_PER_REV), "pitch_mm_per_rev", 0.0, 6.0
-    )
-    probe_lift_mm = _finite_float(
-        body.get("probe_lift_mm", DEFAULT_PROBE_LIFT_MM), "probe_lift_mm", 5.0, 35.0
-    )
-    approach_m = _finite_float(body.get("approach", DEFAULT_APPROACH_M), "approach", 0.03, 0.15)
-
-    close_width_mm = None
-    if body.get("close_width_mm") is not None:
-        close_width_mm = _finite_float(body["close_width_mm"], "close_width_mm", 0.0, 100.0)
-
-    twist_open_width_mm = None
-    if "twist_open_width_mm" in body:
-        if body["twist_open_width_mm"] is not None:
-            twist_open_width_mm = _finite_float(
-                body["twist_open_width_mm"], "twist_open_width_mm", 10.0, 120.0
-            )
-    else:
-        twist_open_width_mm = DEFAULT_TWIST_OPEN_WIDTH_MM
-
-    yaw_deg = None
-    if body.get("yaw_deg") is not None:
-        yaw_deg = _finite_float(body["yaw_deg"], "yaw_deg", -360.0, 360.0)
-
-    tool_axis = str(body.get("tool_axis") or "x+").strip()
-    if tool_axis not in ("x+", "x-", "y+", "y-", "z+", "z-", "current"):
-        raise ValueError(f"'tool_axis' is invalid: {tool_axis!r}")
-
-    gripper_max_torque = None
-    if body.get("gripper_max_torque") is not None:
-        gripper_max_torque = _finite_float(body["gripper_max_torque"], "gripper_max_torque", 0.5, 6.0)
-    gripper_force_profile = body.get("gripper_force_profile")
-    if gripper_max_torque is None and gripper_force_profile is None:
-        gripper_force_profile = DEFAULT_FORCE_PROFILE
-
-    dry_run = bool(body.get("dry_run", False))
-    monitor_partner = bool(body.get("monitor_partner", True))
-    max_steps = max(1, min(30, int(math.ceil(max_turns * 360.0 / abs(step_deg)))))
-    thresholds = parse_thresholds(body.get("thresholds"))
-
-    return {
-        "tip": tip,
-        "tip_offset_m": tip_offset_m,
-        "step_deg": step_deg,
-        "max_turns": max_turns,
-        "max_steps": max_steps,
-        "pitch_mm_per_rev": pitch_mm_per_rev,
-        "probe_lift_mm": probe_lift_mm,
-        "approach_m": approach_m,
-        "close_width_mm": close_width_mm,
-        "twist_open_width_mm": twist_open_width_mm,
-        "yaw_deg": yaw_deg,
-        "tool_axis": tool_axis,
-        "gripper_force_profile": gripper_force_profile,
-        "gripper_max_torque": gripper_max_torque,
-        "kp": body.get("kp"),
-        "kd": body.get("kd"),
-        "options": dict(body.get("options") or {}),
-        "partner_static_q": body.get("partner_static_q"),
-        "pose": body.get("pose"),
-        "dry_run": dry_run,
-        "monitor_partner": monitor_partner,
-        "thresholds": thresholds,
-    }
-
-
 def extract_twist_probe_windows(trajectory: dict) -> dict:
     """Derive closed-jaw pre-twist, twist-stroke, and probe-lift/hold windows from waypoints.
 
-    Works identically for trajectories produced by Postgres `rebot_kinematics` (`plan.rs`)
-    and offline Python `plan_to_target.py`.
+    Raises ValueError if the trajectory does not contain a closed-jaw probe lift
+    (e.g., regular non-probe pick/place or twist with twist_probe_lift_mm=0).
     """
     wps = trajectory.get("waypoints") or []
     if len(wps) < 5:
         raise ValueError("trajectory has too few waypoints to extract twist/probe windows")
+    if len(wps[0].get("q") or []) < 7:
+        raise ValueError("trajectory has fewer than 7 joints")
 
     ts = np.array([float(wp["t"]) for wp in wps], dtype=float)
     qs = np.array([wp["q"][:7] for wp in wps], dtype=float)
     q7 = qs[:, 6]
     q7_min = float(np.min(q7))
+    q7_max = float(np.max(q7))
+    if (q7_max - q7_min) < 0.15:
+        raise ValueError("trajectory has no gripper open/close transition")
+
     closed_mask = q7 <= (q7_min + 0.08)
     closed_idx = np.flatnonzero(closed_mask)
     if closed_idx.size < 4:
@@ -228,7 +124,7 @@ def extract_twist_probe_windows(trajectory: dict) -> dict:
     best_run = max(runs, key=lambda r: float(ts[r[-1]] - ts[r[0]]))
     c0, c1 = int(best_run[0]), int(best_run[-1])
 
-    # Inside [c0..c1], locate the j6 twist stroke (where |dq6/dt| is active).
+    # Inside [c0..c1], locate the j6 twist stroke (where |dq6| is active).
     q6_seg = qs[c0:c1 + 1, 5]
     dq6 = np.abs(np.diff(q6_seg))
     moving_j6 = np.flatnonzero(dq6 > 1e-3)
@@ -237,12 +133,16 @@ def extract_twist_probe_windows(trajectory: dict) -> dict:
     tw0 = c0 + int(moving_j6[0])
     tw1 = c0 + int(moving_j6[-1]) + 1
 
-    # Pre-twist stationary window: closed-jaw settle before twist starts.
+    # Must reopen after the closed-jaw probe (distinguishes a bounded probe lift
+    # from a full twist_release=False carry/retract).
+    if c1 >= len(wps) - 1 or float(np.max(q7[c1 + 1:])) <= q7_min + 0.15:
+        raise ValueError("trajectory does not release after closed-jaw lift (not a bounded probe)")
+
     pre0 = c0
     pre1 = max(c0, tw0)
 
     # Probe-lift window: after twist ends (`tw1`) up to end of closed interval (`c1`),
-    # where tip z rises via arm joints q[0..5].
+    # where tip z rises via arm joints q[0..5] by [3 mm, 40 mm].
     z_tw_end = float(b601_ik.forward(qs[tw1, :6])[2, 3])
     z_after = np.array(
         [float(b601_ik.forward(qs[i, :6])[2, 3]) for i in range(tw1, c1 + 1)],
@@ -251,14 +151,13 @@ def extract_twist_probe_windows(trajectory: dict) -> dict:
     dz_after = z_after - z_tw_end
     peak_dz_m = float(np.max(dz_after)) if dz_after.size else 0.0
     lifted = np.flatnonzero(dz_after >= max(0.002, 0.25 * peak_dz_m))
-    if peak_dz_m < 0.003 or lifted.size == 0:
+    if peak_dz_m < 0.003 or peak_dz_m > 0.045 or lifted.size == 0:
         raise ValueError(
-            f"trajectory has no closed-jaw probe lift after twist (peak dz={peak_dz_m * 1000.0:.1f} mm)"
+            f"trajectory has no bounded closed-jaw probe lift after twist (peak dz={peak_dz_m * 1000.0:.1f} mm)"
         )
     pr0 = tw1 + int(lifted[0])
     pr1 = c1
 
-    # Stationary probe hold at the top of the lift (>= 90% of peak lift).
     at_top = np.flatnonzero(dz_after >= (0.90 * peak_dz_m))
     hl0 = tw1 + int(at_top[0]) if at_top.size else pr0
     hl1 = c1
@@ -271,6 +170,14 @@ def extract_twist_probe_windows(trajectory: dict) -> dict:
         "probe_hold": [round(float(ts[hl0]), 3), round(float(ts[hl1]), 3)],
         "probe_lift_mm": round(peak_dz_m * 1000.0, 2),
     }
+
+
+def detect_probe_windows(trajectory: dict) -> dict | None:
+    """Return twist+probe windows if `trajectory` has a bounded lift probe, else None."""
+    try:
+        return extract_twist_probe_windows(trajectory)
+    except (ValueError, KeyError, TypeError, IndexError):
+        return None
 
 
 def _interp_cmd_tau(wps: list[dict], t_s: float) -> np.ndarray | None:
@@ -304,7 +211,7 @@ def evaluate_uncap_cycle(
     so101_probe_samples: list[dict] | None = None,
     thresholds: ProbeThresholds | None = None,
 ) -> dict:
-    """Classify one twist+probe cycle as `detached` or `still_threaded_*` from telemetry."""
+    """Classify one twist+probe stroke as `detached` or `still_threaded_*` fail-closed."""
     thresh = thresholds or ProbeThresholds()
     win = windows or extract_twist_probe_windows(trajectory)
     wps = trajectory.get("waypoints") or []
@@ -326,13 +233,10 @@ def evaluate_uncap_cycle(
     lift_s = in_win("probe_lift")
     hold_s = in_win("probe_hold") or lift_s
 
-    # 1. Twist torque (`j6` index 5) during twist stroke.
     tw_tq6 = [abs(float(s["tau"][5])) for s in tw_s if isinstance(s.get("tau"), list) and len(s["tau"]) >= 6]
     twist_tq6_peak = round(max(tw_tq6), 3) if tw_tq6 else None
     twist_tq6_mean = round(float(np.mean(tw_tq6)), 3) if tw_tq6 else None
 
-    # 2. Baseline stationary gravity-model torque residual and following error on j1..j6
-    #    during the pre-twist settle window (cancels static URDF/friction bias!).
     lift_joints = (1, 2, 3, 4)  # j2, j3, j4, j5 carry vertical lift load
     base_tau_res = np.zeros(6, dtype=float)
     base_follow = np.zeros(6, dtype=float)
@@ -354,7 +258,6 @@ def evaluate_uncap_cycle(
         if ferr_rows:
             base_follow = np.median(np.vstack(ferr_rows), axis=0)
 
-    # 3. Excess arm torque residual and following error during probe lift + hold.
     lift_tau_deltas = []
     lift_ferr_deltas = []
     for s in lift_s:
@@ -370,22 +273,47 @@ def evaluate_uncap_cycle(
             res = np.abs(np.asarray(tau[:6], dtype=float) - ref)
             lift_tau_deltas.append(float(np.max(np.maximum(0.0, res[list(lift_joints)] - base_tau_res[list(lift_joints)]))))
 
-    lift_arm_tau_err = round(max(lift_tau_deltas), 3) if lift_tau_deltas else 0.0
-    lift_follow_err = round(max(lift_ferr_deltas), 4) if lift_ferr_deltas else 0.0
+    lift_arm_tau_err = round(max(lift_tau_deltas), 3) if lift_tau_deltas else None
+    lift_follow_err = round(max(lift_ferr_deltas), 4) if lift_ferr_deltas else None
 
-    # 4. Motor-7 jaw retention during the lifted probe hold: confirms the cap
-    #    actually rode upward with the gripper instead of slipping out.
     hold_j7_meas = [
         float(s["meas"][6]) for s in hold_s
         if isinstance(s.get("meas"), list) and len(s["meas"]) >= 7
     ]
-    # Closing motor 7 moves toward 0, so holding an object yields negative tau[6].
     hold_j7_close_tq = [
         max(0.0, -float(s["tau"][6])) for s in hold_s
         if isinstance(s.get("tau"), list) and len(s["tau"]) >= 7
     ]
     j7_hold_meas = round(float(np.median(hold_j7_meas)), 3) if hold_j7_meas else None
     j7_hold_tq = round(float(np.median(hold_j7_close_tq)), 3) if hold_j7_close_tq else None
+
+    # Fail closed if probe-lift telemetry is incomplete: never treat missing samples
+    # or missing `tau` as zero resistance / detached.
+    if (
+        not lift_s
+        or lift_arm_tau_err is None
+        or lift_follow_err is None
+        or j7_hold_meas is None
+        or j7_hold_tq is None
+    ):
+        return {
+            "detached": False,
+            "verdict": "inconclusive_missing_probe_samples",
+            "reason": (
+                f"missing probe-lift telemetry (lift_samples={len(lift_s)}, "
+                f"tau_samples={len(lift_tau_deltas)}, j7_meas={j7_hold_meas}, j7_tq={j7_hold_tq})"
+            ),
+            "twist_tq6_peak_nm": twist_tq6_peak,
+            "twist_tq6_mean_nm": twist_tq6_mean,
+            "free_spin_tq6": (twist_tq6_mean is not None and twist_tq6_mean <= thresh.free_spin_tq6_nm),
+            "lift_arm_tau_err_nm": lift_arm_tau_err,
+            "lift_follow_err_rad": lift_follow_err,
+            "so101_load_delta_pct": None,
+            "j7_hold_meas_rad": j7_hold_meas,
+            "j7_hold_torque_nm": j7_hold_tq,
+            "cap_held_in_lift": False,
+            "windows": win,
+        }
 
     grasp_slips = (telemetry or {}).get("grasp_slips") or []
     probe_t0, probe_t1 = win["probe_lift"]
@@ -394,13 +322,11 @@ def evaluate_uncap_cycle(
         for ev in grasp_slips if isinstance(ev, dict)
     )
     cap_held = (
-        j7_hold_meas is not None
-        and j7_hold_meas >= thresh.cap_hold_min_jaw_rad
-        and (j7_hold_tq is None or j7_hold_tq >= thresh.cap_hold_min_torque_nm)
+        j7_hold_meas >= thresh.cap_hold_min_jaw_rad
+        and j7_hold_tq >= thresh.cap_hold_min_torque_nm
         and not had_probe_slip
     )
 
-    # 5. Optional SO-101 partner holding-load delta during probe lift/hold.
     so101_delta = None
     started_at_ms = (telemetry or {}).get("started_at_ms")
     if so101_baseline_loads and so101_probe_samples:
@@ -475,13 +401,14 @@ def evaluate_uncap_cycle(
     }
 
 
-def _poll_partner_loads(
+def poll_partner_loads(
     read_partner_pose: Callable[[], dict],
     stop_event: threading.Event,
     t0: float,
     out_samples: list[dict],
     interval_s: float = 0.20,
 ) -> None:
+    """Poll partner arm `load_pct` in a daemon thread while a single probe stroke plays."""
     while not stop_event.is_set():
         try:
             pose = read_partner_pose()
@@ -495,175 +422,3 @@ def _poll_partner_loads(
         except Exception as exc:  # noqa: BLE001
             logging.debug("SO-101 probe load poll failed: %s", exc)
         stop_event.wait(interval_s)
-
-
-def run_uncap_probe(
-    body: dict,
-    *,
-    plan_fn: Callable[[dict], dict],
-    load_traj_fn: Callable[[str], dict],
-    execute_fn: Callable[[dict], dict],
-    read_partner_pose_fn: Callable[[], dict] | None = None,
-    execute_enabled: bool = True,
-) -> dict:
-    """Run the bounded incremental twist + gentle lift-probe loop."""
-    cfg = parse_probe_config(body)
-    if not cfg["dry_run"] and not execute_enabled:
-        raise PermissionError("execution is disabled on this host (REBOT_EXECUTE=1 to allow it)")
-
-    partner_static_q = cfg["partner_static_q"]
-    so101_baseline_loads = None
-    if cfg["monitor_partner"] and read_partner_pose_fn is not None:
-        try:
-            partner_pose = read_partner_pose_fn()
-            if isinstance(partner_pose.get("load_pct"), list):
-                so101_baseline_loads = [float(v) for v in partner_pose["load_pct"]]
-            if partner_static_q is None and isinstance(partner_pose.get("q"), list) and len(partner_pose["q"]) == 6:
-                partner_static_q = {"arm": "so101", "q": [float(v) for v in partner_pose["q"]]}
-        except Exception as exc:  # noqa: BLE001
-            logging.warning("uncap_probe: could not read partner baseline pose: %s", exc)
-
-    step_deg = cfg["step_deg"]
-    step_climb_mm = cfg["pitch_mm_per_rev"] * (abs(step_deg) / 360.0)
-    cycles: list[dict] = []
-    cumulative_deg = 0.0
-    detached = False
-    aborted = False
-    abort_reason = None
-
-    for cycle_idx in range(1, cfg["max_steps"] + 1):
-        z_start_m = cfg["tip"][2] + (step_climb_mm * (cycle_idx - 1)) * 0.001
-        target = {
-            "tip": [cfg["tip"][0], cfg["tip"][1], round(z_start_m, 5)],
-            "action": "twist",
-            "twist_deg": step_deg,
-            "twist_step_deg": abs(step_deg),
-            "twist_lift_mm": round(step_climb_mm, 2),
-            "twist_probe_lift_mm": cfg["probe_lift_mm"],
-            "twist_release": True,
-        }
-        if cfg["twist_open_width_mm"] is not None:
-            target["twist_open_width_mm"] = cfg["twist_open_width_mm"]
-        if cfg["close_width_mm"] is not None:
-            target["close_width_mm"] = cfg["close_width_mm"]
-        if cfg["yaw_deg"] is not None:
-            target["yaw_deg"] = cfg["yaw_deg"]
-
-        opts = dict(cfg["options"])
-        opts.setdefault("tool_axis", cfg["tool_axis"])
-        opts.setdefault("approach", cfg["approach_m"])
-        plan_req = {
-            "targets": [target],
-            "tip_offset_m": cfg["tip_offset_m"],
-            "gripper": "alternate",
-            "options": opts,
-        }
-        if cfg["kp"] is not None:
-            plan_req["kp"] = cfg["kp"]
-        if cfg["pose"] is not None:
-            plan_req["pose"] = cfg["pose"]
-        if partner_static_q is not None:
-            plan_req["partner_static_q"] = partner_static_q
-
-        planned = plan_fn(plan_req)
-        plan_id = planned["id"]
-        traj_doc = load_traj_fn(plan_id)
-        windows = extract_twist_probe_windows(traj_doc)
-
-        if cfg["dry_run"]:
-            return {
-                "ok": True,
-                "dry_run": True,
-                "step_deg": step_deg,
-                "max_turns": cfg["max_turns"],
-                "max_steps": cfg["max_steps"],
-                "step_climb_mm": round(step_climb_mm, 2),
-                "probe_lift_mm": cfg["probe_lift_mm"],
-                "plan_id": plan_id,
-                "windows": windows,
-                "thresholds": cfg["thresholds"].as_dict(),
-                "inter_arm": planned.get("inter_arm"),
-                "partner_monitored": so101_baseline_loads is not None,
-            }
-
-        exec_req = {"id": plan_id}
-        if cfg["kp"] is not None:
-            exec_req["kp"] = cfg["kp"]
-        if cfg["kd"] is not None:
-            exec_req["kd"] = cfg["kd"]
-        if cfg["gripper_max_torque"] is not None:
-            exec_req["gripper_max_torque"] = cfg["gripper_max_torque"]
-        elif cfg["gripper_force_profile"] is not None:
-            exec_req["gripper_force_profile"] = cfg["gripper_force_profile"]
-
-        partner_samples: list[dict] = []
-        poll_stop = threading.Event()
-        poll_thread = None
-        if cfg["monitor_partner"] and read_partner_pose_fn is not None and so101_baseline_loads is not None:
-            poll_thread = threading.Thread(
-                target=_poll_partner_loads,
-                args=(read_partner_pose_fn, poll_stop, time.monotonic(), partner_samples),
-                daemon=True,
-            )
-            poll_thread.start()
-        try:
-            exec_res = execute_fn(exec_req)
-        finally:
-            if poll_thread is not None:
-                poll_stop.set()
-                poll_thread.join(timeout=2.0)
-
-        cumulative_deg += step_deg
-        if not exec_res.get("ok") or exec_res.get("stopped") or exec_res.get("grasp_missed"):
-            aborted = True
-            abort_reason = str(
-                exec_res.get("error")
-                or ("grasp missed" if exec_res.get("grasp_missed") else "execution stopped/failed")
-            )
-            cycles.append({
-                "cycle": cycle_idx,
-                "plan_id": plan_id,
-                "z_start_m": round(z_start_m, 5),
-                "cumulative_deg": round(cumulative_deg, 1),
-                "detached": False,
-                "verdict": "aborted",
-                "reason": abort_reason,
-                "stopped": bool(exec_res.get("stopped")),
-                "grasp_missed": bool(exec_res.get("grasp_missed")),
-            })
-            break
-
-        eval_res = evaluate_uncap_cycle(
-            traj_doc,
-            exec_res.get("telemetry"),
-            windows=windows,
-            so101_baseline_loads=so101_baseline_loads,
-            so101_probe_samples=partner_samples,
-            thresholds=cfg["thresholds"],
-        )
-        cycle_entry = {
-            "cycle": cycle_idx,
-            "plan_id": plan_id,
-            "z_start_m": round(z_start_m, 5),
-            "cumulative_deg": round(cumulative_deg, 1),
-            **eval_res,
-        }
-        cycles.append(cycle_entry)
-        if eval_res["detached"]:
-            detached = True
-            break
-
-    return {
-        "ok": not aborted,
-        "detached": detached,
-        "aborted": aborted,
-        "abort_reason": abort_reason,
-        "cycles_completed": len(cycles),
-        "cumulative_deg": round(cumulative_deg, 1),
-        "uncap_turns": round(abs(cumulative_deg) / 360.0, 3) if detached else None,
-        "max_turns": cfg["max_turns"],
-        "step_deg": step_deg,
-        "probe_lift_mm": cfg["probe_lift_mm"],
-        "thresholds": cfg["thresholds"].as_dict(),
-        "cycles": cycles,
-    }

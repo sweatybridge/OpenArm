@@ -1054,74 +1054,20 @@ class TestDualArmOrchestration(unittest.TestCase):
                 samples.append({"t": t, "cmd": cmd, "meas": meas, "tau": tau})
             return {"samples": samples, "grasp_slips": []}
 
-        # 1. Fail-closed when execute_enabled=False and dry_run=False.
-        with self.assertRaises(PermissionError):
-            uncap_probe.run_uncap_probe(
-                {"tip": [0.36, 0.0, 0.14], "dry_run": False},
-                plan_fn=lambda req: {"id": "20261225T000000Z-aaaaaa"},
-                load_traj_fn=lambda pid: traj_doc,
-                execute_fn=lambda req: {"ok": True},
-                execute_enabled=False,
-            )
+        # 1. Pure classifier covers resisted, jaw_slip, and detached strokes cleanly.
+        res_resist = uncap_probe.evaluate_uncap_cycle(traj_doc, synth_telemetry("resisted"), windows=win)
+        self.assertFalse(res_resist["detached"])
+        self.assertEqual(res_resist["verdict"], "still_threaded_resistance")
 
-        # 2. Dry-run plans 1 cycle, validates windows, executes 0 times.
-        exec_calls = []
-        dry = uncap_probe.run_uncap_probe(
-            {"tip": [0.36, 0.0, 0.14], "dry_run": True, "step_deg": 90.0, "max_turns": 2.0},
-            plan_fn=lambda req: {"id": "20261225T000000Z-000001"},
-            load_traj_fn=lambda pid: traj_doc,
-            execute_fn=lambda req: exec_calls.append(req) or {"ok": True},
-            execute_enabled=False,
-        )
-        self.assertTrue(dry["ok"])
-        self.assertTrue(dry["dry_run"])
-        self.assertEqual(len(exec_calls), 0)
-        self.assertEqual(dry["max_steps"], 8)
+        res_slip = uncap_probe.evaluate_uncap_cycle(traj_doc, synth_telemetry("slip"), windows=win)
+        self.assertFalse(res_slip["detached"])
+        self.assertEqual(res_slip["verdict"], "still_threaded_jaw_slip")
 
-        # 3. Full 3-cycle closed-loop probe:
-        #    Cycle 1: resisted -> continue; Cycle 2: jaw slip -> continue (NO false positive!);
-        #    Cycle 3: clean lift with cap held -> detached at 270 deg (0.75 turns), halts immediately!
-        plan_reqs = []
-        exec_reqs = []
-        cycle_modes = ["resisted", "slip", "detached", "detached"]
+        res_det = uncap_probe.evaluate_uncap_cycle(traj_doc, synth_telemetry("detached"), windows=win)
+        self.assertTrue(res_det["detached"])
+        self.assertEqual(res_det["verdict"], "detached")
+        self.assertTrue(res_det["free_spin_tq6"])
 
-        def fake_plan(req):
-            plan_reqs.append(req)
-            return {"id": f"20261225T00000{len(plan_reqs)}Z-abcdef"}
-
-        def fake_exec(req):
-            exec_reqs.append(req)
-            mode = cycle_modes[len(exec_reqs) - 1]
-            return {"ok": True, "executed": True, "stopped": False, "grasp_missed": False,
-                    "telemetry": synth_telemetry(mode)}
-
-        probe_res = uncap_probe.run_uncap_probe(
-            {
-                "tip": [0.36, 0.0, 0.14],
-                "step_deg": 90.0,
-                "max_turns": 2.0,
-                "pitch_mm_per_rev": 2.4,
-                "probe_lift_mm": 12.0,
-                "gripper_force_profile": "standard",
-                "monitor_partner": False,
-            },
-            plan_fn=fake_plan,
-            load_traj_fn=lambda pid: traj_doc,
-            execute_fn=fake_exec,
-            execute_enabled=True,
-        )
-        self.assertTrue(probe_res["ok"])
-        self.assertTrue(probe_res["detached"])
-        self.assertEqual(probe_res["cycles_completed"], 3)
-        self.assertAlmostEqual(probe_res["cumulative_deg"], 270.0, places=3)
-        self.assertAlmostEqual(probe_res["uncap_turns"], 0.75, places=3)
-        self.assertEqual(probe_res["cycles"][0]["verdict"], "still_threaded_resistance")
-        self.assertEqual(probe_res["cycles"][1]["verdict"], "still_threaded_jaw_slip")
-        self.assertEqual(probe_res["cycles"][2]["verdict"], "detached")
-        self.assertTrue(probe_res["cycles"][2]["free_spin_tq6"])
-        # Verify axial climb lead advanced z across cycles (+0.6 mm per 90 deg at 2.4 mm/rev).
-        self.assertAlmostEqual(plan_reqs[1]["targets"][0]["tip"][2] - plan_reqs[0]["targets"][0]["tip"][2], 0.0006, places=5)
-        self.assertEqual(exec_reqs[0]["gripper_force_profile"], "standard")
 
         # 4. SO-101 partner load spike alone prevents false-positive detachment.
         so101_res = uncap_probe.evaluate_uncap_cycle(
@@ -1135,18 +1081,51 @@ class TestDualArmOrchestration(unittest.TestCase):
         self.assertEqual(so101_res["verdict"], "still_threaded_resistance")
         self.assertAlmostEqual(so101_res["so101_load_delta_pct"], 14.5, places=1)
 
-        # 5. Execution abort/stop halts the probe loop immediately.
-        abort_res = uncap_probe.run_uncap_probe(
-            {"tip": [0.36, 0.0, 0.14], "step_deg": 90.0, "max_turns": 2.0, "monitor_partner": False},
-            plan_fn=lambda req: {"id": "20261225T000001Z-111111"},
-            load_traj_fn=lambda pid: traj_doc,
-            execute_fn=lambda req: {"ok": False, "stopped": True, "error": "operator /stop"},
-            execute_enabled=True,
+        # 5. Atomic integration: planner_server.execute_one() automatically detects a probe-lift
+        #    trajectory and attaches `probe_result` + `grasp_summary` to the standard /execute response.
+        plan_id = "20261226T000001Z-abcdef"
+        planner_server.OUT_DIR.mkdir(parents=True, exist_ok=True)
+        (planner_server.OUT_DIR / f"{plan_id}.json").write_text(json.dumps(traj_doc), encoding="utf-8")
+        orig_edge_req = planner_server.edge_request
+        try:
+            def fake_edge_req(method, path, body=None, timeout=30, arm=None):
+                if method == "POST" and path.startswith("/play"):
+                    self.assertIn("gripper_max_torque=2.200", path)
+                    return 200, {"ok": True, "executed": True, "telemetry": synth_telemetry("detached")}
+                return orig_edge_req(method, path, body=body, timeout=timeout, arm=arm)
+
+            planner_server.edge_request = fake_edge_req
+            ex_res = planner_server.execute_one({
+                "id": plan_id,
+                "gripper_force_profile": "standard",
+                "monitor_partner": False,
+            })
+        finally:
+            planner_server.edge_request = orig_edge_req
+        self.assertTrue(ex_res["ok"])
+        self.assertTrue(ex_res["executed"])
+        self.assertIn("probe_result", ex_res)
+        self.assertTrue(ex_res["probe_result"]["detached"])
+        self.assertEqual(ex_res["probe_result"]["verdict"], "detached")
+        self.assertIn("grasp_summary", ex_res)
+
+        # 8. P1 #6: missing probe-lift samples or missing `tau` MUST fail closed (never detached=True).
+        no_lift_samples = [s for s in synth_telemetry("detached")["samples"] if s["t"] < win["probe_lift"][0]]
+        res_empty_lift = uncap_probe.evaluate_uncap_cycle(
+            traj_doc, {"samples": no_lift_samples, "grasp_slips": []}, windows=win
         )
-        self.assertFalse(abort_res["ok"])
-        self.assertTrue(abort_res["aborted"])
-        self.assertFalse(abort_res["detached"])
-        self.assertEqual(abort_res["cycles_completed"], 1)
+        self.assertFalse(res_empty_lift["detached"])
+        self.assertEqual(res_empty_lift["verdict"], "inconclusive_missing_probe_samples")
+
+        no_tau_samples = [
+            {"t": s["t"], "cmd": s["cmd"], "meas": s["meas"]}
+            for s in synth_telemetry("detached")["samples"]
+        ]
+        res_no_tau = uncap_probe.evaluate_uncap_cycle(
+            traj_doc, {"samples": no_tau_samples, "grasp_slips": []}, windows=win
+        )
+        self.assertFalse(res_no_tau["detached"])
+        self.assertEqual(res_no_tau["verdict"], "inconclusive_missing_probe_samples")
 
     def test_object_priors_grasp_summary_and_mcp_runtime_tools(self):
         import asyncio
@@ -1213,8 +1192,9 @@ class TestDualArmOrchestration(unittest.TestCase):
         # 4. Runtime tools manifest & MCP JSON-RPC 2.0 handler.
         manifest = runtime_tools.runtime_tools_manifest()
         self.assertTrue(manifest["ok"])
-        self.assertIn("probe_uncap", manifest["protocol_instructions"])
+        self.assertIn("twist_probe_lift_mm=12", manifest["protocol_instructions"])
         self.assertIn("lookup_object_prior", manifest["protocol_instructions"])
+        self.assertIn("save_object_prior", manifest["protocol_instructions"])
 
         async def fake_call(name, args):
             if name == "lookup_object_prior":
@@ -1225,14 +1205,15 @@ class TestDualArmOrchestration(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
             call_tool_fn=fake_call,
         ))
-        self.assertIn("probe_uncap", init_resp["result"]["instructions"])
+        self.assertIn("twist_probe_lift_mm=12", init_resp["result"]["instructions"])
 
         list_resp = asyncio.run(runtime_tools.handle_mcp_rpc(
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
             call_tool_fn=fake_call,
         ))
         tool_names = {t["name"] for t in list_resp["result"]["tools"]}
-        self.assertTrue({"probe_uncap", "lookup_object_prior", "plan_and_execute_twist", "plan_and_execute_grasp", "stop_arms"}.issubset(tool_names))
+        self.assertNotIn("probe_uncap", tool_names)
+        self.assertTrue({"lookup_object_prior", "save_object_prior", "plan_and_execute_twist", "plan_and_execute_grasp", "stop_arms"}.issubset(tool_names))
 
         call_resp = asyncio.run(runtime_tools.handle_mcp_rpc(
             {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "lookup_object_prior", "arguments": {"object_key": "new-bottle"}}},
