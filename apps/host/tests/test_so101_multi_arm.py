@@ -1234,6 +1234,110 @@ class TestDualArmOrchestration(unittest.TestCase):
         ))
         self.assertIsNone(notif_resp)
 
+    def test_mcp_and_planner_p1_safety_gates(self):
+        import asyncio
+        import threading as _threading
+        import capture_server
+
+        # P1-2: planner_server rejects NaN in float options and bool in tip_offset_m
+        orig_pg_mirror = planner_server.pg_mirror
+        planner_server.pg_mirror = lambda: object()
+        try:
+            with self.assertRaises(planner_server.GatewayError):
+                planner_server.request_options({"options": {"min_z": float("nan")}})
+            with self.assertRaises(planner_server.GatewayError):
+                planner_server.request_options({"options": {"max_reach": float("inf")}})
+        finally:
+            planner_server.pg_mirror = orig_pg_mirror
+        with self.assertRaises(planner_server.GatewayError):
+            planner_server.request_tip_offset({"tip_offset_m": True})
+
+        stop_ev = _threading.Event()
+        fake_app = {
+            "execute": True,
+            "tip_m": 0.035,
+            "min_z": 0.04,
+            "vertical_min_z": 0.015,
+            "tool_axis": "z-",
+            "task_stop_event": stop_ev,
+        }
+        seen_plans = []
+        orig_planner_call = capture_server.planner_call
+
+        async def fake_planner_call(app, path, body=None, timeout=30, method="POST", sid=""):
+            seen_plans.append((path, body))
+            if path == "/stop":
+                return 200, {"ok": True}
+            return 200, {"ok": True, "id": "20261226T000001Z-abc123", "summary": {}}
+
+        capture_server.planner_call = fake_planner_call
+        try:
+            # P1-1: spoofed start pose MUST be rejected when execute=True
+            ok_pose, pay_pose = asyncio.run(capture_server._dispatch_mcp_tool(
+                fake_app, "sid", "plan_and_execute_twist",
+                {"execute": True, "tip": [0.3, 0.0, 0.1], "twist_deg": 90, "pose": {"ids": [1, 2, 3, 4, 5, 6, 7], "q": [0.0] * 7}},
+            ))
+            self.assertFalse(ok_pose)
+            self.assertIn("pose", pay_pose["error"])
+
+            # P1-2: shortening tip_offset_m below calibrated host tip_m MUST be rejected
+            ok_tip, pay_tip = asyncio.run(capture_server._dispatch_mcp_tool(
+                fake_app, "sid", "plan_and_execute_twist",
+                {"execute": False, "tip": [0.3, 0.0, 0.1], "twist_deg": 90, "tip_offset_m": 0.0},
+            ))
+            self.assertFalse(ok_tip)
+            self.assertIn("tip_offset_m", pay_tip["error"])
+
+            # P1-2: disallowed option (max_reach) MUST be rejected via MCP
+            ok_opt, pay_opt = asyncio.run(capture_server._dispatch_mcp_tool(
+                fake_app, "sid", "plan_and_execute_grasp",
+                {"execute": False, "targets": [{"tip": [0.3, 0.0, 0.1]}], "options": {"max_reach": 5.0}},
+            ))
+            self.assertFalse(ok_opt)
+            self.assertIn("max_reach", pay_opt["error"])
+
+            # P1-2: tool_axis='x+' with entry='front' MUST enforce horizontal min_z (0.04), not vertical_min_z (0.015)
+            seen_plans.clear()
+            ok_front, _ = asyncio.run(capture_server._dispatch_mcp_tool(
+                fake_app, "sid", "plan_and_execute_grasp",
+                {"execute": False, "targets": [{"tip": [0.3, 0.0, 0.1]}], "options": {"tool_axis": "x+", "entry": "front", "min_z": 0.015}},
+            ))
+            self.assertTrue(ok_front)
+            self.assertEqual(seen_plans[0][1]["options"]["min_z"], 0.04)
+
+            # Pass 2: tool_axis='z-' with entry='vertical' MUST also enforce horizontal min_z (0.04)
+            seen_plans.clear()
+            ok_zv, _ = asyncio.run(capture_server._dispatch_mcp_tool(
+                fake_app, "sid", "plan_and_execute_grasp",
+                {"execute": False, "targets": [{"tip": [0.3, 0.0, 0.1]}], "options": {"tool_axis": "z-", "entry": "vertical", "min_z": 0.015}},
+            ))
+            self.assertTrue(ok_zv)
+            self.assertEqual(seen_plans[0][1]["options"]["min_z"], 0.04)
+
+            # Pass 2: arm='so101' accepts tip_offset_m=0.0 cleanly
+            seen_plans.clear()
+            ok_so, _ = asyncio.run(capture_server._dispatch_mcp_tool(
+                fake_app, "sid", "plan_and_execute_grasp",
+                {"execute": False, "arm": "so101", "targets": [{"tip": [0.25, 0.0, 0.1]}], "tip_offset_m": 0.0},
+            ))
+            self.assertTrue(ok_so)
+            self.assertEqual(seen_plans[0][1]["tip_offset_m"], 0.0)
+
+            # Pass 2: summarize_grasp_telemetry never emits NaN or crashes on malformed tau/contacts
+            gs_nan = planner_server.summarize_grasp_telemetry({
+                "gripper_contacts": [{"reason": "torque_limit", "stiffness_nm_per_rad": float("nan"), "deformation_rad": None}],
+                "samples": [{"tau": [0, 0, 0, 0, 0, float("nan"), float("inf")]}],
+            })
+            json.dumps(gs_nan, allow_nan=False)
+
+            # P1-3: MCP stop_arms MUST set app["task_stop_event"]
+            self.assertFalse(stop_ev.is_set())
+            ok_stop, _ = asyncio.run(capture_server._dispatch_mcp_tool(fake_app, "sid", "stop_arms", {"arm": "all"}))
+            self.assertTrue(ok_stop)
+            self.assertTrue(stop_ev.is_set())
+        finally:
+            capture_server.planner_call = orig_planner_call
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

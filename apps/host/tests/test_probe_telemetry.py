@@ -310,6 +310,63 @@ class TestGeneralizedProbeTelemetry(unittest.TestCase):
         self.assertIn("twist_open_width_mm?, twist_rewind_lift_mm?, twist_probe_lift_mm?", live_text)
         self.assertIn('"closure_type", "payload_class"', live_text)
 
+    def test_nan_telemetry_fails_closed_across_all_probes(self):
+        import json as _json
+
+        # 1. twist_detachment with NaN tau during probe lift MUST NOT report detached=True
+        tw_traj = self._build_twist_traj(probe_lift_mm=12.0, twist_deg=20.0)
+        tw_samples = [
+            _make_sample(wp["t"], wp["q"], tau=[0.0, float("nan") if wp["t"] >= 1.5 else 0.1, 0.1, 0.1, 0.1, 0.05, -1.5])
+            for wp in tw_traj["waypoints"]
+        ]
+        res_tw = probe_telemetry.evaluate_trajectory_probe(tw_traj, {"samples": tw_samples})
+        self.assertFalse(res_tw["detached"])
+        self.assertEqual(res_tw["verdict"], "inconclusive_nonfinite_telemetry")
+        _json.dumps(res_tw, allow_nan=False)
+
+        # 2. press_contact with NaN tau fails closed
+        pr_traj = self._build_press_traj()
+        pr_samples = [
+            _make_sample(wp["t"], wp["q"], tau=[0.0, float("nan") if wp["t"] >= 1.0 else 0.1, 0.1, 0.1, 0.1, 0.0, -1.0])
+            for wp in pr_traj["waypoints"]
+        ]
+        res_pr = probe_telemetry.evaluate_trajectory_probe(pr_traj, {"samples": pr_samples})
+        self.assertFalse(res_pr["contact_detected"])
+        self.assertEqual(res_pr["verdict"], "inconclusive_nonfinite_telemetry")
+        _json.dumps(res_pr, allow_nan=False)
+
+        # 3. grasp_lift with NaN tau fails closed
+        gr_traj = self._build_grasp_lift_traj()
+        gr_samples = [
+            _make_sample(wp["t"], wp["q"], tau=[0.0, float("nan") if wp["t"] >= 1.2 else 0.1, 0.1, 0.1, 0.1, 0.0, -1.2])
+            for wp in gr_traj["waypoints"]
+        ]
+        res_gr = probe_telemetry.evaluate_trajectory_probe(gr_traj, {"samples": gr_samples})
+        self.assertFalse(res_gr["object_held_in_lift"])
+        self.assertEqual(res_gr["verdict"], "inconclusive_nonfinite_telemetry")
+        _json.dumps(res_gr, allow_nan=False)
+
+    def test_so101_load_window_immune_to_wall_clock_skew(self):
+        traj = self._build_grasp_lift_traj()
+        samples_clean = [
+            _make_sample(wp["t"], wp["q"], tau=[0.0, 0.25 if wp["t"] >= 1.2 else 0.05, 0.1, 0.05, 0.05, 0.0, -1.0])
+            for wp in traj["waypoints"]
+        ]
+        # Pi started_at_ms skewed +5.0 s ahead of host wall_ms: local monotonic snap['t']
+        # must still match the lift window and detect partner resistance.
+        res = probe_telemetry.evaluate_trajectory_probe(
+            traj,
+            {"samples": samples_clean, "started_at_ms": 1_700_000_005_000},
+            so101_baseline_loads=[5.0, 5.0, 5.0, 5.0, 5.0, 5.0],
+            so101_probe_samples=[{
+                "t": 1.6,
+                "wall_ms": 1_700_000_001_600,
+                "load_pct": [5.0, 22.0, 5.0, 5.0, 5.0, 5.0],
+            }],
+        )
+        self.assertEqual(res["verdict"], "resisted_or_stuck")
+        self.assertGreater(res["so101_load_delta_pct"], 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

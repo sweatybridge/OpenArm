@@ -94,9 +94,20 @@ def _flange_xyz(qs: np.ndarray) -> np.ndarray:
 
 def _window_samples(samples: list[dict], window: list[float], *, exclude_end: bool = False) -> list[dict]:
     t0, t1 = float(window[0]), float(window[1])
-    if exclude_end and t1 > t0:
-        return [s for s in samples if t0 <= float(s.get("t", -1.0)) < t1]
-    return [s for s in samples if t0 <= float(s.get("t", -1.0)) <= t1]
+    out = []
+    for s in samples:
+        raw_t = s.get("t", -1.0)
+        if isinstance(raw_t, bool) or not isinstance(raw_t, (int, float)):
+            continue
+        ft = float(raw_t)
+        if not math.isfinite(ft):
+            continue
+        if exclude_end and t1 > t0:
+            if t0 <= ft < t1:
+                out.append(s)
+        elif t0 <= ft <= t1:
+            out.append(s)
+    return out
 
 
 def _compute_baseline(
@@ -107,15 +118,15 @@ def _compute_baseline(
     tau_rows = []
     ferr_rows = []
     for s in base_samples:
-        cmd = s.get("cmd")
-        meas = s.get("meas")
-        tau = s.get("tau")
-        if isinstance(cmd, list) and isinstance(meas, list) and len(cmd) >= 6 and len(meas) >= 6:
-            ferr_rows.append(np.abs(np.asarray(meas[:6], dtype=float) - np.asarray(cmd[:6], dtype=float)))
-        if isinstance(tau, list) and len(tau) >= 6:
+        cmd = uncap_probe._finite_vec(s.get("cmd"), 6)
+        meas = uncap_probe._finite_vec(s.get("meas"), 6)
+        tau = uncap_probe._finite_vec(s.get("tau"), 6)
+        if cmd is not None and meas is not None:
+            ferr_rows.append(np.abs(meas - cmd))
+        if tau is not None:
             tau_cmd = uncap_probe._interp_cmd_tau(wps, float(s["t"]))
             ref = tau_cmd[:6] if tau_cmd is not None else np.zeros(6, dtype=float)
-            tau_rows.append(np.abs(np.asarray(tau[:6], dtype=float) - ref))
+            tau_rows.append(np.abs(tau - ref))
     base_tau = np.median(np.vstack(tau_rows), axis=0) if tau_rows else np.zeros(6, dtype=float)
     base_ferr = np.median(np.vstack(ferr_rows), axis=0) if ferr_rows else np.zeros(6, dtype=float)
     _ = joints
@@ -128,23 +139,41 @@ def _delta_series(
     joints: tuple[int, ...],
     base_tau: np.ndarray,
     base_ferr: np.ndarray,
-) -> tuple[list[float], list[float]]:
+) -> tuple[list[float], list[float], bool]:
     tau_deltas: list[float] = []
     ferr_deltas: list[float] = []
+    had_nonfinite = False
     j_idx = list(joints)
     for s in samples:
-        cmd = s.get("cmd")
-        meas = s.get("meas")
-        tau = s.get("tau")
-        if isinstance(cmd, list) and isinstance(meas, list) and len(cmd) >= 6 and len(meas) >= 6:
-            ferr = np.abs(np.asarray(meas[:6], dtype=float) - np.asarray(cmd[:6], dtype=float))
+        raw_cmd, raw_meas, raw_tau = s.get("cmd"), s.get("meas"), s.get("tau")
+        cmd = uncap_probe._finite_vec(raw_cmd, 6)
+        meas = uncap_probe._finite_vec(raw_meas, 6)
+        tau = uncap_probe._finite_vec(raw_tau, 6)
+        if (isinstance(raw_cmd, list) and cmd is None) or (isinstance(raw_meas, list) and meas is None):
+            had_nonfinite = True
+        if isinstance(raw_tau, list) and tau is None:
+            had_nonfinite = True
+        if cmd is not None and meas is not None:
+            ferr = np.abs(meas - cmd)
             ferr_deltas.append(float(np.max(np.maximum(0.0, ferr[j_idx] - base_ferr[j_idx]))))
-        if isinstance(tau, list) and len(tau) >= 6:
+        if tau is not None:
             tau_cmd = uncap_probe._interp_cmd_tau(wps, float(s["t"]))
             ref = tau_cmd[:6] if tau_cmd is not None else np.zeros(6, dtype=float)
-            res = np.abs(np.asarray(tau[:6], dtype=float) - ref)
+            res = np.abs(tau - ref)
             tau_deltas.append(float(np.max(np.maximum(0.0, res[j_idx] - base_tau[j_idx]))))
-    return tau_deltas, ferr_deltas
+    return tau_deltas, ferr_deltas, had_nonfinite
+
+
+def _had_slip_in_window(telemetry: dict | None, t0: float, t1: float) -> bool:
+    for ev in ((telemetry or {}).get("grasp_slips") or []):
+        if not isinstance(ev, dict):
+            continue
+        raw_et = ev.get("t")
+        if not isinstance(raw_et, bool) and isinstance(raw_et, (int, float)):
+            ft = float(raw_et)
+            if math.isfinite(ft) and t0 <= ft <= t1:
+                return True
+    return False
 
 
 def _so101_delta_in_window(
@@ -155,20 +184,26 @@ def _so101_delta_in_window(
 ) -> float | None:
     if not so101_baseline_loads or not so101_probe_samples:
         return None
+    base_vec = uncap_probe._finite_vec(list(so101_baseline_loads), len(so101_baseline_loads))
+    if base_vec is None:
+        return None
     t0, t1 = float(window[0]), float(window[1])
     started_at_ms = (telemetry or {}).get("started_at_ms")
-    base_abs = np.abs(np.asarray(so101_baseline_loads, dtype=float))
+    base_abs = np.abs(base_vec)
     deltas: list[float] = []
     for snap in so101_probe_samples:
-        loads = snap.get("load_pct")
-        if not isinstance(loads, list) or len(loads) != base_abs.size:
+        cur_vec = uncap_probe._finite_vec(snap.get("load_pct"), int(base_abs.size))
+        if cur_vec is None or len(snap.get("load_pct") or []) != base_abs.size:
             continue
-        t_snap = snap.get("t")
-        if started_at_ms is not None and snap.get("wall_ms") is not None:
+        raw_tsnap = snap.get("t")
+        t_snap = None
+        if not isinstance(raw_tsnap, bool) and isinstance(raw_tsnap, (int, float)) and math.isfinite(float(raw_tsnap)):
+            t_snap = float(raw_tsnap)
+        elif started_at_ms is not None and snap.get("wall_ms") is not None:
             t_snap = (float(snap["wall_ms"]) - float(started_at_ms)) * 0.001
-        if t_snap is not None and not (t0 - 0.35 <= float(t_snap) <= t1 + 0.35):
+        if t_snap is not None and not (t0 - 0.35 <= t_snap <= t1 + 0.35):
             continue
-        cur_abs = np.abs(np.asarray(loads, dtype=float))
+        cur_abs = np.abs(cur_vec)
         deltas.append(float(np.max(np.maximum(0.0, cur_abs - base_abs))))
     return round(max(deltas), 2) if deltas else None
 
@@ -406,21 +441,43 @@ def evaluate_twist_resistance(
             "windows": windows,
         }
     tw_s = _window_samples(samples, windows["twist"])
-    tw_tq6 = [abs(float(s["tau"][5])) for s in tw_s if isinstance(s.get("tau"), list) and len(s["tau"]) >= 6]
-    j6_ferr = [
-        abs(float(s["meas"][5]) - float(s["cmd"][5]))
-        for s in tw_s
-        if isinstance(s.get("cmd"), list) and isinstance(s.get("meas"), list)
-        and len(s["cmd"]) >= 6 and len(s["meas"]) >= 6
-    ]
-    j7_meas = [float(s["meas"][6]) for s in tw_s if isinstance(s.get("meas"), list) and len(s["meas"]) >= 7]
-    j7_tq = [max(0.0, -float(s["tau"][6])) for s in tw_s if isinstance(s.get("tau"), list) and len(s["tau"]) >= 7]
+    tw_tq6 = []
+    j6_ferr = []
+    j7_meas = []
+    j7_tq = []
+    had_nonfinite = False
+    for s in tw_s:
+        tv6 = uncap_probe._finite_vec(s.get("tau"), 6)
+        cv6 = uncap_probe._finite_vec(s.get("cmd"), 6)
+        mv6 = uncap_probe._finite_vec(s.get("meas"), 6)
+        mv7 = uncap_probe._finite_vec(s.get("meas"), 7)
+        tv7 = uncap_probe._finite_vec(s.get("tau"), 7)
+        if (
+            (isinstance(s.get("tau"), list) and tv6 is None)
+            or (isinstance(s.get("cmd"), list) and cv6 is None)
+            or (isinstance(s.get("meas"), list) and mv6 is None)
+            or (isinstance(s.get("meas"), list) and len(s["meas"]) >= 7 and mv7 is None)
+            or (isinstance(s.get("tau"), list) and len(s["tau"]) >= 7 and tv7 is None)
+        ):
+            had_nonfinite = True
+        if tv6 is not None:
+            tw_tq6.append(abs(float(tv6[5])))
+        if cv6 is not None and mv6 is not None:
+            j6_ferr.append(abs(float(mv6[5]) - float(cv6[5])))
+        if mv7 is not None:
+            j7_meas.append(float(mv7[6]))
+        if tv7 is not None:
+            j7_tq.append(max(0.0, -float(tv7[6])))
 
-    if not tw_s or not tw_tq6 or not j6_ferr or not j7_meas or not j7_tq:
+    if had_nonfinite or not tw_s or not tw_tq6 or not j6_ferr or not j7_meas or not j7_tq:
         return {
             "probe_kind": "twist_resistance",
-            "verdict": "inconclusive_missing_samples",
-            "reason": f"missing twist telemetry (samples={len(tw_s)}, tq6={len(tw_tq6)}, j6_ferr={len(j6_ferr)})",
+            "verdict": "inconclusive_nonfinite_telemetry" if had_nonfinite else "inconclusive_missing_samples",
+            "reason": (
+                "non-finite values in twist telemetry"
+                if had_nonfinite
+                else f"missing twist telemetry (samples={len(tw_s)}, tq6={len(tw_tq6)}, j6_ferr={len(j6_ferr)})"
+            ),
             "windows": windows,
         }
 
@@ -432,11 +489,7 @@ def evaluate_twist_resistance(
     free_spin = tq6_mean <= thresh.twist_free_spin_nm
 
     t0, t1 = windows["twist"]
-    had_slip = any(
-        t0 <= float(ev.get("t", -1.0)) <= t1
-        for ev in ((telemetry or {}).get("grasp_slips") or [])
-        if isinstance(ev, dict)
-    )
+    had_slip = _had_slip_in_window(telemetry, t0, t1)
     jaw_held = (
         med_j7_meas >= thresh.grasp_hold_min_jaw_rad
         and med_j7_tq >= thresh.grasp_hold_min_torque_nm
@@ -497,17 +550,22 @@ def evaluate_press_contact(
     active_s = desc_s + hold_s
     lift_joints = (1, 2, 3, 4)
     base_tau, base_ferr = _compute_baseline(wps, pre_s, lift_joints)
-    desc_tau, desc_ferr = _delta_series(wps, desc_s, lift_joints, base_tau, base_ferr)
-    hold_tau, hold_ferr = _delta_series(wps, hold_s, lift_joints, base_tau, base_ferr)
+    desc_tau, desc_ferr, nf_desc = _delta_series(wps, desc_s, lift_joints, base_tau, base_ferr)
+    hold_tau, hold_ferr, nf_hold = _delta_series(wps, hold_s, lift_joints, base_tau, base_ferr)
+    had_nonfinite = nf_desc or nf_hold
     all_tau = desc_tau + hold_tau
     all_ferr = desc_ferr + hold_ferr
 
-    if not active_s or not all_tau or not all_ferr:
+    if had_nonfinite or not active_s or not all_tau or not all_ferr:
         return {
             "probe_kind": "press_contact",
             "contact_detected": False,
-            "verdict": "inconclusive_missing_samples",
-            "reason": f"missing press telemetry (active_samples={len(active_s)}, tau={len(all_tau)})",
+            "verdict": "inconclusive_nonfinite_telemetry" if had_nonfinite else "inconclusive_missing_samples",
+            "reason": (
+                "non-finite values in press telemetry"
+                if had_nonfinite
+                else f"missing press telemetry (active_samples={len(active_s)}, tau={len(all_tau)})"
+            ),
             "windows": windows,
         }
 
@@ -568,13 +626,17 @@ def evaluate_slide_friction(
     slide_s = _window_samples(samples, windows["slide"])
     arm_joints = (0, 1, 2, 3, 4)
     base_tau, base_ferr = _compute_baseline(wps, pre_s, arm_joints)
-    tau_d, ferr_d = _delta_series(wps, slide_s, arm_joints, base_tau, base_ferr)
+    tau_d, ferr_d, had_nonfinite = _delta_series(wps, slide_s, arm_joints, base_tau, base_ferr)
 
-    if not slide_s or not tau_d or not ferr_d:
+    if had_nonfinite or not slide_s or not tau_d or not ferr_d:
         return {
             "probe_kind": "slide_friction",
-            "verdict": "inconclusive_missing_samples",
-            "reason": f"missing slide telemetry (samples={len(slide_s)}, tau={len(tau_d)})",
+            "verdict": "inconclusive_nonfinite_telemetry" if had_nonfinite else "inconclusive_missing_samples",
+            "reason": (
+                "non-finite values in slide telemetry"
+                if had_nonfinite
+                else f"missing slide telemetry (samples={len(slide_s)}, tau={len(tau_d)})"
+            ),
             "windows": windows,
         }
 
@@ -631,16 +693,31 @@ def evaluate_grasp_lift(
     hold_s = _window_samples(samples, windows["lift_hold"]) or lift_s
     lift_joints = (1, 2, 3, 4)
     base_tau, base_ferr = _compute_baseline(wps, pre_s, lift_joints)
-    tau_d, ferr_d = _delta_series(wps, lift_s, lift_joints, base_tau, base_ferr)
+    tau_d, ferr_d, had_nonfinite = _delta_series(wps, lift_s, lift_joints, base_tau, base_ferr)
 
-    j7_meas = [float(s["meas"][6]) for s in hold_s if isinstance(s.get("meas"), list) and len(s["meas"]) >= 7]
-    j7_tq = [max(0.0, -float(s["tau"][6])) for s in hold_s if isinstance(s.get("tau"), list) and len(s["tau"]) >= 7]
-    if not lift_s or not tau_d or not ferr_d or not j7_meas or not j7_tq:
+    j7_meas = []
+    j7_tq = []
+    for s in hold_s:
+        mv7 = uncap_probe._finite_vec(s.get("meas"), 7)
+        tv7 = uncap_probe._finite_vec(s.get("tau"), 7)
+        if (isinstance(s.get("meas"), list) and len(s["meas"]) >= 7 and mv7 is None) or (
+            isinstance(s.get("tau"), list) and len(s["tau"]) >= 7 and tv7 is None
+        ):
+            had_nonfinite = True
+        if mv7 is not None:
+            j7_meas.append(float(mv7[6]))
+        if tv7 is not None:
+            j7_tq.append(max(0.0, -float(tv7[6])))
+    if had_nonfinite or not lift_s or not tau_d or not ferr_d or not j7_meas or not j7_tq:
         return {
             "probe_kind": "grasp_lift",
             "object_held_in_lift": False,
-            "verdict": "inconclusive_missing_samples",
-            "reason": f"missing grasp-lift telemetry (lift_samples={len(lift_s)}, tau={len(tau_d)})",
+            "verdict": "inconclusive_nonfinite_telemetry" if had_nonfinite else "inconclusive_missing_samples",
+            "reason": (
+                "non-finite values in grasp-lift telemetry"
+                if had_nonfinite
+                else f"missing grasp-lift telemetry (lift_samples={len(lift_s)}, tau={len(tau_d)})"
+            ),
             "windows": windows,
         }
 
@@ -649,11 +726,7 @@ def evaluate_grasp_lift(
     med_j7_meas = round(float(np.median(j7_meas)), 3)
     med_j7_tq = round(float(np.median(j7_tq)), 3)
     t0, t1 = windows["lift"]
-    had_slip = any(
-        t0 <= float(ev.get("t", -1.0)) <= t1
-        for ev in ((telemetry or {}).get("grasp_slips") or [])
-        if isinstance(ev, dict)
-    )
+    had_slip = _had_slip_in_window(telemetry, t0, t1)
     held = (
         med_j7_meas >= thresh.grasp_hold_min_jaw_rad
         and med_j7_tq >= thresh.grasp_hold_min_torque_nm

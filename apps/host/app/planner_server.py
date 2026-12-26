@@ -350,11 +350,11 @@ def edge_request(method, path, body=None, timeout=30, arm=None):
         raise GatewayError("cannot reach the edge at %s: %s" % (EDGE_URL, error), 502) from error
 
 
-def dump_pose(arm=None):
+def dump_pose(arm=None, timeout=20):
     if arm and arm != "b601":
-        status, payload = edge_request("GET", "/pose", timeout=20, arm=arm)
+        status, payload = edge_request("GET", "/pose", timeout=timeout, arm=arm)
     else:
-        status, payload = edge_request("GET", "/pose", timeout=20)
+        status, payload = edge_request("GET", "/pose", timeout=timeout)
     if status != 200:
         raise GatewayError(payload.get("error", "the edge refused the pose dump"), 502)
     if "ids" not in payload or "q" not in payload:
@@ -475,10 +475,9 @@ def request_tip_offset(body):
     value = body.get("tip_offset_m")
     if value is None:
         raise GatewayError("'tip_offset_m' is required (the flange-to-tip offset)")
-    try:
-        offset = float(value)
-    except (TypeError, ValueError) as error:
-        raise GatewayError("'tip_offset_m' must be a number in metres") from error
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise GatewayError("'tip_offset_m' must be a number in metres")
+    offset = float(value)
     if not math.isfinite(offset) or offset < 0:
         raise GatewayError("'tip_offset_m' must be finite and >= 0")
     return offset
@@ -506,6 +505,8 @@ def request_options(body):
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise GatewayError("option %r must be a number" % name)
             value = float(value)
+            if not math.isfinite(value):
+                raise GatewayError("option %r must be finite" % name)
         elif isinstance(default, str):
             if not isinstance(value, str):
                 raise GatewayError("option %r must be a string" % name)
@@ -518,6 +519,8 @@ def request_options(body):
                                       or not isinstance(value, (int, float))):
                 raise GatewayError("option %r must be a number or null" % name)
             value = None if value is None else float(value)
+            if value is not None and not math.isfinite(value):
+                raise GatewayError("option %r must be finite" % name)
         setattr(options, name, value)
     options.hover = True
     options.hover_m = 0.0
@@ -834,6 +837,7 @@ def plan_targets(body):
             inter_arm = _check_partner_static_clearance(
                 body, "b601", _load_plan_payload(plan_id)
             )
+            _remember_plan_partner(plan_id, body["partner_static_q"].get("arm"))
         summary = res["summary"]
         summary["compute_s"] = round(time.time() - started, 2)
         if any(
@@ -873,6 +877,8 @@ def plan_targets(body):
 
     inter_arm = _check_partner_static_clearance(body, "b601", payload)
     plan_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
+    if inter_arm is not None and isinstance(body.get("partner_static_q"), dict):
+        _remember_plan_partner(plan_id, body["partner_static_q"].get("arm"))
     raw = json.dumps(payload, separators=(",", ":"))
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     path = OUT_DIR / ("%s.json" % plan_id)
@@ -1269,10 +1275,12 @@ def summarize_grasp_telemetry(telemetry) -> dict | None:
             latched_reason = str(r)
         if r == "slip_escalate":
             slip_escalations += 1
-        if c.get("stiffness_nm_per_rad") is not None:
-            stiffness = round(float(c["stiffness_nm_per_rad"]), 2)
-        if c.get("deformation_rad") is not None:
-            d = float(c["deformation_rad"])
+        raw_k = c.get("stiffness_nm_per_rad")
+        if not isinstance(raw_k, bool) and isinstance(raw_k, (int, float)) and math.isfinite(float(raw_k)):
+            stiffness = round(float(raw_k), 2)
+        raw_d = c.get("deformation_rad")
+        if not isinstance(raw_d, bool) and isinstance(raw_d, (int, float)) and math.isfinite(float(raw_d)):
+            d = float(raw_d)
             max_deform = round(d if max_deform is None else max(max_deform, d), 4)
 
     peak_j7 = 0.0
@@ -1281,9 +1289,13 @@ def summarize_grasp_telemetry(telemetry) -> dict | None:
         tau = s.get("tau")
         if isinstance(tau, list):
             if len(tau) >= 6:
-                peak_tq6 = max(peak_tq6, abs(float(tau[5])))
+                v5 = tau[5]
+                if not isinstance(v5, bool) and isinstance(v5, (int, float)) and math.isfinite(float(v5)):
+                    peak_tq6 = max(peak_tq6, abs(float(v5)))
             if len(tau) >= 7:
-                peak_j7 = max(peak_j7, max(0.0, -float(tau[6])))
+                v6 = tau[6]
+                if not isinstance(v6, bool) and isinstance(v6, (int, float)) and math.isfinite(float(v6)):
+                    peak_j7 = max(peak_j7, max(0.0, -float(v6)))
 
     if latched_reason == "deformation_cap" or (stiffness is not None and stiffness < 12.0):
         suggested_profile = "gentle"
@@ -1350,6 +1362,24 @@ def _b601_play_query(body) -> str:
     return urllib.parse.urlencode(params)
 
 
+_PLAN_PARTNER_LOCK = threading.Lock()
+_PLAN_PARTNER_ARM: dict[str, str] = {}
+
+
+def _remember_plan_partner(plan_id: str, arm_name) -> None:
+    if not plan_id or not arm_name:
+        return
+    with _PLAN_PARTNER_LOCK:
+        _PLAN_PARTNER_ARM[str(plan_id)] = str(arm_name).strip().lower()
+        while len(_PLAN_PARTNER_ARM) > 256:
+            _PLAN_PARTNER_ARM.pop(next(iter(_PLAN_PARTNER_ARM)))
+
+
+def _get_plan_partner(plan_id: str) -> str | None:
+    with _PLAN_PARTNER_LOCK:
+        return _PLAN_PARTNER_ARM.get(str(plan_id))
+
+
 def execute_one(body):
     shadow = bool(body.get("shadow")) or SHADOW
     if not shadow and not EXECUTE:
@@ -1381,6 +1411,7 @@ def execute_one(body):
     probe_plan = None
     so101_baseline_loads = None
     so101_probe_samples: list[dict] = []
+    so101_samples_lock = threading.Lock()
     poll_stop = threading.Event()
     poll_thread = None
     if spec.kind == "so101":
@@ -1394,19 +1425,39 @@ def execute_one(body):
     else:
         query = _b601_play_query(body)
         probe_plan = probe_telemetry.detect_probe_plan(trajectory)
-        if probe_plan is not None and probe_plan.get("monitor_partner") and body.get("monitor_partner", True) is not False:
+        raw_mon = body.get("monitor_partner")
+        has_partner_plan = _get_plan_partner(plan_id) == "so101"
+        should_poll_partner = (
+            probe_plan is not None
+            and probe_plan.get("monitor_partner")
+            and raw_mon is not False
+            and (
+                raw_mon is True
+                or has_partner_plan
+                or probe_plan.get("probe_kind") == "twist_detachment"
+            )
+        )
+        if should_poll_partner:
             reg = get_arm_registry()
             if "so101" in reg:
                 try:
-                    partner_pose = dump_pose(arm="so101")
+                    partner_pose = dump_pose(arm="so101", timeout=1.0)
                     if isinstance(partner_pose.get("load_pct"), list):
-                        so101_baseline_loads = [float(v) for v in partner_pose["load_pct"]]
+                        loads = [float(v) for v in partner_pose["load_pct"]]
+                        if all(math.isfinite(v) for v in loads):
+                            so101_baseline_loads = loads
                 except Exception as exc:  # noqa: BLE001 - best-effort load sampling; collision already checked at /plan
                     logging.debug("execute_one: could not read SO-101 baseline loads for probe: %s", exc)
                 if so101_baseline_loads is not None:
                     poll_thread = threading.Thread(
                         target=uncap_probe.poll_partner_loads,
-                        args=(lambda: dump_pose(arm="so101"), poll_stop, time.monotonic(), so101_probe_samples),
+                        args=(
+                            lambda: dump_pose(arm="so101", timeout=1.0),
+                            poll_stop,
+                            time.monotonic(),
+                            so101_probe_samples,
+                        ),
+                        kwargs={"lock": so101_samples_lock},
                         daemon=True,
                     )
                     poll_thread.start()
@@ -1455,12 +1506,14 @@ def execute_one(body):
                 thresh = uncap_probe.parse_thresholds(body.get("probe_thresholds"))
             except ValueError:
                 thresh = uncap_probe.ProbeThresholds()
+            with so101_samples_lock:
+                so101_snapshot = list(so101_probe_samples)
             pr = probe_telemetry.evaluate_trajectory_probe(
                 trajectory,
                 telemetry,
                 probe_plan=probe_plan,
                 so101_baseline_loads=so101_baseline_loads,
-                so101_probe_samples=so101_probe_samples,
+                so101_probe_samples=so101_snapshot,
                 uncap_thresholds=thresh,
             )
             if pr is not None:
