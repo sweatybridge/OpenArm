@@ -6,8 +6,9 @@ at-most-once play/record wrapper in ONE isolated process reachable via `df.http(
     GET  /health   Liveness + Postgres connectivity check
     POST /execute  {exec_id}   At-most-once motion claim, MediaMTX record + atomic segment ingest
     POST /extract  {exec_id}   Single-call SQL extraction_plan + bounded seek/decode of target_t
+                   {fragments, samples, windows}  Stateless decode + stillness extraction
     POST /detect   {exec_id}   Green-tip detection (oracle_vision.detect_tip / dry green_centroid)
-    POST /embed    {data_b64}  Optional isolated frame embedding (replaces standalone embed_service)
+    POST /embed    {data_b64|still_sha}  Isolated frame embedding
 """
 from __future__ import annotations
 
@@ -39,6 +40,7 @@ for _path in (str(HERE), str(APP)):
         sys.path.insert(0, _path)
 
 import embed as embed_mod  # noqa: E402
+import extract as extract_mod  # noqa: E402
 import media_safety  # noqa: E402
 import mediamtx  # noqa: E402
 import oracle_vision  # noqa: E402
@@ -79,6 +81,10 @@ class NotFoundError(Exception):
 
 class BadRequestError(Exception):
     """Domain 400 (malformed payload; never triggers durable retries)."""
+
+
+class ServiceUnavailableError(Exception):
+    """503 when a DB-backed route is called in stateless mode (no REBOT_PG_DSN)."""
 
 
 def _json(sql, args=()):
@@ -524,6 +530,99 @@ def decode_best_frame_for_window(fragments: list[dict], w0: float, w1: float,
     return (best[1], best[2]) if best is not None else None
 
 
+def _decode_window_frames(fragments: list[dict], w0: float, w1: float) -> list[tuple[float, np.ndarray]]:
+    """Decode fragments covering [w0, w1], keeping only in-window frames (stateless mode)."""
+    frames: list[tuple[float, np.ndarray]] = []
+    for frag in fragments:
+        path = None
+        cap = None
+        try:
+            fd, path = tempfile.mkstemp(suffix=".mp4")
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(frag["data"])
+            cap = cv2.VideoCapture(path)
+            if not cap.isOpened():
+                raise ValueError("cannot open fragment seq=%s" % frag.get("seq"))
+            cap_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            cap_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            if cap_w > 0 and cap_h > 0:
+                media_safety.validate_frame_dimensions(cap_w, cap_h)
+            fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
+            t0 = float(frag["t_start"])
+            idx = 0
+            while True:
+                pos_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                if idx == 0 and frame is not None:
+                    media_safety.validate_frame_dimensions(int(frame.shape[1]), int(frame.shape[0]))
+                t = t0 + _frame_time(pos_ms, idx, fps)
+                if w0 - extract_mod._EDGE_TOL <= t <= w1 + extract_mod._EDGE_TOL:
+                    frames.append((t, frame))
+                idx += 1
+                if t > w1 + extract_mod._EDGE_TOL:
+                    break
+        finally:
+            if cap is not None:
+                cap.release()
+            if path and os.path.exists(path):
+                os.unlink(path)
+    frames.sort(key=lambda tf: tf[0])
+    return frames
+
+
+def extract_stateless(req: dict) -> dict:
+    """Stateless hold-frame extraction (no Postgres needed): decode per window, pick stillest frame."""
+    try:
+        fragments = req["fragments"]
+        samples = req["samples"]
+        windows = req["windows"]
+        t_offset = float(req.get("t_offset", 0.0))
+        quality = max(1, min(100, int(req.get("jpeg_quality", 92))))
+        by_seq = {}
+        for frag in fragments:
+            by_seq[frag["seq"]] = {
+                "seq": frag["seq"],
+                "t_start": float(frag["t_start"]),
+                "t_end": float(frag["t_end"]),
+                "data": base64.b64decode(frag["data_b64"], validate=True),
+            }
+    except (KeyError, TypeError, ValueError, binascii.Error) as exc:
+        raise BadRequestError("expected JSON {fragments, samples, windows}: %s" % exc) from exc
+
+    plan = extract_mod.plan_extraction(windows, list(by_seq.values()), t_offset)
+    holds, missed = [], []
+    for window, entry in zip(windows, plan):
+        frags = [by_seq[s] for s in entry["fragments"] if s in by_seq]
+        if not frags:
+            missed.append(window.get("index"))
+            continue
+        frames = _decode_window_frames(frags, entry["w0"], entry["w1"])
+        choice = extract_mod.select_hold_frame([t for t, _ in frames], samples, window, t_offset)
+        if choice is None or not frames:
+            missed.append(window.get("index"))
+            continue
+        best_t = choice["t"]
+        _, frame = min(frames, key=lambda tf: abs(tf[0] - best_t))
+        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+        if not ok:
+            missed.append(window.get("index"))
+            continue
+        h, w = frame.shape[:2]
+        media_safety.validate_frame_dimensions(int(w), int(h))
+        holds.append({
+            "index": window.get("index"),
+            "t": best_t,
+            "score": choice["score"],
+            "frame_b64": base64.b64encode(buf.tobytes()).decode("ascii"),
+            "width": w,
+            "height": h,
+            "black_frame": bool(media_safety.is_black_frame(frame)),
+        })
+    return {"holds": holds, "missed": missed}
+
+
 def extract(exec_id: str) -> dict:
     """Item 2: 1 DB fetch (`extraction_plan` + needed fragments) + bounded single-frame decode."""
     try:
@@ -775,7 +874,7 @@ def embed_frame(body: dict) -> dict:
     still_sha = body.get("still_sha")
     if isinstance(still_sha, str) and still_sha:
         if STORE is None:
-            raise BadRequestError("still_sha requires REBOT_PG_DSN")
+            raise ServiceUnavailableError("still_sha requires REBOT_PG_DSN")
         try:
             raw = STORE.get_blob(still_sha)
         except KeyError as exc:
@@ -862,6 +961,11 @@ def make_handler():
                 if self.path == "/embed":
                     self._send(200, embed_frame(body))
                     return
+                if self.path == "/extract" and "fragments" in body:
+                    self._send(200, extract_stateless(body))
+                    return
+                if STORE is None:
+                    raise ServiceUnavailableError("REBOT_PG_DSN is required for %s" % self.path)
                 exec_id = body.get("exec_id")
                 if not isinstance(exec_id, str) or not exec_id:
                     raise BadRequestError("exec_id is required")
@@ -877,6 +981,8 @@ def make_handler():
                 self._send(400, {"error": str(exc)})
             except NotFoundError as exc:
                 self._send(404, {"error": str(exc)})
+            except ServiceUnavailableError as exc:
+                self._send(503, {"error": str(exc)})
             except Exception as exc:  # 5xx -> durable retry/dead-letter
                 self._send(500, {"error": "%s: %s" % (type(exc).__name__, exc)})
 
@@ -896,8 +1002,6 @@ def main():
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8766)
     args = ap.parse_args()
-    if STORE is None:
-        raise SystemExit("REBOT_PG_DSN is required")
     srv = _ActivityServer((args.host, args.port), make_handler())
 
     def _shutdown(_sig, _frame):
@@ -905,13 +1009,14 @@ def main():
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
-    print("workflow activity on %s:%d (dry=%s execute=%s)" %
-          (args.host, args.port, DRY, EXECUTE), flush=True)
+    print("workflow activity on %s:%d (dsn=%s dry=%s execute=%s)" %
+          (args.host, args.port, bool(STORE), DRY, EXECUTE), flush=True)
     try:
         srv.serve_forever()
     finally:
         srv.server_close()
-        STORE.close()
+        if STORE is not None:
+            STORE.close()
 
 
 if __name__ == "__main__":

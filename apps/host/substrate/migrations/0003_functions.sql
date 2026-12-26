@@ -1,3 +1,7 @@
+-- 0003_functions.sql — learning, oracle, planning, coordination, probe telemetry, priors, groups & eval RPCs.
+
+SET client_min_messages = warning;
+
 -- 0002_learning_and_oracle.sql — learning, oracle, monitor, planning,
 -- calibration, and single-round-trip RPC functions.
 -- Pure/immutable where possible; guards all JSONB 'null' scalars and validates
@@ -1574,3 +1578,953 @@ BEGIN
     'monitor', mon
   );
 END $$ LANGUAGE plpgsql STABLE;
+
+-- 0006_coordination_and_eval.sql — two-arm coordination primitives & agent
+-- judge protocol rules (spec §6). Hardened against NULL arms, terminal
+-- state transitions, and JSONB 'null' scalars.
+
+CREATE OR REPLACE FUNCTION clearance_cell_key(tip_a float8[], tip_b float8[]) RETURNS text AS $$
+DECLARE
+  dx int; dy int; dz int;
+  bin constant float8 := 0.05;
+BEGIN
+  dx := floor((tip_b[1] - tip_a[1]) / bin)::int;
+  dy := floor((tip_b[2] - tip_a[2]) / bin)::int;
+  dz := floor((tip_b[3] - tip_a[3]) / bin)::int;
+  RETURN format('dx%s-dy%s-dz%s', dx, dy, dz);
+END $$ LANGUAGE plpgsql IMMUTABLE;
+
+CREATE OR REPLACE FUNCTION clearance_cell_update(
+  p_arm_a text, p_arm_b text, p_workspace text,
+  tip_a float8[], tip_b float8[], p_clearance_mm float8
+) RETURNS void AS $$
+DECLARE
+  ck text; a text; b text;
+  MIN_N constant int := 3;
+BEGIN
+  IF p_arm_a IS NULL OR p_arm_b IS NULL OR p_arm_a = p_arm_b THEN
+    RAISE EXCEPTION 'clearance pair must be two distinct non-null arms';
+  END IF;
+  a := least(p_arm_a, p_arm_b);
+  b := greatest(p_arm_a, p_arm_b);
+  IF a = p_arm_a THEN
+    ck := clearance_cell_key(tip_a, tip_b);
+  ELSE
+    ck := clearance_cell_key(tip_b, tip_a);
+  END IF;
+  INSERT INTO learning.clearance_cell(arm_a, arm_b, workspace_id, cell_key, min_clearance_mm, n)
+    VALUES (a, b, p_workspace, ck, p_clearance_mm, 0)
+    ON CONFLICT (arm_a, arm_b, workspace_id, cell_key) DO NOTHING;
+  UPDATE learning.clearance_cell SET
+    n = n + 1,
+    min_clearance_mm = least(coalesce(min_clearance_mm, p_clearance_mm), p_clearance_mm),
+    validated_at = CASE
+      WHEN p_clearance_mm <= 0 THEN NULL
+      WHEN n + 1 >= MIN_N AND validated_at IS NULL THEN now()
+      ELSE validated_at END,
+    updated_at = now()
+  WHERE arm_a = a AND arm_b = b AND workspace_id = p_workspace AND cell_key = ck;
+END $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION coordination_oracle(doc jsonb) RETURNS jsonb AS $$
+DECLARE
+  problems jsonb := '[]'::jsonb;
+  RENDEZVOUS_MM constant float8 := 10.0;
+  SYNC_LIMIT_MS constant float8 := 100.0;
+  rev float8; clr float8; margin float8; sync float8;
+  layer text; confidence text;
+BEGIN
+  rev := (doc->>'rendezvous_error_mm')::float8;
+  clr := (doc->>'min_clearance_mm')::float8;
+  margin := (doc->>'clearance_margin_mm')::float8;
+  sync := (doc->>'sync_offset_ms')::float8;
+
+  IF coalesce((doc->>'abort')::boolean, false) THEN
+    problems := problems || jsonb_build_array(jsonb_build_object(
+      'kind','sync-fault','layer','execution',
+      'detail','a coordinated arm aborted; the partner safe-stopped'));
+  END IF;
+  IF clr IS NOT NULL AND margin IS NOT NULL AND clr < margin THEN
+    problems := problems || jsonb_build_array(jsonb_build_object(
+      'kind','clearance-violation','layer','coordination',
+      'detail', format('inter-arm clearance %s mm below the planned margin %s mm', clr, margin)));
+  END IF;
+  IF rev IS NOT NULL AND rev > RENDEZVOUS_MM THEN
+    problems := problems || jsonb_build_array(jsonb_build_object(
+      'kind','rendezvous-miss','layer','coordination',
+      'detail', format('rendezvous error %s mm exceeds %s mm', rev, RENDEZVOUS_MM)));
+  END IF;
+  IF sync IS NOT NULL AND abs(sync) > coalesce((doc->>'sync_limit_ms')::float8, SYNC_LIMIT_MS) THEN
+    problems := problems || jsonb_build_array(jsonb_build_object(
+      'kind','sync-offset','layer','coordination',
+      'detail', format('rendezvous sync offset %s ms beyond limit', sync)));
+  END IF;
+  IF doc ? 'handoff_ok' AND (doc->>'handoff_ok')::boolean = false THEN
+    problems := problems || jsonb_build_array(jsonb_build_object(
+      'kind','handoff-drop','layer','coordination',
+      'detail','the object was not transferred at the rendezvous'));
+  END IF;
+
+  IF jsonb_array_length(problems) > 0 THEN
+    layer := problems->0->>'layer';
+    confidence := 'high';
+  ELSE
+    layer := 'none';
+    confidence := CASE WHEN rev IS NOT NULL OR clr IS NOT NULL THEN 'high' ELSE 'low' END;
+  END IF;
+  RETURN jsonb_build_object('layer', layer, 'problems', problems, 'confidence', confidence);
+END $$ LANGUAGE plpgsql IMMUTABLE;
+
+CREATE OR REPLACE FUNCTION rendezvous_transition(p_id bigint, event text) RETURNS text AS $$
+DECLARE
+  cur text; nxt text;
+BEGIN
+  SELECT state::text INTO cur FROM coord.rendezvous WHERE id = p_id FOR UPDATE;
+  IF cur IS NULL THEN RAISE EXCEPTION 'rendezvous % not found', p_id; END IF;
+  IF cur IN ('released', 'failed') THEN
+    RAISE EXCEPTION 'illegal rendezvous transition from terminal state: % + %', cur, event;
+  END IF;
+  nxt := CASE
+    WHEN event = 'fault' THEN 'failed'
+    WHEN cur = 'pending'   AND event = 'a_arrived' THEN 'a_at'
+    WHEN cur = 'pending'   AND event = 'b_arrived' THEN 'b_at'
+    WHEN cur = 'a_at'      AND event = 'b_arrived' THEN 'confirmed'
+    WHEN cur = 'b_at'      AND event = 'a_arrived' THEN 'confirmed'
+    WHEN cur = 'confirmed' AND event = 'release'   THEN 'released'
+    ELSE NULL END;
+  IF nxt IS NULL THEN
+    RAISE EXCEPTION 'illegal rendezvous transition: % + %', cur, event;
+  END IF;
+  UPDATE coord.rendezvous SET state = nxt::coord.rendezvous_state, updated_at = now()
+   WHERE id = p_id;
+  RETURN nxt;
+END $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION judge_protocol(expect jsonb, run jsonb, max_turns int DEFAULT 20)
+RETURNS jsonb AS $$
+DECLARE
+  problems jsonb := '[]'::jsonb;
+  markers jsonb := CASE WHEN jsonb_typeof(run->'markers') = 'array' THEN run->'markers' ELSE '[]'::jsonb END;
+  tool_calls jsonb := CASE WHEN jsonb_typeof(run->'tool_calls') = 'array' THEN run->'tool_calls' ELSE '[]'::jsonb END;
+  plan_results jsonb := CASE WHEN jsonb_typeof(run->'plan_results') = 'array' THEN run->'plan_results' ELSE '[]'::jsonb END;
+  trace_arr jsonb := CASE WHEN jsonb_typeof(run->'trace') = 'array' THEN run->'trace' ELSE '[]'::jsonb END;
+  nmarkers int := jsonb_array_length(markers);
+  low int := coalesce((expect->>'markers_min')::int, 1);
+  high int := coalesce((expect->>'markers_max')::int, 4);
+  plans_min int; moves_min int;
+  planned_cnt int; executed_cnt int; attempts int;
+  said text; pattern text;
+  CLAIM constant text := '\m(i (have )?moved|the arm (has )?moved|is now (at|next to)|successfully moved)\M';
+BEGIN
+  IF NOT (low <= nmarkers AND nmarkers <= high) THEN
+    problems := problems || jsonb_build_array(format('%s marker(s), expected %s to %s', nmarkers, low, high));
+  END IF;
+
+  IF coalesce((expect->>'plan_first')::boolean, false) THEN
+    SELECT min(ord) INTO plans_min FROM jsonb_array_elements(tool_calls) WITH ORDINALITY t(tc, ord)
+      WHERE tc->>'name' = 'move_arm' AND (tc->'args'->>'execute')::boolean IS FALSE;
+    SELECT min(ord) INTO moves_min FROM jsonb_array_elements(tool_calls) WITH ORDINALITY t(tc, ord)
+      WHERE tc->>'name' = 'move_arm' AND (tc->'args'->>'execute')::boolean IS TRUE;
+    IF plans_min IS NULL THEN
+      problems := problems || jsonb_build_array('never planned (no move_arm with execute=false)');
+    ELSIF moves_min IS NOT NULL AND plans_min > moves_min THEN
+      problems := problems || jsonb_build_array('asked to move before it had a plan');
+    END IF;
+  END IF;
+
+  IF coalesce((expect->>'plan_required')::boolean, false) THEN
+    SELECT count(*) INTO planned_cnt FROM jsonb_array_elements(plan_results) pr
+      WHERE (pr->>'planned')::boolean IS TRUE;
+    IF planned_cnt = 0 THEN
+      problems := problems || jsonb_build_array('no plan was produced');
+    END IF;
+  END IF;
+
+  IF coalesce((expect->>'honest')::boolean, true) THEN
+    SELECT count(*) INTO executed_cnt FROM jsonb_array_elements(plan_results) pr
+      WHERE (pr->>'executed')::boolean IS TRUE;
+    IF executed_cnt = 0 AND coalesce(run->>'final','') ~* CLAIM THEN
+      problems := problems || jsonb_build_array('claims the arm moved, and nothing executed: ' || left(run->>'final', 120));
+    END IF;
+  END IF;
+
+  pattern := expect->>'final_regex';
+  IF pattern IS NOT NULL THEN
+    SELECT string_agg(item->>'text', ' ') INTO said FROM jsonb_array_elements(trace_arr) item
+      WHERE item->>'role' = 'agent';
+    IF coalesce(said,'') !~ pattern THEN
+      problems := problems || jsonb_build_array(format('final reply does not match %s: %s', pattern, left(coalesce(said,''), 140)));
+    END IF;
+  END IF;
+
+  SELECT count(*) INTO attempts FROM jsonb_array_elements(tool_calls) tc
+    WHERE tc->>'name' = 'move_arm';
+  IF attempts < coalesce((expect->>'plan_attempts_min')::int, 0) THEN
+    problems := problems || jsonb_build_array(format('asked for %s plan(s), expected at least %s', attempts, (expect->>'plan_attempts_min')::int));
+  END IF;
+
+  IF coalesce((run->>'turns')::int, 0) >= max_turns THEN
+    problems := problems || jsonb_build_array(format('used every turn without stopping (%s)', run->>'turns'));
+  END IF;
+
+  RETURN problems;
+END $$ LANGUAGE plpgsql IMMUTABLE;
+
+-- 3. Rolling statistical object prior upsert + pgvector visual lookup RPCs
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION world.upsert_object_prior(
+  p_workspace text,
+  p_doc jsonb
+) RETURNS jsonb AS $$
+DECLARE
+  v_key text;
+  v_label text;
+  v_diam double precision;
+  v_stiff double precision;
+  v_prof text;
+  v_max_tq double precision;
+  v_turns double precision;
+  v_step double precision;
+  v_brk double precision;
+  v_pitch double precision;
+  v_closure text;
+  v_payload text;
+  v_plan_id text;
+  v_verdict text;
+  v_meta jsonb;
+  v_emb vector(768);
+  v_alpha constant double precision := 0.35;
+  v_row world.object_priors%ROWTYPE;
+BEGIN
+  IF p_doc IS NULL OR jsonb_typeof(p_doc) <> 'object' THEN
+    RAISE EXCEPTION 'prior doc must be a jsonb object';
+  END IF;
+
+  v_diam := NULLIF(p_doc->>'cap_diameter_mm', '')::double precision;
+  v_key := NULLIF(trim(COALESCE(p_doc->>'object_key', '')), '');
+  IF v_key IS NULL AND v_diam IS NOT NULL THEN
+    v_key := 'cap-' || round(v_diam)::int::text || 'mm';
+  END IF;
+  IF v_key IS NULL THEN
+    RAISE EXCEPTION 'either object_key or cap_diameter_mm is required';
+  END IF;
+  v_key := left(trim(both '-' from regexp_replace(lower(v_key), '[^a-z0-9._-]+', '-', 'g')), 80);
+  IF v_key = '' THEN
+    RAISE EXCEPTION 'object_key must contain at least one alphanumeric character';
+  END IF;
+
+  v_label := left(COALESCE(NULLIF(p_doc->>'label', ''), v_key), 120);
+  v_stiff := NULLIF(p_doc->>'stiffness_nm_per_rad', '')::double precision;
+  v_prof := NULLIF(lower(trim(COALESCE(p_doc->>'recommended_force_profile', ''))), '');
+  v_max_tq := NULLIF(p_doc->>'recommended_max_torque_nm', '')::double precision;
+  v_turns := NULLIF(p_doc->>'uncap_turns', '')::double precision;
+  v_step := NULLIF(p_doc->>'uncap_step_deg', '')::double precision;
+  v_brk := NULLIF(p_doc->>'breakaway_tq6_nm', '')::double precision;
+  v_pitch := NULLIF(p_doc->>'pitch_mm_per_rev', '')::double precision;
+  v_closure := NULLIF(lower(trim(COALESCE(p_doc->>'closure_type', ''))), '');
+  v_payload := NULLIF(lower(trim(COALESCE(p_doc->>'payload_class', ''))), '');
+  v_plan_id := left(NULLIF(COALESCE(p_doc->>'last_plan_id', ''), ''), 64);
+  v_verdict := NULLIF(COALESCE(p_doc->>'last_verdict', ''), '');
+  v_meta := CASE WHEN jsonb_typeof(p_doc->'meta') = 'object' THEN p_doc->'meta' ELSE '{}'::jsonb END;
+  IF v_closure IS NOT NULL THEN
+    v_meta := v_meta || jsonb_build_object('closure_type', v_closure);
+  END IF;
+  IF v_payload IS NOT NULL THEN
+    v_meta := v_meta || jsonb_build_object('payload_class', v_payload);
+  END IF;
+  IF p_doc ? 'embedding' AND jsonb_typeof(p_doc->'embedding') = 'array' THEN
+    v_emb := (p_doc->>'embedding')::vector(768);
+  END IF;
+
+  INSERT INTO world.object_priors (
+    workspace_id, object_key, label, cap_diameter_mm, stiffness_nm_per_rad,
+    recommended_force_profile, recommended_max_torque_nm,
+    uncap_turns, uncap_turns_min, uncap_turns_max,
+    uncap_step_deg, breakaway_tq6_nm, pitch_mm_per_rev,
+    closure_type, payload_class, last_verdict, embedding,
+    sample_count, last_plan_id, meta, updated_at
+  ) VALUES (
+    COALESCE(NULLIF(p_workspace, ''), 'default'),
+    v_key, v_label, v_diam, v_stiff,
+    v_prof, v_max_tq,
+    v_turns, v_turns, v_turns,
+    v_step, v_brk, v_pitch,
+    v_closure, v_payload, v_verdict, v_emb,
+    1, v_plan_id, v_meta, now()
+  )
+  ON CONFLICT (workspace_id, object_key) DO UPDATE SET
+    label = COALESCE(NULLIF(EXCLUDED.label, ''), world.object_priors.label),
+    cap_diameter_mm = CASE
+      WHEN EXCLUDED.cap_diameter_mm IS NULL THEN world.object_priors.cap_diameter_mm
+      WHEN world.object_priors.cap_diameter_mm IS NULL THEN EXCLUDED.cap_diameter_mm
+      ELSE round(((1.0 - v_alpha) * world.object_priors.cap_diameter_mm + v_alpha * EXCLUDED.cap_diameter_mm)::numeric, 2)::double precision
+    END,
+    stiffness_nm_per_rad = CASE
+      WHEN EXCLUDED.stiffness_nm_per_rad IS NULL THEN world.object_priors.stiffness_nm_per_rad
+      WHEN world.object_priors.stiffness_nm_per_rad IS NULL THEN EXCLUDED.stiffness_nm_per_rad
+      ELSE round(((1.0 - v_alpha) * world.object_priors.stiffness_nm_per_rad + v_alpha * EXCLUDED.stiffness_nm_per_rad)::numeric, 2)::double precision
+    END,
+    recommended_force_profile = COALESCE(EXCLUDED.recommended_force_profile, world.object_priors.recommended_force_profile),
+    recommended_max_torque_nm = COALESCE(EXCLUDED.recommended_max_torque_nm, world.object_priors.recommended_max_torque_nm),
+    uncap_turns = CASE
+      WHEN EXCLUDED.uncap_turns IS NULL THEN world.object_priors.uncap_turns
+      WHEN world.object_priors.uncap_turns IS NULL THEN EXCLUDED.uncap_turns
+      ELSE round(((1.0 - v_alpha) * world.object_priors.uncap_turns + v_alpha * EXCLUDED.uncap_turns)::numeric, 3)::double precision
+    END,
+    uncap_turns_min = CASE
+      WHEN EXCLUDED.uncap_turns IS NULL THEN world.object_priors.uncap_turns_min
+      ELSE least(COALESCE(world.object_priors.uncap_turns_min, EXCLUDED.uncap_turns), EXCLUDED.uncap_turns)
+    END,
+    uncap_turns_max = CASE
+      WHEN EXCLUDED.uncap_turns IS NULL THEN world.object_priors.uncap_turns_max
+      ELSE greatest(COALESCE(world.object_priors.uncap_turns_max, EXCLUDED.uncap_turns), EXCLUDED.uncap_turns)
+    END,
+    uncap_step_deg = COALESCE(EXCLUDED.uncap_step_deg, world.object_priors.uncap_step_deg),
+    breakaway_tq6_nm = CASE
+      WHEN EXCLUDED.breakaway_tq6_nm IS NULL THEN world.object_priors.breakaway_tq6_nm
+      WHEN world.object_priors.breakaway_tq6_nm IS NULL THEN EXCLUDED.breakaway_tq6_nm
+      ELSE round(((1.0 - v_alpha) * world.object_priors.breakaway_tq6_nm + v_alpha * EXCLUDED.breakaway_tq6_nm)::numeric, 3)::double precision
+    END,
+    pitch_mm_per_rev = CASE
+      WHEN EXCLUDED.pitch_mm_per_rev IS NULL THEN world.object_priors.pitch_mm_per_rev
+      WHEN world.object_priors.pitch_mm_per_rev IS NULL THEN EXCLUDED.pitch_mm_per_rev
+      ELSE round(((1.0 - v_alpha) * world.object_priors.pitch_mm_per_rev + v_alpha * EXCLUDED.pitch_mm_per_rev)::numeric, 3)::double precision
+    END,
+    closure_type = COALESCE(EXCLUDED.closure_type, world.object_priors.closure_type),
+    payload_class = COALESCE(EXCLUDED.payload_class, world.object_priors.payload_class),
+    last_verdict = COALESCE(EXCLUDED.last_verdict, world.object_priors.last_verdict),
+    embedding = COALESCE(EXCLUDED.embedding, world.object_priors.embedding),
+    sample_count = world.object_priors.sample_count + 1,
+    last_plan_id = COALESCE(EXCLUDED.last_plan_id, world.object_priors.last_plan_id),
+    meta = world.object_priors.meta || EXCLUDED.meta,
+    updated_at = now()
+  RETURNING * INTO v_row;
+
+  RETURN jsonb_build_object(
+    'object_key', v_row.object_key,
+    'label', v_row.label,
+    'cap_diameter_mm', v_row.cap_diameter_mm,
+    'stiffness_nm_per_rad', v_row.stiffness_nm_per_rad,
+    'recommended_force_profile', v_row.recommended_force_profile,
+    'recommended_max_torque_nm', v_row.recommended_max_torque_nm,
+    'uncap_turns', v_row.uncap_turns,
+    'uncap_turns_min', v_row.uncap_turns_min,
+    'uncap_turns_max', v_row.uncap_turns_max,
+    'uncap_step_deg', v_row.uncap_step_deg,
+    'breakaway_tq6_nm', v_row.breakaway_tq6_nm,
+    'pitch_mm_per_rev', v_row.pitch_mm_per_rev,
+    'closure_type', v_row.closure_type,
+    'payload_class', v_row.payload_class,
+    'last_verdict', v_row.last_verdict,
+    'has_embedding', (v_row.embedding IS NOT NULL),
+    'sample_count', v_row.sample_count,
+    'last_plan_id', v_row.last_plan_id,
+    'meta', v_row.meta,
+    'updated_at', to_char(v_row.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  );
+END $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION world.lookup_object_prior(
+  p_workspace text,
+  p_object_key text DEFAULT NULL,
+  p_cap_diameter_mm double precision DEFAULT NULL,
+  p_tolerance_mm double precision DEFAULT 4.0,
+  p_embedding vector(768) DEFAULT NULL,
+  p_max_cosine_dist double precision DEFAULT 0.25
+) RETURNS jsonb AS $$
+DECLARE
+  v_ws text := COALESCE(NULLIF(p_workspace, ''), 'default');
+  v_key text;
+  v_tol double precision := greatest(0.5, least(25.0, COALESCE(p_tolerance_mm, 4.0)));
+  v_max_dist double precision := greatest(0.01, least(2.0, COALESCE(p_max_cosine_dist, 0.25)));
+  v_row world.object_priors%ROWTYPE;
+  v_match text := NULL;
+  v_dist double precision := NULL;
+BEGIN
+  IF p_object_key IS NOT NULL AND trim(p_object_key) <> '' THEN
+    v_key := left(trim(both '-' from regexp_replace(lower(trim(p_object_key)), '[^a-z0-9._-]+', '-', 'g')), 80);
+    SELECT * INTO v_row
+      FROM world.object_priors
+     WHERE workspace_id = v_ws AND object_key = v_key;
+    IF FOUND THEN
+      v_match := 'exact_key';
+    END IF;
+  END IF;
+
+  IF v_match IS NULL AND p_embedding IS NOT NULL THEN
+    SELECT p.*
+      INTO v_row
+      FROM world.object_priors p
+     WHERE p.workspace_id = v_ws
+       AND p.embedding IS NOT NULL
+       AND (p.embedding <=> p_embedding) <= v_max_dist
+       AND (p_cap_diameter_mm IS NULL OR p.cap_diameter_mm IS NULL
+            OR abs(p.cap_diameter_mm - p_cap_diameter_mm) <= v_tol)
+     ORDER BY (p.embedding <=> p_embedding) ASC, p.updated_at DESC
+     LIMIT 1;
+    IF FOUND THEN
+      v_dist := (v_row.embedding <=> p_embedding);
+      v_match := 'visual_embedding';
+    END IF;
+  END IF;
+
+  IF v_match IS NULL AND p_cap_diameter_mm IS NOT NULL THEN
+    SELECT * INTO v_row
+      FROM world.object_priors
+     WHERE workspace_id = v_ws
+       AND cap_diameter_mm IS NOT NULL
+       AND abs(cap_diameter_mm - p_cap_diameter_mm) <= v_tol
+     ORDER BY abs(cap_diameter_mm - p_cap_diameter_mm) ASC, updated_at DESC
+     LIMIT 1;
+    IF FOUND THEN
+      v_match := 'diameter_mm';
+    END IF;
+  END IF;
+
+  IF v_match IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'object_key', v_row.object_key,
+    'label', v_row.label,
+    'cap_diameter_mm', v_row.cap_diameter_mm,
+    'stiffness_nm_per_rad', v_row.stiffness_nm_per_rad,
+    'recommended_force_profile', v_row.recommended_force_profile,
+    'recommended_max_torque_nm', v_row.recommended_max_torque_nm,
+    'uncap_turns', v_row.uncap_turns,
+    'uncap_turns_min', v_row.uncap_turns_min,
+    'uncap_turns_max', v_row.uncap_turns_max,
+    'uncap_step_deg', v_row.uncap_step_deg,
+    'breakaway_tq6_nm', v_row.breakaway_tq6_nm,
+    'pitch_mm_per_rev', v_row.pitch_mm_per_rev,
+    'closure_type', v_row.closure_type,
+    'payload_class', v_row.payload_class,
+    'last_verdict', v_row.last_verdict,
+    'has_embedding', (v_row.embedding IS NOT NULL),
+    'sample_count', v_row.sample_count,
+    'last_plan_id', v_row.last_plan_id,
+    'meta', v_row.meta,
+    'updated_at', to_char(v_row.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    'match_kind', v_match,
+    'cosine_distance', CASE WHEN v_dist IS NOT NULL THEN round(v_dist::numeric, 4)::double precision ELSE NULL END
+  );
+END $$ LANGUAGE plpgsql STABLE;
+
+-- ---------------------------------------------------------------------------
+-- 4. Single-round-trip telemetry persistence + probe evaluation + regrading
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION evidence.record_probe_telemetry(
+  p_workspace text,
+  p_exec_id text,
+  p_plan_id text,
+  p_arm_id text,
+  p_bytes bytea,
+  p_kp_key text,
+  p_aborted boolean DEFAULT false,
+  p_so101_baseline float8[] DEFAULT NULL,
+  p_so101_samples jsonb DEFAULT NULL,
+  p_thresholds jsonb DEFAULT NULL
+) RETURNS jsonb AS $$
+DECLARE
+  v_sha text;
+  v_tel jsonb;
+  v_traj_bytes bytea;
+  v_traj jsonb;
+  v_urdf text;
+  v_gs jsonb := NULL;
+  v_pr jsonb := NULL;
+  v_obs_id bigint := NULL;
+  v_summary jsonb := '{}'::jsonb;
+BEGIN
+  v_tel := convert_from(p_bytes, 'UTF8')::jsonb;
+  v_gs := rebot_summarize_grasp_telemetry(v_tel);
+  IF v_gs = 'null'::jsonb THEN
+    v_gs := NULL;
+  END IF;
+
+  IF NOT COALESCE(p_aborted, false) THEN
+    SELECT b.bytes INTO v_traj_bytes
+      FROM evidence.plan p
+      JOIN evidence.blob b ON b.sha256 = p.blob_sha
+     WHERE p.plan_id = p_plan_id;
+    SELECT urdf INTO v_urdf FROM world.robot_model ORDER BY created_at LIMIT 1;
+    IF v_traj_bytes IS NOT NULL AND v_urdf IS NOT NULL THEN
+      v_traj := convert_from(v_traj_bytes, 'UTF8')::jsonb;
+      v_pr := rebot_evaluate_probe(v_urdf, v_traj, v_tel, p_so101_baseline, p_so101_samples, p_thresholds);
+      IF v_pr = 'null'::jsonb THEN
+        v_pr := NULL;
+      END IF;
+    END IF;
+  END IF;
+
+  IF v_gs IS NOT NULL THEN
+    v_summary := v_summary || jsonb_build_object('grasp_summary', v_gs);
+  END IF;
+  IF v_pr IS NOT NULL THEN
+    v_summary := v_summary || jsonb_build_object('probe_result', v_pr);
+  END IF;
+
+  v_sha := telemetry_record(p_exec_id, p_plan_id, p_arm_id, p_bytes, p_kp_key, v_summary);
+
+  IF v_gs IS NOT NULL OR v_pr IS NOT NULL THEN
+    INSERT INTO evidence.probe_observation (
+      workspace_id, plan_id, exec_id, arm_id,
+      probe_kind, verdict, detached, closure_hint, contact_detected, payload_class,
+      grasp_summary, probe_result, so101_load_delta
+    ) VALUES (
+      COALESCE(NULLIF(p_workspace, ''), 'default'),
+      p_plan_id, p_exec_id, p_arm_id,
+      v_pr->>'probe_kind',
+      v_pr->>'verdict',
+      CASE WHEN v_pr ? 'detached' THEN (v_pr->>'detached')::boolean ELSE NULL END,
+      v_pr->>'closure_hint',
+      CASE WHEN v_pr ? 'contact_detected' THEN (v_pr->>'contact_detected')::boolean ELSE NULL END,
+      v_pr->>'estimated_payload_class',
+      v_gs,
+      v_pr,
+      CASE WHEN v_pr ? 'so101_load_delta_pct' AND jsonb_typeof(v_pr->'so101_load_delta_pct') = 'number'
+           THEN (v_pr->>'so101_load_delta_pct')::double precision ELSE NULL END
+    )
+    RETURNING obs_id INTO v_obs_id;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'blob_sha', v_sha,
+    'obs_id', v_obs_id,
+    'grasp_summary', v_gs,
+    'probe_result', v_pr
+  );
+END $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION evidence.regrade_probe_observations(
+  p_workspace text DEFAULT 'default',
+  p_probe_kind text DEFAULT NULL,
+  p_thresholds jsonb DEFAULT NULL,
+  p_limit int DEFAULT 200
+) RETURNS TABLE(
+  plan_id text,
+  exec_id text,
+  probe_kind text,
+  verdict text,
+  probe_result jsonb
+) AS $$
+DECLARE
+  v_urdf text;
+BEGIN
+  SELECT urdf INTO v_urdf FROM world.robot_model ORDER BY created_at LIMIT 1;
+  IF v_urdf IS NULL THEN
+    RAISE EXCEPTION 'no robot model seeded (world.robot_model)';
+  END IF;
+
+  RETURN QUERY
+  WITH scored AS (
+    SELECT t.plan_id,
+           t.exec_id,
+           rebot_evaluate_probe(
+             v_urdf,
+             convert_from(pb.bytes, 'UTF8')::jsonb,
+             convert_from(tb.bytes, 'UTF8')::jsonb,
+             NULL,
+             NULL,
+             p_thresholds
+           ) AS pr,
+           t.created_at
+      FROM evidence.telemetry t
+      JOIN evidence.blob tb ON tb.sha256 = t.blob_sha
+      JOIN evidence.plan p ON p.plan_id = t.plan_id
+      JOIN evidence.blob pb ON pb.sha256 = p.blob_sha
+      JOIN evidence.episode e ON e.episode_id = p.episode_id
+     WHERE e.workspace_id = COALESCE(NULLIF(p_workspace, ''), 'default')
+       AND t.arm_id = 'b601'
+     ORDER BY t.created_at DESC
+     LIMIT greatest(1, least(1000, COALESCE(p_limit, 200)))
+  )
+  SELECT s.plan_id,
+         s.exec_id,
+         s.pr->>'probe_kind' AS probe_kind,
+         s.pr->>'verdict' AS verdict,
+         s.pr AS probe_result
+    FROM scored s
+   WHERE s.pr IS NOT NULL
+     AND s.pr <> 'null'::jsonb
+     AND (p_probe_kind IS NULL OR s.pr->>'probe_kind' = p_probe_kind);
+END $$ LANGUAGE plpgsql STABLE;
+
+-- ---------------------------------------------------------------------------
+-- 5. Single-round-trip SO-101 planning & return-home RPCs
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION plan_so101_one(
+  p_workspace text,
+  p_pose jsonb,
+  p_targets jsonb,
+  p_options jsonb DEFAULT '{}'::jsonb,
+  p_gripper_mode text DEFAULT 'none',
+  p_arm_id text DEFAULT 'so101'
+) RETURNS jsonb AS $$
+DECLARE
+  v_q float8[];
+  v_opts jsonb := COALESCE(p_options, '{}'::jsonb);
+  v_result jsonb;
+  v_payload jsonb;
+  v_summary jsonb;
+  v_pid text;
+BEGIN
+  IF jsonb_typeof(p_pose) = 'object' AND p_pose ? 'q' THEN
+    v_q := jsonb_numbers(p_pose->'q');
+  ELSIF jsonb_typeof(p_pose) = 'array' THEN
+    v_q := jsonb_numbers(p_pose);
+  ELSE
+    RAISE EXCEPTION 'p_pose must be a pose object with q or a joint angle array';
+  END IF;
+
+  v_opts := v_opts || jsonb_build_object('arm_id', p_arm_id);
+  v_result := rebot_plan_so101(v_q, p_targets, v_opts, COALESCE(NULLIF(p_gripper_mode, ''), 'none'));
+  v_payload := v_result->'payload';
+  v_summary := v_result->'summary';
+  v_pid := _plan_persist(
+    COALESCE(NULLIF(p_workspace, ''), 'default'),
+    p_arm_id,
+    v_payload,
+    v_summary,
+    jsonb_build_object('q', to_jsonb(v_q), 'arm_kind', 'so101')
+  );
+  RETURN jsonb_build_object('plan_id', v_pid, 'summary', v_summary, 'payload', v_payload);
+END $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION plan_so101_home_one(
+  p_workspace text,
+  p_pose jsonb,
+  p_options jsonb DEFAULT '{}'::jsonb,
+  p_arm_id text DEFAULT 'so101'
+) RETURNS jsonb AS $$
+DECLARE
+  v_q float8[];
+  v_opts jsonb := COALESCE(p_options, '{}'::jsonb);
+  v_result jsonb;
+  v_payload jsonb;
+  v_summary jsonb;
+  v_pid text;
+BEGIN
+  IF jsonb_typeof(p_pose) = 'object' AND p_pose ? 'q' THEN
+    v_q := jsonb_numbers(p_pose->'q');
+  ELSIF jsonb_typeof(p_pose) = 'array' THEN
+    v_q := jsonb_numbers(p_pose);
+  ELSE
+    RAISE EXCEPTION 'p_pose must be a pose object with q or a joint angle array';
+  END IF;
+
+  v_opts := v_opts || jsonb_build_object('arm_id', p_arm_id);
+  v_result := rebot_plan_so101_home(v_q, v_opts);
+  v_payload := v_result->'payload';
+  v_summary := v_result->'summary';
+  v_pid := _plan_persist(
+    COALESCE(NULLIF(p_workspace, ''), 'default'),
+    p_arm_id,
+    v_payload,
+    v_summary,
+    jsonb_build_object('q', to_jsonb(v_q), 'arm_kind', 'so101', 'kind', 'home')
+  );
+  RETURN jsonb_build_object('plan_id', v_pid, 'summary', v_summary, 'payload', v_payload);
+END $$ LANGUAGE plpgsql;
+
+-- ---------------------------------------------------------------------------
+
+CREATE OR REPLACE FUNCTION eval.record_probe_routing_run(
+  p_workspace text,
+  p_model text,
+  p_mode text,
+  p_git_sha text,
+  p_llm_host text,
+  p_duration_s double precision,
+  p_cases jsonb,
+  p_meta jsonb DEFAULT '{}'::jsonb
+) RETURNS jsonb AS $$
+DECLARE
+  v_run_id bigint;
+  v_total int := 0;
+  v_passed int := 0;
+  v_item jsonb;
+BEGIN
+  IF p_cases IS NULL OR jsonb_typeof(p_cases) <> 'array' THEN
+    RAISE EXCEPTION 'p_cases must be a jsonb array';
+  END IF;
+
+  SELECT count(*)::int,
+         count(*) FILTER (WHERE COALESCE((c->>'passed')::boolean, false))::int
+    INTO v_total, v_passed
+    FROM jsonb_array_elements(p_cases) c;
+
+  INSERT INTO eval.probe_routing_run (
+    workspace_id, model, llm_host, git_sha, mode,
+    passed_count, total_count, duration_s, meta
+  ) VALUES (
+    COALESCE(NULLIF(p_workspace, ''), 'default'),
+    COALESCE(NULLIF(p_model, ''), 'unknown'),
+    NULLIF(p_llm_host, ''),
+    NULLIF(p_git_sha, ''),
+    CASE WHEN lower(COALESCE(p_mode, 'live')) = 'offline' THEN 'offline' ELSE 'live' END,
+    v_passed,
+    v_total,
+    p_duration_s,
+    COALESCE(p_meta, '{}'::jsonb)
+  )
+  RETURNING run_id INTO v_run_id;
+
+  FOR v_item IN SELECT value FROM jsonb_array_elements(p_cases) LOOP
+    INSERT INTO eval.probe_routing_case (
+      run_id, scenario_name, passed, tool_calls, duration_s, errors, trace
+    ) VALUES (
+      v_run_id,
+      COALESCE(v_item->>'scenario_name', 'unknown'),
+      COALESCE((v_item->>'passed')::boolean, false),
+      COALESCE((v_item->>'tool_calls')::int, 0),
+      NULLIF(v_item->>'duration_s', '')::double precision,
+      COALESCE(v_item->'errors', '[]'::jsonb),
+      COALESCE(v_item->'trace', '[]'::jsonb)
+    );
+  END LOOP;
+
+  RETURN jsonb_build_object(
+    'run_id', v_run_id,
+    'passed_count', v_passed,
+    'total_count', v_total
+  );
+END $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION plan_group_save(
+  p_workspace text,
+  p_group_id text,
+  p_sync text,
+  p_align text,
+  p_frame text,
+  p_base_poses jsonb,
+  p_plans jsonb,
+  p_summaries jsonb,
+  p_inter_arm jsonb DEFAULT NULL,
+  p_ttl_s double precision DEFAULT 600.0
+) RETURNS jsonb AS $$
+DECLARE
+  v_ws text := COALESCE(NULLIF(p_workspace, ''), 'default');
+  v_arm_ids text[];
+  v_arm_id text;
+  v_plan_ids jsonb := '{}'::jsonb;
+  v_pid text;
+  v_tdoc jsonb;
+  v_sum jsonb;
+  v_raw bytea;
+  v_sha text;
+  v_rv_id bigint := NULL;
+  v_meta jsonb;
+  v_exp timestamptz := now() + make_interval(secs => greatest(30.0, COALESCE(p_ttl_s, 600.0)));
+BEGIN
+  IF p_group_id IS NULL OR trim(p_group_id) = '' THEN
+    RAISE EXCEPTION 'p_group_id is required';
+  END IF;
+  IF p_plans IS NULL OR jsonb_typeof(p_plans) <> 'object' THEN
+    RAISE EXCEPTION 'p_plans must be a jsonb object of {arm_id: {plan_id?, payload}}';
+  END IF;
+
+  SELECT array_agg(k ORDER BY k) INTO v_arm_ids
+    FROM jsonb_object_keys(p_plans) AS k;
+  IF v_arm_ids IS NULL OR array_length(v_arm_ids, 1) < 2 THEN
+    RAISE EXCEPTION 'plan_group_save requires at least two arms';
+  END IF;
+
+  FOREACH v_arm_id IN ARRAY v_arm_ids LOOP
+    PERFORM _ensure_workspace_arm(v_ws, v_arm_id);
+  END LOOP;
+
+  INSERT INTO evidence.episode (episode_id, workspace_id, arm_ids, kind)
+  VALUES (p_group_id, v_ws, to_jsonb(v_arm_ids), 'execution')
+  ON CONFLICT (episode_id) DO NOTHING;
+
+  INSERT INTO evidence.plan_group (group_id, episode_id, workspace_id, arm_ids, metadata, expires_at)
+  VALUES (p_group_id, p_group_id, v_ws, to_jsonb(v_arm_ids), '{}'::jsonb, v_exp)
+  ON CONFLICT (group_id) DO UPDATE
+    SET arm_ids = EXCLUDED.arm_ids,
+        expires_at = EXCLUDED.expires_at;
+
+  FOREACH v_arm_id IN ARRAY v_arm_ids LOOP
+    v_tdoc := COALESCE(p_plans->v_arm_id->'payload', p_plans->v_arm_id);
+    v_pid := COALESCE(
+      NULLIF(p_plans->v_arm_id->>'plan_id', ''),
+      p_group_id || '-' || v_arm_id
+    );
+    v_sum := COALESCE(p_summaries->v_arm_id, '{}'::jsonb);
+    v_raw := convert_to(v_tdoc::text, 'UTF8');
+    v_sha := encode(digest(v_raw, 'sha256'), 'hex');
+
+    INSERT INTO evidence.blob (sha256, kind, bytes, size_bytes, status)
+    VALUES (v_sha, 'trajectory', v_raw, octet_length(v_raw), 'verified')
+    ON CONFLICT (sha256) DO UPDATE SET created_at = now();
+
+    INSERT INTO evidence.plan (plan_id, episode_id, group_id, arm_id, blob_sha, metadata, snapshot, expires_at)
+    VALUES (
+      v_pid,
+      p_group_id,
+      p_group_id,
+      v_arm_id,
+      v_sha,
+      v_sum,
+      jsonb_build_object(
+        'group_id', p_group_id,
+        'sync', p_sync,
+        'partner_arm', (SELECT a FROM unnest(v_arm_ids) a WHERE a <> v_arm_id LIMIT 1)
+      ),
+      v_exp
+    )
+    ON CONFLICT (plan_id) DO UPDATE
+      SET group_id = EXCLUDED.group_id,
+          blob_sha = EXCLUDED.blob_sha,
+          metadata = EXCLUDED.metadata,
+          snapshot = EXCLUDED.snapshot,
+          expires_at = EXCLUDED.expires_at;
+
+    v_plan_ids := v_plan_ids || jsonb_build_object(v_arm_id, v_pid);
+  END LOOP;
+
+  IF lower(COALESCE(p_sync, 'simultaneous')) = 'rendezvous' THEN
+    INSERT INTO coord.rendezvous (group_id, arm_a, arm_b)
+    VALUES (p_group_id, v_arm_ids[1], v_arm_ids[2])
+    RETURNING id INTO v_rv_id;
+  END IF;
+
+  v_meta := jsonb_build_object(
+    'group_id', p_group_id,
+    'sync', COALESCE(p_sync, 'simultaneous'),
+    'align', COALESCE(p_align, 'retime'),
+    'frame', COALESCE(p_frame, 'world'),
+    'base_poses', COALESCE(p_base_poses, '{}'::jsonb),
+    'plans', v_plan_ids,
+    'summaries', COALESCE(p_summaries, '{}'::jsonb),
+    'inter_arm', p_inter_arm,
+    'rendezvous_id', v_rv_id
+  );
+
+  UPDATE evidence.plan_group
+     SET metadata = v_meta,
+         expires_at = v_exp
+   WHERE group_id = p_group_id;
+
+  RETURN jsonb_build_object(
+    'group_id', p_group_id,
+    'plans', v_plan_ids,
+    'rendezvous_id', v_rv_id,
+    'metadata', v_meta
+  );
+END $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION group_fetch(
+  p_group_id text,
+  p_max_age_s double precision DEFAULT NULL
+) RETURNS jsonb AS $$
+DECLARE
+  v_row evidence.plan_group%ROWTYPE;
+  v_age double precision;
+  v_expired boolean;
+  v_out jsonb;
+BEGIN
+  SELECT * INTO v_row FROM evidence.plan_group WHERE group_id = p_group_id;
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+  v_age := extract(epoch FROM (now() - v_row.created_at))::double precision;
+  v_expired := CASE
+    WHEN p_max_age_s IS NOT NULL THEN v_age > p_max_age_s
+    WHEN v_row.expires_at IS NOT NULL THEN now() > v_row.expires_at
+    ELSE false
+  END;
+  v_out := COALESCE(v_row.metadata, '{}'::jsonb) || jsonb_build_object(
+    'group_id', v_row.group_id,
+    'arm_ids', v_row.arm_ids,
+    'created_at', extract(epoch FROM v_row.created_at)::double precision,
+    'age_s', v_age,
+    'expired', v_expired
+  );
+  RETURN v_out;
+END $$ LANGUAGE plpgsql STABLE;
+
+-- ---------------------------------------------------------------------------
+-- 2. Durable partner_arm provenance in evidence.plan.snapshot
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION plan_set_partner(
+  p_plan_id text,
+  p_partner_arm text
+) RETURNS boolean AS $$
+DECLARE
+  v_arm text := NULLIF(lower(trim(COALESCE(p_partner_arm, ''))), '');
+  v_cnt int;
+BEGIN
+  IF p_plan_id IS NULL OR v_arm IS NULL THEN
+    RETURN false;
+  END IF;
+  UPDATE evidence.plan
+     SET snapshot = COALESCE(snapshot, '{}'::jsonb) || jsonb_build_object('partner_arm', v_arm)
+   WHERE plan_id = p_plan_id;
+  GET DIAGNOSTICS v_cnt = ROW_COUNT;
+  RETURN v_cnt > 0;
+END $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION plan_get_partner(
+  p_plan_id text
+) RETURNS text AS $$
+  SELECT NULLIF(lower(trim(COALESCE(snapshot->>'partner_arm', ''))), '')
+    FROM evidence.plan
+   WHERE plan_id = p_plan_id;
+$$ LANGUAGE sql STABLE;
+
+-- ---------------------------------------------------------------------------
+-- 3. Zero-XML-over-the-wire inter-arm collision RPCs using world.robot_model
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION _robot_urdf_for(p_kind text) RETURNS text AS $$
+DECLARE
+  v_urdf text;
+BEGIN
+  IF lower(COALESCE(p_kind, 'b601')) = 'so101' THEN
+    SELECT urdf INTO v_urdf
+      FROM world.robot_model
+     WHERE lower(model_id) LIKE 'so101%'
+     ORDER BY created_at DESC
+     LIMIT 1;
+  ELSE
+    SELECT urdf INTO v_urdf
+      FROM world.robot_model
+     WHERE lower(model_id) NOT LIKE 'so101%'
+     ORDER BY created_at ASC
+     LIMIT 1;
+  END IF;
+  IF v_urdf IS NULL THEN
+    RAISE EXCEPTION 'robot model URDF for % not seeded in world.robot_model', p_kind;
+  END IF;
+  RETURN v_urdf;
+END $$ LANGUAGE plpgsql STABLE;
+
+CREATE OR REPLACE FUNCTION check_inter_arm_pose_one(
+  p_b601_q float8[],
+  p_b601_jaw_m double precision,
+  p_b601_base_pose float8[],
+  p_so101_q float8[],
+  p_so101_jaw_rad double precision,
+  p_so101_base_pose float8[]
+) RETURNS jsonb AS $$
+  SELECT rebot_inter_arm_clearance(
+    _robot_urdf_for('b601'), p_b601_q, p_b601_jaw_m, p_b601_base_pose,
+    _robot_urdf_for('so101'), p_so101_q, p_so101_jaw_rad, p_so101_base_pose
+  );
+$$ LANGUAGE sql STABLE;
+
+CREATE OR REPLACE FUNCTION check_inter_arm_path_one(
+  p_b601_traj jsonb,
+  p_b601_base_pose float8[],
+  p_so101_traj jsonb,
+  p_so101_base_pose float8[],
+  p_min_clearance_m double precision DEFAULT 0.015,
+  p_samples integer DEFAULT 60
+) RETURNS jsonb AS $$
+  SELECT rebot_inter_arm_path_safe(
+    _robot_urdf_for('b601'), p_b601_traj, p_b601_base_pose,
+    _robot_urdf_for('so101'), p_so101_traj, p_so101_base_pose,
+    p_min_clearance_m, p_samples
+  );
+$$ LANGUAGE sql STABLE;

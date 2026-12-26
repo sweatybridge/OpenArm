@@ -8,7 +8,7 @@ and (c) yields the SAME tip pixel a live midpoint grab would -- the oracle parit
 gate (verdict agreement, not pixel identity).
 
 Part 1: pure unit checks of extract.py (no video).
-Part 2: end-to-end through extract_service.py spawned as a SEPARATE process
+Part 2: end-to-end through workflow_service.py spawned as a SEPARATE process
         (the crash-isolation shape pg_durable's df.http targets).
 
 Run in the capture container (cv2 + /tmp writable):
@@ -154,8 +154,9 @@ def part2():
            "t_offset": 0.0, "jpeg_quality": 92}
 
     port = 8799
-    proc = subprocess.Popen([sys.executable, "/app/substrate/extract_service.py", "--port", str(port)],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    env = {k: v for k, v in os.environ.items() if k not in ("REBOT_PG_DSN", "REBOT_ACTIVITY_TOKEN")}
+    proc = subprocess.Popen([sys.executable, "/app/substrate/workflow_service.py", "--port", str(port)],
+                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         base = "http://127.0.0.1:%d" % port
         for _ in range(50):

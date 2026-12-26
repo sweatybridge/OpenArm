@@ -926,3 +926,59 @@ class SubstrateStore:
                 "ORDER BY embedding <=> %s::vector LIMIT %s",
                 (vec, model_id, vec, k),
             ).fetchall()
+
+    # -- convenience helpers (shared by PgEvidenceMirror & callers) ----- #
+    @staticmethod
+    def _probe_video_duration(path: Path, default: float = 10.0) -> float:
+        try:
+            import cv2
+            cap = cv2.VideoCapture(str(path))
+            try:
+                if cap.isOpened():
+                    fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
+                    frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0
+                    if fps > 0 and frames > 0:
+                        return float(frames) / float(fps)
+            finally:
+                cap.release()
+        except Exception:  # noqa: BLE001
+            pass
+        return default
+
+    def save_rig(self, workspace_id: str, rig, witness_sha=None, calib=None) -> None:
+        """Persist an extrinsics.Rig as the active shared rig (atomic + scoped invalidation)."""
+        lst = lambda x: x.tolist() if hasattr(x, "tolist") else x  # noqa: E731
+        self.upsert_rig(
+            rig.fingerprint, workspace_id, rig.calib_fingerprint,
+            lst(rig.T_base_cam), lst(rig.image_size), lst(rig.tip_offset),
+            method=getattr(rig, "method", "base-marker"),
+            rms_px=getattr(rig, "rms_px", None), rms_mm=getattr(rig, "rms_mm", None),
+            witness=getattr(rig, "witness", None),
+            provenance=rig.provenance() if hasattr(rig, "provenance") else None,
+            rig_doc=rig.to_dict() if hasattr(rig, "to_dict") else None,
+            witness_sha=witness_sha,
+            calib_K=lst(calib.K) if calib is not None and hasattr(calib, "K") else None,
+            calib_dist=lst(calib.dist) if calib is not None and hasattr(calib, "dist") else None,
+            calib_image_size=list(calib.image_size) if calib is not None and hasattr(calib, "image_size") else None,
+        )
+
+    def save_plan_bytes(self, plan_id: str, episode_id: str, arm_id: str, trajectory_bytes: bytes,
+                        metadata=None, snapshot=None, group_id=None) -> str:
+        sha = self.put_blob(trajectory_bytes, "trajectory")
+        self.register_plan(plan_id, episode_id, arm_id, sha,
+                           metadata=metadata, snapshot=snapshot, group_id=group_id)
+        return sha
+
+    def save_still_bytes(self, episode_id: str, frame_bytes: bytes, purpose: str = "hold",
+                         arm_id=None, t=None, image_size=None) -> str:
+        sha = self.put_blob(frame_bytes, "still")
+        w, h = (image_size or [None, None])[:2]
+        self.add_still(episode_id, sha, purpose=purpose, arm_id=arm_id, t=t, width=w, height=h)
+        return sha
+
+    def ingest_recording_file(self, episode_id: str, workspace_id: str, path, arm_id=None) -> str:
+        p = Path(path)
+        data = p.read_bytes()
+        dur = self._probe_video_duration(p, default=10.0)
+        self.ingest_episode_segments(episode_id, workspace_id, arm_id, [data], [dur], codec="mp4")
+        return hashlib.sha256(data).hexdigest()

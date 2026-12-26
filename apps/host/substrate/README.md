@@ -40,9 +40,9 @@ Media + similarity (Phase 3): `ingest.py` moves MediaMTX HLS fragments into the 
 (safe byte-shuffle, no decode); `embed.py` provides a pluggable `Embedder` (deterministic
 `HistogramEmbedder` default for offline tests; production CLIP/ONNX runs isolated) and
 populates pgvector. The embedding model is a deployment fork; the pipeline is model-agnostic.
-`embed_service.py` is the **isolated embed activity**: a separate HTTP process reached from
-a pg_durable workflow via `df.http()` (`embed.start_embed_workflow`), so native inference
-can never crash the cluster (see "Isolated embed activity" below).
+`workflow_service.py` is the **unified isolated activity** (`POST /embed`, `/extract`,
+`/execute`, `/detect`): a separate HTTP process reached from a pg_durable workflow via
+`df.http()`, so native inference/decode can never crash the cluster.
 
 ## Quickstart
 
@@ -50,7 +50,7 @@ can never crash the cluster (see "Isolated embed activity" below).
 cd apps/host/substrate
 docker build -t rebot-substrate:pg18 .
 docker compose up -d                       # named volume; loopback port 127.0.0.1:5433
-# Apply all 6 idempotent migrations, install rebot_kinematics, and seed the URDF:
+# Apply all 4 idempotent migrations, install rebot_kinematics, and seed the URDFs:
 python migrate.py --dsn "postgresql://postgres:rebot@127.0.0.1:5433/postgres"
 ```
 
@@ -77,9 +77,10 @@ docker exec rebot-capture-capture-1 python /app/substrate/tests/run_all.py \
   --suite selftest
 ```
 
-Migrations are squashed into **6 idempotent files** (`0001_schema.sql` through
-`0006_coordination_and_eval.sql`), tracked by SHA-256 checksum in `substrate_migrations`
-and applied via `migrate.py` (safe on both fresh databases and existing clusters).
+Migrations are squashed into **4 idempotent domain files** (`0001_schema.sql`,
+`0002_seeds.sql`, `0003_functions.sql`, `0004_workflows.sql`), tracked by SHA-256 checksum
+in `substrate_migrations` and applied via `migrate.py` (safe on both fresh databases and
+existing clusters).
 
 Needs the gitignored assets provisioned: `app/cad/meshes/` (app/cad/fetch.py) and a
 fitted rig in the default calib dir for the environment-dependent Bench tests.
@@ -157,8 +158,8 @@ volume). From `apps/host`:
    activities; capture/planner/activities wait for substrate healthy.
    `REBOT_PG_DSN` defaults to the compose-network DSN; capture's
    `REBOT_WORKFLOW_URL` defaults to `http://activities:8766`.
-2. Run `python substrate/migrate.py` (applies `0001`–`0006` idempotently, installs
-   `rebot_kinematics`, seeds `world.arm_config` for `b601` and `world.robot_model` URDF).
+2. Run `python substrate/migrate.py` (applies `0001`–`0004` idempotently, installs
+   `rebot_kinematics`, seeds `world.arm_config` for `b601`/`so101` and `world.robot_model` URDFs).
 3. Verify `/health` (capture + planner), a dry `/plan` (synthetic pose — no motion), a
    capture upload → PG, and `/trace` → PG. `/health` on capture reports `workflow` and
    `substrate`; the durable `/execute` requires both. Re-verify the arm parked read-only.

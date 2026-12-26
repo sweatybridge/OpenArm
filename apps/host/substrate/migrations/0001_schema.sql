@@ -589,3 +589,193 @@ BEGIN
      WHERE workspace_id = ws;
   END IF;
 END $$ LANGUAGE plpgsql;
+
+-- ---------------------------------------------------------------------------
+-- Sag provenance, library, object priors, probe observations, groups & eval
+-- ---------------------------------------------------------------------------
+
+-- 0007_sag_provenance.sql — key learning.sag_map on MIT gravity feedforward
+-- (`with_tau`) and dynamics model provenance (`dynamics_key`, Issue #16 P0) so
+-- legacy pre-tau_ff / pre-dynamics-URDF maps cannot double-compensate active
+-- trajectories. Safe and idempotent on both fresh and existing databases.
+
+ALTER TABLE learning.sag_map
+  ADD COLUMN IF NOT EXISTS with_tau boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS dynamics_key text NOT NULL DEFAULT 'legacy';
+
+DROP INDEX IF EXISTS learning.sag_map_active_idx;
+CREATE UNIQUE INDEX IF NOT EXISTS sag_map_active_idx
+  ON learning.sag_map(arm_id, rig_fingerprint, kp_key, zeros_key, with_tau, dynamics_key)
+  WHERE status = 'active';
+
+-- Saved execution skills and composed multi-step tasks (Library).
+-- Stores re-plannable base-frame target intent (never frozen joint tapes)
+-- linked to the verified source execution in evidence.execution.
+
+CREATE SCHEMA IF NOT EXISTS library;
+
+CREATE TABLE IF NOT EXISTS library.skill (
+    skill_id        TEXT PRIMARY KEY,
+    workspace_id    TEXT NOT NULL DEFAULT 'default',
+    arm_id          TEXT NOT NULL DEFAULT 'b601',
+    name            TEXT NOT NULL,
+    description     TEXT NOT NULL DEFAULT '',
+    tags            JSONB NOT NULL DEFAULT '[]'::jsonb,
+    source_exec_id  TEXT,
+    spec            JSONB NOT NULL,
+    thumbnail_sha   TEXT,
+    run_count       INTEGER NOT NULL DEFAULT 0,
+    success_count   INTEGER NOT NULL DEFAULT 0,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_run_at     TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_library_skill_workspace
+    ON library.skill (workspace_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS library.task (
+    task_id         TEXT PRIMARY KEY,
+    workspace_id    TEXT NOT NULL DEFAULT 'default',
+    name            TEXT NOT NULL,
+    description     TEXT NOT NULL DEFAULT '',
+    mode            TEXT NOT NULL DEFAULT 'sequential'
+                    CHECK (mode IN ('sequential', 'chained')),
+    stop_on_error   BOOLEAN NOT NULL DEFAULT TRUE,
+    steps           JSONB NOT NULL DEFAULT '[]'::jsonb,
+    run_count       INTEGER NOT NULL DEFAULT 0,
+    success_count   INTEGER NOT NULL DEFAULT 0,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_run_at     TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_library_task_workspace
+    ON library.task (workspace_id, updated_at DESC);
+
+-- Calibrated physical object priors discovered via experimental probes
+-- (e.g. POST /uncap_probe and adaptive motor-7 stiffness/torque grasping).
+-- Lets both the /live chat sidebar and external MCP harnesses distinguish
+-- calibrated objects (cache hit -> reuse known turns/profile) from novel
+-- objects (cache miss -> run probe before committing).
+
+CREATE TABLE IF NOT EXISTS world.object_priors (
+    workspace_id               TEXT NOT NULL DEFAULT 'default',
+    object_key                 TEXT NOT NULL,
+    label                      TEXT NOT NULL DEFAULT '',
+    cap_diameter_mm            DOUBLE PRECISION,
+    stiffness_nm_per_rad       DOUBLE PRECISION,
+    recommended_force_profile  TEXT CHECK (
+        recommended_force_profile IS NULL
+        OR recommended_force_profile IN ('gentle', 'standard', 'firm')
+    ),
+    recommended_max_torque_nm  DOUBLE PRECISION,
+    uncap_turns                DOUBLE PRECISION,
+    uncap_step_deg             DOUBLE PRECISION,
+    breakaway_tq6_nm           DOUBLE PRECISION,
+    pitch_mm_per_rev           DOUBLE PRECISION,
+    sample_count               INTEGER NOT NULL DEFAULT 1,
+    last_plan_id               TEXT,
+    meta                       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (workspace_id, object_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_world_object_priors_diam
+    ON world.object_priors (workspace_id, cap_diameter_mm)
+    WHERE cap_diameter_mm IS NOT NULL;
+
+CREATE SCHEMA IF NOT EXISTS eval;
+
+-- ---------------------------------------------------------------------------
+-- 1. Upgrade world.object_priors: promoted columns, rolling bounds & pgvector
+-- ---------------------------------------------------------------------------
+ALTER TABLE world.object_priors
+  ADD COLUMN IF NOT EXISTS closure_type text CHECK (
+    closure_type IS NULL OR closure_type IN ('screw', 'snap', 'flip', 'cork', 'none', 'unknown')
+  ),
+  ADD COLUMN IF NOT EXISTS payload_class text CHECK (
+    payload_class IS NULL OR payload_class IN ('light', 'moderate', 'heavy_or_stuck')
+  ),
+  ADD COLUMN IF NOT EXISTS uncap_turns_min double precision,
+  ADD COLUMN IF NOT EXISTS uncap_turns_max double precision,
+  ADD COLUMN IF NOT EXISTS last_verdict text,
+  ADD COLUMN IF NOT EXISTS embedding vector(768);
+
+UPDATE world.object_priors
+   SET closure_type = COALESCE(closure_type, NULLIF(meta->>'closure_type', '')),
+       payload_class = COALESCE(payload_class, NULLIF(meta->>'payload_class', ''))
+ WHERE (closure_type IS NULL AND meta ? 'closure_type')
+    OR (payload_class IS NULL AND meta ? 'payload_class');
+
+CREATE INDEX IF NOT EXISTS idx_world_object_priors_closure
+  ON world.object_priors (workspace_id, closure_type)
+  WHERE closure_type IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_world_object_priors_embedding
+  ON world.object_priors USING hnsw (embedding vector_cosine_ops)
+  WHERE embedding IS NOT NULL;
+
+-- ---------------------------------------------------------------------------
+-- 2. Durable probe observations table (FK to evidence.plan)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS evidence.probe_observation (
+  obs_id            bigserial PRIMARY KEY,
+  workspace_id      text NOT NULL DEFAULT 'default',
+  plan_id           text NOT NULL REFERENCES evidence.plan(plan_id) ON DELETE CASCADE,
+  exec_id           text,
+  arm_id            text NOT NULL DEFAULT 'b601',
+  probe_kind        text,
+  verdict           text,
+  detached          boolean,
+  closure_hint      text,
+  contact_detected  boolean,
+  payload_class     text,
+  grasp_summary     jsonb,
+  probe_result      jsonb,
+  so101_load_delta  double precision,
+  created_at        timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_probe_observation_plan
+  ON evidence.probe_observation (plan_id);
+CREATE INDEX IF NOT EXISTS idx_probe_observation_kind_time
+  ON evidence.probe_observation (workspace_id, probe_kind, created_at DESC);
+
+-- ---------------------------------------------------------------------------
+
+-- 6. LLM probe-routing eval run tracking (eval.probe_routing_run / _case)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS eval.probe_routing_run (
+  run_id       bigserial PRIMARY KEY,
+  workspace_id text NOT NULL DEFAULT 'default',
+  model        text NOT NULL,
+  llm_host     text,
+  git_sha      text,
+  mode         text NOT NULL DEFAULT 'live' CHECK (mode IN ('live', 'offline')),
+  passed_count integer NOT NULL,
+  total_count  integer NOT NULL,
+  duration_s   double precision,
+  meta         jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_at   timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS eval.probe_routing_case (
+  case_id       bigserial PRIMARY KEY,
+  run_id        bigint NOT NULL REFERENCES eval.probe_routing_run(run_id) ON DELETE CASCADE,
+  scenario_name text NOT NULL,
+  passed        boolean NOT NULL,
+  tool_calls    integer NOT NULL DEFAULT 0,
+  duration_s    double precision,
+  errors        jsonb NOT NULL DEFAULT '[]'::jsonb,
+  trace         jsonb NOT NULL DEFAULT '[]'::jsonb,
+  created_at    timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_probe_routing_case_run
+  ON eval.probe_routing_case (run_id);
+
+ALTER TABLE evidence.plan_group
+  ADD COLUMN IF NOT EXISTS metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+  ADD COLUMN IF NOT EXISTS expires_at timestamptz;

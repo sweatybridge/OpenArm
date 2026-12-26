@@ -1,4 +1,4 @@
-"""Isolated embed activity end-to-end: embed_service.py (separate process) reached
+"""Isolated embed activity end-to-end: workflow_service.py (separate process) reached
 from a pg_durable workflow via df.http(), vector upserted into pgvector.
 
 Run: python tests/test_embed_activity.py
@@ -32,9 +32,10 @@ else:
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()
-    proc = subprocess.Popen([sys.executable, os.path.join(HERE, "embed_service.py"),
+    env = {k: v for k, v in os.environ.items() if k not in ("REBOT_PG_DSN", "REBOT_ACTIVITY_TOKEN")}
+    proc = subprocess.Popen([sys.executable, os.path.join(HERE, "workflow_service.py"),
                              "--host", "127.0.0.1", "--port", str(port)],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     health_url = "http://127.0.0.1:%d/health" % port
     target_url = "http://host.docker.internal:%d/embed" % port
 

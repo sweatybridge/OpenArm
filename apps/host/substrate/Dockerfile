@@ -17,9 +17,16 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
 ENV PATH=/root/.cargo/bin:$PATH
 RUN cargo install --locked cargo-pgrx --version 0.16.1
 WORKDIR /build/rebot_kinematics
+# Initialize pgrx once and pre-compile Cargo dependencies before copying Rust source.
+RUN cargo pgrx init --pg18 /usr/lib/postgresql/18/bin/pg_config
+COPY rebot_kinematics/Cargo.toml rebot_kinematics/Cargo.lock* rebot_kinematics/rebot_kinematics.control ./
+RUN mkdir -p src/bin \
+    && echo 'use pgrx::prelude::*; pg_module_magic!();' > src/lib.rs \
+    && echo 'fn main() {}' > src/bin/pgrx_embed_rebot_kinematics.rs \
+    && cargo build --lib --release \
+    && rm -rf src target/release/librebot_kinematics* target/release/.fingerprint/rebot_kinematics-*
 COPY rebot_kinematics/ ./
 # Build against the image's own PG18 so the .so matches the runtime exactly.
-RUN cargo pgrx init --pg18 /usr/lib/postgresql/18/bin/pg_config
 RUN cargo pgrx install --release
 
 FROM ghcr.io/microsoft/pg_durable:pg18

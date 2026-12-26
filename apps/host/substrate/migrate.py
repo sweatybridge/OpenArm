@@ -34,7 +34,8 @@ def migrate(dsn: str, urdf_path: Path | None = DEFAULT_URDF, force: bool = False
         )
         known = dict(conn.execute("SELECT name, sha256 FROM substrate_migrations").fetchall())
 
-        for path in sorted(MIGRATIONS_DIR.glob("00*.sql")):
+        files = sorted(MIGRATIONS_DIR.glob("00*.sql"))
+        for path in files:
             sql = path.read_text(encoding="utf-8")
             sha = hashlib.sha256(sql.encode("utf-8")).hexdigest()
             if not force and known.get(path.name) == sha:
@@ -48,6 +49,15 @@ def migrate(dsn: str, urdf_path: Path | None = DEFAULT_URDF, force: bool = False
                     (path.name, sha),
                 )
             applied.append(path.name)
+
+        # Prune stale ledger rows after squashing migrations.
+        active_names = [p.name for p in files]
+        if active_names:
+            with conn.transaction():
+                conn.execute(
+                    "DELETE FROM substrate_migrations WHERE NOT (name = ANY(%s))",
+                    (active_names,),
+                )
 
         if urdf_path and urdf_path.is_file():
             urdf_text = urdf_path.read_text(encoding="utf-8")

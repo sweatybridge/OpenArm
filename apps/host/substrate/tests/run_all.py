@@ -200,23 +200,24 @@ def run_rpcs_suite(dsn: str) -> list[tuple[str, bool, float, str]]:
 
             # Negative samples must error cleanly
             try:
-                c.execute("SELECT rebot_path_safe(%s, %s::float8[], %s::float8[], %s::jsonb, -1)",
-                          (urdf, [0.0, 0.2, 0.3, 0.0, 0.0, 0.0],
-                           [0.1, 0.2, 0.3, 0.0, 0.0, 0.0], json.dumps(cfg))).fetchone()
+                with c.transaction():
+                    c.execute("SELECT rebot_path_safe(%s, %s::float8[], %s::float8[], %s::jsonb, -1)",
+                              (urdf, [0.0, 0.2, 0.3, 0.0, 0.0, 0.0],
+                               [0.1, 0.2, 0.3, 0.0, 0.0, 0.0], json.dumps(cfg))).fetchone()
                 raise AssertionError("negative samples not rejected")
             except psycopg.Error:
-                c.rollback()
+                pass
 
             # Excursion > 20 mrad refused; single-target gripper ramps smoothly
             try:
-                c.execute("SELECT rebot_move_build(%s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb)",
-                          (urdf, json.dumps({"ids": [1, 2, 3, 4, 5, 6, 7], "q": [0.0, -0.1, 0.3, 0.0, 0.0, 0.0, 0.0]}),
-                           json.dumps([[0.1, 0.3, 0.4, 0.0, 0.0, 0.0]]),
-                           json.dumps({"seconds": 2.0}), json.dumps({}), json.dumps(cfg))).fetchone()
+                with c.transaction():
+                    c.execute("SELECT rebot_move_build(%s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb)",
+                              (urdf, json.dumps({"ids": [1, 2, 3, 4, 5, 6, 7], "q": [0.0, -0.1, 0.3, 0.0, 0.0, 0.0, 0.0]}),
+                               json.dumps([[0.1, 0.3, 0.4, 0.0, 0.0, 0.0]]),
+                               json.dumps({"seconds": 2.0}), json.dumps({}), json.dumps(cfg))).fetchone()
                 raise AssertionError("excursion > 20 mrad not rejected")
             except psycopg.Error as exc:
                 assert "20 mrad" in str(exc)
-                c.rollback()
 
             mv = c.execute("SELECT rebot_move_build(%s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb) AS v",
                            (urdf, json.dumps({"ids": [1, 2, 3, 4, 5, 6, 7], "q": [0.0, 0.3, 0.4, 0.0, 0.0, 0.0, 0.0]}),
