@@ -510,7 +510,116 @@ class SubstrateStore:
         )
 
     def read_robot_urdf(self) -> str | None:
-        return self.scalar("SELECT urdf FROM world.robot_model ORDER BY created_at LIMIT 1")
+        return self.scalar(
+            "SELECT urdf FROM world.robot_model "
+            "WHERE lower(model_id) NOT LIKE %s ORDER BY created_at ASC LIMIT 1",
+            ("so101%",),
+        )
+
+    def check_inter_arm_pose_one(
+        self,
+        b601_q: list[float],
+        b601_jaw_m: float,
+        b601_base_pose: list[float],
+        so101_q: list[float],
+        so101_jaw_rad: float,
+        so101_base_pose: list[float],
+    ) -> dict:
+        """Zero-URDF-over-the-wire parry3d pose clearance using seeded world.robot_model URDFs."""
+        return self.scalar(
+            "SELECT check_inter_arm_pose_one("
+            "%s::float8[], %s::float8, %s::float8[], %s::float8[], %s::float8, %s::float8[])",
+            (
+                [float(v) for v in b601_q],
+                float(b601_jaw_m),
+                [float(v) for v in b601_base_pose],
+                [float(v) for v in so101_q],
+                float(so101_jaw_rad),
+                [float(v) for v in so101_base_pose],
+            ),
+        )
+
+    def check_inter_arm_path_one(
+        self,
+        b601_traj: dict,
+        b601_base_pose: list[float],
+        so101_traj: dict,
+        so101_base_pose: list[float],
+        *,
+        min_clearance_m: float = 0.015,
+        samples: int = 60,
+    ) -> dict:
+        """Zero-URDF-over-the-wire parry3d trajectory sweep using seeded world.robot_model URDFs."""
+        return self.scalar(
+            "SELECT check_inter_arm_path_one("
+            "%s::jsonb, %s::float8[], %s::jsonb, %s::float8[], %s::float8, %s::int)",
+            (
+                json.dumps(b601_traj),
+                [float(v) for v in b601_base_pose],
+                json.dumps(so101_traj),
+                [float(v) for v in so101_base_pose],
+                float(min_clearance_m),
+                int(samples),
+            ),
+        )
+
+    def triangulate_pixel(
+        self,
+        k1: list[float], dist1: list[float], t_base_cam1: list[float], u1: float, v1: float,
+        k2: list[float], dist2: list[float], t_base_cam2: list[float], u2: float, v2: float,
+    ) -> dict:
+        """Dual-camera stereo ray triangulation in Rust pgrx."""
+        return self.scalar(
+            "SELECT rebot_triangulate_pixel("
+            "%s::float8[], %s::float8[], %s::float8[], %s::float8, %s::float8, "
+            "%s::float8[], %s::float8[], %s::float8[], %s::float8, %s::float8)",
+            (
+                [float(x) for x in k1], [float(x) for x in dist1], [float(x) for x in t_base_cam1], float(u1), float(v1),
+                [float(x) for x in k2], [float(x) for x in dist2], [float(x) for x in t_base_cam2], float(u2), float(v2),
+            ),
+        )
+
+    def plan_set_partner(self, plan_id: str, partner_arm: str) -> bool:
+        return bool(self.scalar("SELECT plan_set_partner(%s, %s)", (plan_id, partner_arm)))
+
+    def plan_get_partner(self, plan_id: str) -> str | None:
+        return self.scalar("SELECT plan_get_partner(%s)", (plan_id,))
+
+    def plan_group_save(
+        self,
+        workspace_id: str,
+        group_id: str,
+        *,
+        sync: str,
+        align: str,
+        frame: str,
+        base_poses: dict,
+        plans: dict,
+        summaries: dict,
+        inter_arm: dict | None = None,
+        ttl_s: float = 600.0,
+    ) -> dict:
+        """Atomic multi-arm plan_group + member plans + optional rendezvous persistence."""
+        return self.scalar(
+            "SELECT plan_group_save("
+            "%s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s::float8)",
+            (
+                workspace_id,
+                group_id,
+                sync,
+                align,
+                frame,
+                json.dumps(base_poses),
+                json.dumps(plans),
+                json.dumps(summaries),
+                json.dumps(inter_arm) if inter_arm is not None else None,
+                float(ttl_s),
+            ),
+        )
+
+    def group_fetch(self, group_id: str, max_age_s: float | None = None) -> dict | None:
+        """Fetch durable multi-arm plan_group metadata and expiry status."""
+        return self.scalar("SELECT group_fetch(%s, %s::float8)", (group_id, max_age_s))
 
     def read_plan_blob(self, plan_id: str):
         with self.conn() as c:

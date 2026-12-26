@@ -1426,15 +1426,35 @@ _PLAN_PARTNER_ARM: dict[str, str] = {}
 def _remember_plan_partner(plan_id: str, arm_name) -> None:
     if not plan_id or not arm_name:
         return
+    clean_arm = str(arm_name).strip().lower()
     with _PLAN_PARTNER_LOCK:
-        _PLAN_PARTNER_ARM[str(plan_id)] = str(arm_name).strip().lower()
+        _PLAN_PARTNER_ARM[str(plan_id)] = clean_arm
         while len(_PLAN_PARTNER_ARM) > 256:
             _PLAN_PARTNER_ARM.pop(next(iter(_PLAN_PARTNER_ARM)))
+    mirror = pg_mirror()
+    if mirror is not None and hasattr(mirror.store, "plan_set_partner"):
+        try:
+            mirror.store.plan_set_partner(str(plan_id), clean_arm)
+        except Exception as exc:  # noqa: BLE001 - best-effort provenance
+            logging.debug("plan_set_partner(%s, %s) failed: %s", plan_id, clean_arm, exc)
 
 
 def _get_plan_partner(plan_id: str) -> str | None:
     with _PLAN_PARTNER_LOCK:
-        return _PLAN_PARTNER_ARM.get(str(plan_id))
+        cached = _PLAN_PARTNER_ARM.get(str(plan_id))
+    if cached:
+        return cached
+    mirror = pg_mirror()
+    if mirror is not None and hasattr(mirror.store, "plan_get_partner"):
+        try:
+            val = mirror.store.plan_get_partner(str(plan_id))
+            if val:
+                with _PLAN_PARTNER_LOCK:
+                    _PLAN_PARTNER_ARM[str(plan_id)] = str(val)
+                return str(val)
+        except Exception as exc:  # noqa: BLE001
+            logging.debug("plan_get_partner(%s) failed: %s", plan_id, exc)
+    return None
 
 
 def execute_one(body):
@@ -1807,24 +1827,52 @@ def plan_group_request(body):
             )
 
     group_id = new_id()
-    plan_ids = {}
-    for arm_id, tdoc in planned_trajs.items():
-        pid = new_id()
-        _save_plan_payload(pid, arm_id, tdoc, planned_summaries[arm_id])
-        plan_ids[arm_id] = pid
+    plan_ids = {arm_id: new_id() for arm_id in planned_trajs}
+    mirror = pg_mirror()
+    pg_group_saved = False
+    rv_id = None
+    if mirror is not None and hasattr(mirror.store, "plan_group_save"):
+        try:
+            plans_payload = {
+                arm_id: {"plan_id": plan_ids[arm_id], "payload": tdoc}
+                for arm_id, tdoc in planned_trajs.items()
+            }
+            pg_res = mirror.store.plan_group_save(
+                PG_WORKSPACE,
+                group_id,
+                sync=sync_mode,
+                align=align_mode,
+                frame=frame,
+                base_poses=resolved_base_poses,
+                plans=plans_payload,
+                summaries=planned_summaries,
+                inter_arm=inter_arm_report,
+                ttl_s=MAX_AGE_S,
+            )
+            if isinstance(pg_res, dict):
+                plan_ids = pg_res.get("plans") or plan_ids
+                rv_id = pg_res.get("rendezvous_id")
+                pg_group_saved = True
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("PG plan_group_save for %s failed, falling back to disk: %s", group_id, exc)
 
-    record = {
-        "group_id": group_id,
-        "sync": sync_mode,
-        "align": align_mode,
-        "frame": frame,
-        "created_at": time.time(),
-        "base_poses": resolved_base_poses,
-        "plans": plan_ids,
-        "summaries": planned_summaries,
-        "inter_arm": inter_arm_report,
-    }
-    _persist_group_record(group_id, record)
+    if not pg_group_saved:
+        for arm_id, tdoc in planned_trajs.items():
+            _save_plan_payload(plan_ids[arm_id], arm_id, tdoc, planned_summaries[arm_id])
+        record = {
+            "group_id": group_id,
+            "sync": sync_mode,
+            "align": align_mode,
+            "frame": frame,
+            "created_at": time.time(),
+            "base_poses": resolved_base_poses,
+            "plans": plan_ids,
+            "summaries": planned_summaries,
+            "inter_arm": inter_arm_report,
+        }
+        _persist_group_record(group_id, record)
+        rv_id = record.get("rendezvous_id")
+
     return {
         "ok": True,
         "group_id": group_id,
@@ -1833,7 +1881,7 @@ def plan_group_request(body):
         "plans": plan_ids,
         "summaries": planned_summaries,
         "inter_arm": inter_arm_report,
-        "rendezvous_id": record.get("rendezvous_id"),
+        "rendezvous_id": rv_id,
         "execute": EXECUTE,
     }
 
@@ -1845,14 +1893,34 @@ def execute_group_request(body):
     group_id = str(body.get("group_id") or "")
     if not PLAN_ID.match(group_id):
         raise GatewayError("'group_id' must be a valid plan group id")
-    group_path = OUT_DIR / ("%s.group.json" % group_id)
-    if not group_path.is_file():
-        raise GatewayError("no plan group %s found" % group_id, 404)
-    record = json.loads(group_path.read_text(encoding="utf-8"))
-    age = time.time() - float(record.get("created_at") or group_path.stat().st_mtime)
-    if age > MAX_AGE_S:
-        raise GatewayError("plan group %s is %.0f s old (limit %.0f s): plan again"
-                           % (group_id, age, MAX_AGE_S), 409)
+
+    record = None
+    mirror = pg_mirror()
+    if mirror is not None and hasattr(mirror.store, "group_fetch"):
+        try:
+            fetched = mirror.store.group_fetch(group_id, max_age_s=MAX_AGE_S)
+            if isinstance(fetched, dict):
+                if fetched.get("expired"):
+                    raise GatewayError(
+                        "plan group %s is %.0f s old (limit %.0f s): plan again"
+                        % (group_id, float(fetched.get("age_s") or MAX_AGE_S), MAX_AGE_S),
+                        409,
+                    )
+                record = fetched
+        except GatewayError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("PG group_fetch for %s failed, checking disk fallback: %s", group_id, exc)
+
+    if record is None:
+        group_path = OUT_DIR / ("%s.group.json" % group_id)
+        if not group_path.is_file():
+            raise GatewayError("no plan group %s found" % group_id, 404)
+        record = json.loads(group_path.read_text(encoding="utf-8"))
+        age = time.time() - float(record.get("created_at") or group_path.stat().st_mtime)
+        if age > MAX_AGE_S:
+            raise GatewayError("plan group %s is %.0f s old (limit %.0f s): plan again"
+                               % (group_id, age, MAX_AGE_S), 409)
 
     reg = get_arm_registry()
     arm_specs = {}
@@ -1902,11 +1970,39 @@ def execute_group_request(body):
         on_rendezvous_event=on_rv,
     )
     for arm_id, arm_res in result["arms"].items():
-        if arm_res.get("telemetry") is not None:
-            save_telemetry(record["plans"][arm_id], arm_res["telemetry"])
-            gs = summarize_grasp_telemetry(arm_res["telemetry"])
-            if gs is not None:
-                arm_res["grasp_summary"] = gs
+        tel = arm_res.get("telemetry")
+        if tel is not None:
+            pid = record["plans"][arm_id]
+            pg_done = False
+            if (
+                mirror is not None
+                and arm_specs[arm_id].kind == "b601"
+                and isinstance(tel, dict)
+                and hasattr(mirror.store, "record_probe_telemetry")
+            ):
+                try:
+                    rec = mirror.store.record_probe_telemetry(
+                        PG_WORKSPACE,
+                        pid,
+                        pid,
+                        PG_ARM,
+                        json.dumps(tel, separators=(",", ":")).encode("utf-8"),
+                        sweep.format_kp_spec(tel.get("kp")),
+                        aborted=not bool(arm_res.get("ok")),
+                    )
+                    if isinstance(rec, dict):
+                        if rec.get("grasp_summary") is not None:
+                            arm_res["grasp_summary"] = rec["grasp_summary"]
+                        if rec.get("probe_result") is not None:
+                            arm_res["probe_result"] = rec["probe_result"]
+                        pg_done = True
+                except Exception as exc:  # noqa: BLE001
+                    logging.warning("PG record_probe_telemetry for group %s/%s failed: %s", group_id, arm_id, exc)
+            if not pg_done:
+                save_telemetry(pid, tel)
+                gs = summarize_grasp_telemetry(tel)
+                if gs is not None:
+                    arm_res["grasp_summary"] = gs
     return result
 
 

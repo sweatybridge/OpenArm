@@ -319,6 +319,84 @@ def test_eval_run_tracking(st: substrate_store.SubstrateStore) -> None:
     print("ok   eval.probe_routing_run / eval.probe_routing_case tracking")
 
 
+def test_stereo_triangulation_and_zero_xml_inter_arm_and_groups(st: substrate_store.SubstrateStore) -> None:
+    import extrinsics
+    import multi_arm
+
+    # 1) Stereo triangulation exact 3D recovery (with distortion)
+    K1 = np.array([[800.0, 0.0, 320.0], [0.0, 800.0, 240.0], [0.0, 0.0, 1.0]])
+    K2 = np.array([[820.0, 0.0, 310.0], [0.0, 820.0, 250.0], [0.0, 0.0, 1.0]])
+    dist1 = [-0.08, 0.02, 0.001, -0.001, 0.0]
+    dist2 = [-0.05, 0.01, 0.0, 0.0, 0.0]
+    T1 = extrinsics.look_at((0.05, -0.45, 0.55), (0.28, 0.0, 0.10))
+    T2 = extrinsics.look_at((0.55, 0.35, 0.50), (0.28, 0.0, 0.10))
+    pt_true = np.array([0.28, -0.04, 0.11])
+
+    def _proj(K, dist, T, pt):
+        p_cam = T[:3, :3].T @ (pt - T[:3, 3])
+        x, y = p_cam[0] / p_cam[2], p_cam[1] / p_cam[2]
+        r2 = x * x + y * y
+        k1, k2, p1, p2, k3 = dist
+        rad = 1.0 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2
+        xd = x * rad + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
+        yd = y * rad + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
+        return float(K[0, 0] * xd + K[0, 2]), float(K[1, 1] * yd + K[1, 2])
+
+    u1, v1 = _proj(K1, dist1, T1, pt_true)
+    u2, v2 = _proj(K2, dist2, T2, pt_true)
+    tri = st.triangulate_pixel(
+        K1.flatten().tolist(), dist1, T1.flatten().tolist(), u1, v1,
+        K2.flatten().tolist(), dist2, T2.flatten().tolist(), u2, v2,
+    )
+    err_m = float(np.linalg.norm(np.array(tri["point"]) - pt_true))
+    assert err_m < 1e-5, f"triangulation error {err_m} m ({tri})"
+    assert tri["skew_mm"] < 0.05 and tri["angle_deg"] > 20.0
+
+    # 2) Zero-XML inter-arm collision RPCs using seeded world.robot_model URDFs
+    b_q = [0.0, 0.3, 0.6, 0.2, 0.0, 0.0]
+    s_q = list(so101_ik.HOME_Q6[:5])
+    b_pose = list(multi_arm.DEFAULT_B601_BASE_POSE)
+    s_pose = list(multi_arm.DEFAULT_SO101_BASE_POSE)
+    pose_chk = multi_arm.check_inter_arm_pose(b_q, s_q, b_pose, s_pose, pg_store=st)
+    assert pose_chk["backend"] == "parry3d" and pose_chk["min_clearance_m"] > 0.05, pose_chk
+
+    b_traj = {"waypoints": [{"t": 0.0, "q": b_q + [0.5]}, {"t": 1.0, "q": b_q + [0.5]}]}
+    s_traj = {"waypoints": [{"t": 0.0, "q": s_q + [0.0]}, {"t": 1.0, "q": s_q + [0.0]}]}
+    path_chk = multi_arm.check_inter_arm_trajectories(b_traj, s_traj, b_pose, s_pose, pg_store=st)
+    assert path_chk["backend"] == "parry3d" and path_chk["safe"] is True, path_chk
+
+    # 3) Durable plan_group_save + group_fetch + rendezvous + plan_set_partner/get_partner
+    gid = "20261226T180000Z-grp001"
+    saved = st.plan_group_save(
+        "default",
+        gid,
+        sync="rendezvous",
+        align="pad",
+        frame="world",
+        base_poses={"b601": b_pose, "so101": s_pose},
+        plans={
+            "b601": {"plan_id": "20261226T180000Z-b00001", "payload": b_traj},
+            "so101": {"plan_id": "20261226T180000Z-s00001", "payload": s_traj},
+        },
+        summaries={"b601": {"waypoints": 2}, "so101": {"waypoints": 2}},
+        inter_arm=path_chk,
+        ttl_s=600.0,
+    )
+    assert saved["rendezvous_id"] is not None
+    assert saved["plans"]["b601"] == "20261226T180000Z-b00001"
+
+    fetched = st.group_fetch(gid, max_age_s=600.0)
+    assert fetched is not None and fetched["expired"] is False
+    assert fetched["sync"] == "rendezvous" and fetched["rendezvous_id"] == saved["rendezvous_id"]
+    assert fetched["plans"]["so101"] == "20261226T180000Z-s00001"
+
+    # Member plans automatically get partner_arm + group_id linked in evidence.plan
+    assert st.plan_get_partner("20261226T180000Z-b00001") == "so101"
+    assert st.plan_set_partner("20261226T180000Z-s00001", "b601") is True
+    assert st.plan_get_partner("20261226T180000Z-s00001") == "b601"
+    print("ok   rebot_triangulate_pixel + zero-XML inter-arm + durable plan_group/partner_arm")
+
+
 def main() -> int:
     dsn = os.environ.get("REBOT_PG_DSN", "").strip()
     if not dsn:
@@ -328,7 +406,8 @@ def main() -> int:
     test_probe_telemetry_parity_and_regrade(st)
     test_so101_planner_parity(st)
     test_eval_run_tracking(st)
-    print("ALL PG PROBE / SO-101 / PRIOR / EVAL PARITY TESTS PASSED")
+    test_stereo_triangulation_and_zero_xml_inter_arm_and_groups(st)
+    print("ALL PG PROBE / SO-101 / PRIOR / EVAL / GROUP / STEREO PARITY TESTS PASSED")
     return 0
 
 

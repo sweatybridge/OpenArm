@@ -84,16 +84,14 @@ pub(crate) fn project_dist(
     Ok(Some([k[0] * xd + k[2], k[4] * yd + k[5]]))
 }
 
-/// Intersect a pixel ray with horizontal plane `z = plane_z` (`extrinsics.ray_plane`).
-/// Returns `(point_xyz, distance_m, grazing_deg)`.
-pub(crate) fn ray_plane_impl(
+/// Back-project pixel `(u, v)` into a unit ray `(origin, direction)` in the base frame.
+pub(crate) fn ray_base_impl(
     k: &[f64],
     dist: &[f64],
     t_base_cam: &[f64],
     u: f64,
     v: f64,
-    plane_z: f64,
-) -> Result<([f64; 3], f64, f64), String> {
+) -> Result<([f64; 3], [f64; 3]), String> {
     if k.len() != 9 || t_base_cam.len() != 16 {
         return Err("K must be 9, T_base_cam 16".to_string());
     }
@@ -104,9 +102,8 @@ pub(crate) fn ray_plane_impl(
         .all(|x| x.is_finite())
         || !u.is_finite()
         || !v.is_finite()
-        || !plane_z.is_finite()
     {
-        return Err("ray_plane inputs must be finite".to_string());
+        return Err("ray inputs must be finite".to_string());
     }
     if k[0].abs() < 1e-12 || k[4].abs() < 1e-12 {
         return Err("camera focal length (K[0,0], K[1,1]) must be non-zero".to_string());
@@ -116,6 +113,7 @@ pub(crate) fn ray_plane_impl(
     let (x, y) = undistort(xd, yd, dist).map_err(|e| e.to_string())?;
 
     let t = t_base_cam;
+    let origin = [t[3], t[7], t[11]];
     let mut d = [
         t[0] * x + t[1] * y + t[2],
         t[4] * x + t[5] * y + t[6],
@@ -128,18 +126,83 @@ pub(crate) fn ray_plane_impl(
     for c in d.iter_mut() {
         *c /= norm;
     }
+    Ok((origin, d))
+}
+
+/// Intersect a pixel ray with horizontal plane `z = plane_z` (`extrinsics.ray_plane`).
+/// Returns `(point_xyz, distance_m, grazing_deg)`.
+pub(crate) fn ray_plane_impl(
+    k: &[f64],
+    dist: &[f64],
+    t_base_cam: &[f64],
+    u: f64,
+    v: f64,
+    plane_z: f64,
+) -> Result<([f64; 3], f64, f64), String> {
+    if !plane_z.is_finite() {
+        return Err("ray_plane inputs must be finite".to_string());
+    }
+    let (origin, d) = ray_base_impl(k, dist, t_base_cam, u, v)?;
     if d[2].abs() < 1e-6 {
         return Err("the ray is parallel to the table plane".to_string());
     }
-    let distance = (plane_z - t[11]) / d[2];
+    let distance = (plane_z - origin[2]) / d[2];
     if !distance.is_finite() || distance <= 0.0 {
         return Err("the ray points away from the table plane".to_string());
     }
     let point = [
-        t[3] + distance * d[0],
-        t[7] + distance * d[1],
-        t[11] + distance * d[2],
+        origin[0] + distance * d[0],
+        origin[1] + distance * d[1],
+        origin[2] + distance * d[2],
     ];
     let grazing = d[2].abs().min(1.0).asin().to_degrees();
     Ok((point, distance, grazing))
+}
+
+/// Triangulate a 3D base-frame point from two calibrated camera pixel rays
+/// (exact midpoint port of `apps/host/web/geometry.js:triangulateRays`).
+pub(crate) fn triangulate_pixel_impl(
+    k1: &[f64],
+    dist1: &[f64],
+    t_base_cam1: &[f64],
+    u1: f64,
+    v1: f64,
+    k2: &[f64],
+    dist2: &[f64],
+    t_base_cam2: &[f64],
+    u2: f64,
+    v2: f64,
+) -> Result<serde_json::Value, String> {
+    let (o1, d1) = ray_base_impl(k1, dist1, t_base_cam1, u1, v1)?;
+    let (o2, d2) = ray_base_impl(k2, dist2, t_base_cam2, u2, v2)?;
+    let w0 = [o1[0] - o2[0], o1[1] - o2[1], o1[2] - o2[2]];
+    let b = d1[0] * d2[0] + d1[1] * d2[1] + d1[2] * d2[2];
+    let d = d1[0] * w0[0] + d1[1] * w0[1] + d1[2] * w0[2];
+    let e = d2[0] * w0[0] + d2[1] * w0[1] + d2[2] * w0[2];
+    let denom = 1.0 - b * b;
+    let angle_deg = b.abs().min(1.0).acos().to_degrees();
+    if denom < 1e-4 || angle_deg < 3.0 {
+        return Err(format!(
+            "the two camera rays are nearly parallel ({angle_deg:.1} deg)"
+        ));
+    }
+    let s = (b * e - d) / denom;
+    let t = (e - b * d) / denom;
+    if !(s > 0.05) || !(t > 0.05) {
+        return Err("triangulated point lies behind one of the cameras".to_string());
+    }
+    let p1 = [o1[0] + s * d1[0], o1[1] + s * d1[1], o1[2] + s * d1[2]];
+    let p2 = [o2[0] + t * d2[0], o2[1] + t * d2[1], o2[2] + t * d2[2]];
+    let dx = p1[0] - p2[0];
+    let dy = p1[1] - p2[1];
+    let dz = p1[2] - p2[2];
+    let skew_m = (dx * dx + dy * dy + dz * dz).sqrt();
+    Ok(serde_json::json!({
+        "point": [0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1]), 0.5 * (p1[2] + p2[2])],
+        "skew_m": skew_m,
+        "skew_mm": skew_m * 1000.0,
+        "angle_deg": angle_deg,
+        "depth1_m": s,
+        "depth2_m": t,
+    }))
 }

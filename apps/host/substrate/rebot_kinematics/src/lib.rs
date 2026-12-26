@@ -774,6 +774,27 @@ fn rebot_plan_so101_home(
     pgrx::JsonB(so101_plan::plan_so101_home_json(&start_q, &options.0))
 }
 
+/// Dual-camera stereo ray triangulation (`geometry.js:triangulateRays`).
+#[pg_extern(immutable, parallel_safe)]
+fn rebot_triangulate_pixel(
+    k1: Vec<f64>,
+    dist1: Vec<f64>,
+    t_base_cam1: Vec<f64>,
+    u1: f64,
+    v1: f64,
+    k2: Vec<f64>,
+    dist2: Vec<f64>,
+    t_base_cam2: Vec<f64>,
+    u2: f64,
+    v2: f64,
+) -> pgrx::JsonB {
+    let val = camera::triangulate_pixel_impl(
+        &k1, &dist1, &t_base_cam1, u1, v1, &k2, &dist2, &t_base_cam2, u2, v2,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    pgrx::JsonB(val)
+}
+
 #[cfg(any(test, feature = "pg_test"))]
 #[pg_schema]
 mod tests {

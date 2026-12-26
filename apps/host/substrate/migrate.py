@@ -18,6 +18,7 @@ import psycopg
 HERE = Path(__file__).resolve().parent
 MIGRATIONS_DIR = HERE / "migrations"
 DEFAULT_URDF = HERE.parent / "app" / "cad" / "ReBot_Arm_RS.urdf"
+DEFAULT_SO101_URDF = HERE.parent / "app" / "cad" / "SO101_Arm.urdf"
 
 
 def migrate(dsn: str, urdf_path: Path | None = DEFAULT_URDF, force: bool = False) -> list[str]:
@@ -52,12 +53,27 @@ def migrate(dsn: str, urdf_path: Path | None = DEFAULT_URDF, force: bool = False
             urdf_text = urdf_path.read_text(encoding="utf-8")
             model_id = "rebot-arm-rs-" + hashlib.sha256(urdf_text.encode("utf-8")).hexdigest()[:12]
             with conn.transaction():
-                exists = conn.execute("SELECT 1 FROM world.robot_model LIMIT 1").fetchone()
+                exists = conn.execute(
+                    "SELECT 1 FROM world.robot_model WHERE lower(model_id) NOT LIKE 'so101%' LIMIT 1"
+                ).fetchone()
                 if not exists:
                     conn.execute(
                         "INSERT INTO world.robot_model(model_id, urdf) VALUES (%s, %s) "
                         "ON CONFLICT (model_id) DO NOTHING",
                         (model_id, urdf_text),
+                    )
+        if DEFAULT_SO101_URDF.is_file():
+            so_text = DEFAULT_SO101_URDF.read_text(encoding="utf-8")
+            so_model_id = "so101-arm-" + hashlib.sha256(so_text.encode("utf-8")).hexdigest()[:12]
+            with conn.transaction():
+                exists = conn.execute(
+                    "SELECT 1 FROM world.robot_model WHERE lower(model_id) LIKE 'so101%' LIMIT 1"
+                ).fetchone()
+                if not exists:
+                    conn.execute(
+                        "INSERT INTO world.robot_model(model_id, urdf) VALUES (%s, %s) "
+                        "ON CONFLICT (model_id) DO NOTHING",
+                        (so_model_id, so_text),
                     )
     return applied
 
