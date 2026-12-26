@@ -359,6 +359,156 @@ class SubstrateStore:
             (exec_id, plan_id, arm_id, data, kp_key, json.dumps(summary or {})),
         )
 
+    def record_probe_telemetry(
+        self,
+        workspace_id: str,
+        exec_id: str,
+        plan_id: str,
+        arm_id: str,
+        data: bytes,
+        kp_key: str,
+        *,
+        aborted: bool = False,
+        so101_baseline: list[float] | None = None,
+        so101_samples: list[dict] | None = None,
+        thresholds: dict | None = None,
+    ) -> dict:
+        """Atomic telemetry persist + Rust pgrx grasp/probe eval + probe_observation insert."""
+        return self.scalar(
+            "SELECT evidence.record_probe_telemetry("
+            "%s, %s, %s, %s, %s, %s, %s, %s::float8[], %s::jsonb, %s::jsonb)",
+            (
+                workspace_id,
+                exec_id,
+                plan_id,
+                arm_id,
+                data,
+                kp_key,
+                bool(aborted),
+                so101_baseline,
+                json.dumps(so101_samples) if so101_samples is not None else None,
+                json.dumps(thresholds) if thresholds is not None else None,
+            ),
+        )
+
+    def regrade_probe_observations(
+        self,
+        workspace_id: str = "default",
+        *,
+        probe_kind: str | None = None,
+        thresholds: dict | None = None,
+        limit: int = 200,
+    ) -> list[dict]:
+        """Retroactively re-evaluate historical B601 telemetry rows with custom thresholds."""
+        with self.conn() as c:
+            rows = c.execute(
+                "SELECT plan_id, exec_id, probe_kind, verdict, probe_result "
+                "FROM evidence.regrade_probe_observations(%s, %s, %s::jsonb, %s)",
+                (
+                    workspace_id,
+                    probe_kind,
+                    json.dumps(thresholds) if thresholds is not None else None,
+                    int(limit),
+                ),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def plan_so101_one(
+        self,
+        workspace_id: str,
+        pose: dict | list,
+        targets: list[dict],
+        options: dict | None = None,
+        gripper_mode: str = "none",
+        arm_id: str = "so101",
+    ) -> dict:
+        """Single-round-trip SO-101 trajectory plan + persistence via rebot_plan_so101."""
+        return self.scalar(
+            "SELECT plan_so101_one(%s, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s)",
+            (
+                workspace_id,
+                json.dumps(pose),
+                json.dumps(targets),
+                json.dumps(options or {}),
+                str(gripper_mode or "none"),
+                arm_id,
+            ),
+        )
+
+    def plan_so101_home_one(
+        self,
+        workspace_id: str,
+        pose: dict | list,
+        options: dict | None = None,
+        arm_id: str = "so101",
+    ) -> dict:
+        """Single-round-trip SO-101 safe lift-then-fold return-home plan + persistence."""
+        return self.scalar(
+            "SELECT plan_so101_home_one(%s, %s::jsonb, %s::jsonb, %s)",
+            (workspace_id, json.dumps(pose), json.dumps(options or {}), arm_id),
+        )
+
+    def upsert_object_prior(self, workspace_id: str, doc: dict) -> dict:
+        """Rolling EWMA object prior upsert (with optional 768-d pgvector embedding)."""
+        return self.scalar(
+            "SELECT world.upsert_object_prior(%s, %s::jsonb)",
+            (workspace_id, json.dumps(doc)),
+        )
+
+    def lookup_object_prior(
+        self,
+        workspace_id: str,
+        *,
+        object_key: str | None = None,
+        cap_diameter_mm: float | None = None,
+        tolerance_mm: float = 4.0,
+        embedding: list[float] | None = None,
+        max_cosine_dist: float = 0.25,
+    ) -> dict | None:
+        """Lookup object prior by exact key -> pgvector visual similarity -> diameter."""
+        emb_lit = (
+            "[" + ",".join(f"{float(v):.6f}" for v in embedding) + "]"
+            if embedding is not None else None
+        )
+        return self.scalar(
+            "SELECT world.lookup_object_prior(%s, %s, %s, %s, %s::vector, %s)",
+            (
+                workspace_id,
+                object_key,
+                cap_diameter_mm,
+                float(tolerance_mm),
+                emb_lit,
+                float(max_cosine_dist),
+            ),
+        )
+
+    def record_probe_routing_run(
+        self,
+        workspace_id: str,
+        *,
+        model: str,
+        mode: str,
+        git_sha: str | None,
+        llm_host: str | None,
+        duration_s: float,
+        cases: list[dict],
+        meta: dict | None = None,
+    ) -> dict:
+        """Persist one probe-routing eval run and all per-scenario case results."""
+        return self.scalar(
+            "SELECT eval.record_probe_routing_run(%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb)",
+            (
+                workspace_id,
+                model,
+                mode,
+                git_sha,
+                llm_host,
+                float(duration_s),
+                json.dumps(cases),
+                json.dumps(meta or {}),
+            ),
+        )
+
     def read_robot_urdf(self) -> str | None:
         return self.scalar("SELECT urdf FROM world.robot_model ORDER BY created_at LIMIT 1")
 

@@ -18,7 +18,9 @@ mod mesh_collision;
 mod meshes;
 mod model;
 mod plan;
+mod probe;
 mod so101_meshes;
+mod so101_plan;
 
 pub(crate) use config::Config;
 use config::{json_finite, json_pos_usize};
@@ -712,6 +714,64 @@ fn rebot_inter_arm_path_safe(
         "so101_link": worst_s,
         "samples_checked": n,
     }))
+}
+
+/// Summarize B601 motor-7 grasp contact/stiffness/deformation/slip telemetry.
+#[pg_extern(immutable, parallel_safe)]
+fn rebot_summarize_grasp_telemetry(telemetry: pgrx::JsonB) -> pgrx::JsonB {
+    pgrx::JsonB(probe::summarize_grasp_telemetry(&telemetry.0))
+}
+
+/// Detect the highest-priority probe window plan in a planned B601 trajectory.
+#[pg_extern(immutable, parallel_safe)]
+fn rebot_detect_probe_plan(urdf: &str, trajectory: pgrx::JsonB) -> pgrx::JsonB {
+    pgrx::JsonB(probe::detect_probe_plan(urdf, &trajectory.0))
+}
+
+/// Evaluate fail-closed proprioceptive probe telemetry against a planned trajectory.
+#[pg_extern(immutable, parallel_safe)]
+fn rebot_evaluate_probe(
+    urdf: &str,
+    trajectory: pgrx::JsonB,
+    telemetry: pgrx::JsonB,
+    so101_baseline: default!(Option<Vec<f64>>, "NULL"),
+    so101_samples: default!(Option<pgrx::JsonB>, "NULL"),
+    thresholds: default!(Option<pgrx::JsonB>, "NULL"),
+) -> pgrx::JsonB {
+    pgrx::JsonB(probe::evaluate_trajectory_probe(
+        urdf,
+        &trajectory.0,
+        &telemetry.0,
+        so101_baseline.as_deref(),
+        so101_samples.as_ref().map(|j| &j.0),
+        thresholds.as_ref().map(|j| &j.0),
+    ))
+}
+
+/// Forward kinematics JSON for SO-101 (`gripper_frame_link` in `base_link` frame).
+#[pg_extern(immutable, parallel_safe)]
+fn rebot_so101_fk_pose(q5: Vec<f64>) -> pgrx::JsonB {
+    pgrx::JsonB(so101_plan::fk_json(&q5))
+}
+
+/// Plan a 5-DOF + gripper SO-101 trajectory (`rebot-joint-trajectory` JSON + summary).
+#[pg_extern(immutable, parallel_safe)]
+fn rebot_plan_so101(
+    start_q: Vec<f64>,
+    targets: pgrx::JsonB,
+    options: default!(pgrx::JsonB, "'{}'::jsonb"),
+    gripper_mode: default!(&str, "'none'"),
+) -> pgrx::JsonB {
+    pgrx::JsonB(so101_plan::plan_so101_json(&start_q, &targets.0, &options.0, gripper_mode))
+}
+
+/// Plan a collision-aware lift-then-fold SO-101 return-to-home trajectory.
+#[pg_extern(immutable, parallel_safe)]
+fn rebot_plan_so101_home(
+    start_q: Vec<f64>,
+    options: default!(pgrx::JsonB, "'{}'::jsonb"),
+) -> pgrx::JsonB {
+    pgrx::JsonB(so101_plan::plan_so101_home_json(&start_q, &options.0))
 }
 
 #[cfg(any(test, feature = "pg_test"))]

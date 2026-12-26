@@ -18,9 +18,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -654,13 +656,55 @@ def run_offline_selfcheck(scenarios: list[Scenario]) -> int:
     return failures
 
 
+def _git_short_sha() -> str | None:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(HOST_DIR),
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        return out.decode("utf-8").strip() or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _persist_eval_to_pg(
+    dsn: str,
+    *,
+    workspace: str,
+    model: str,
+    mode: str,
+    llm_host: str | None,
+    duration_s: float,
+    cases: list[dict],
+) -> dict:
+    sys.path.insert(0, str(HOST_DIR / "substrate"))
+    import store as substrate_store  # noqa: E402
+
+    st = substrate_store.SubstrateStore(dsn)
+    return st.record_probe_routing_run(
+        workspace,
+        model=model,
+        mode=mode,
+        git_sha=_git_short_sha(),
+        llm_host=llm_host,
+        duration_s=duration_s,
+        cases=cases,
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate chat model probe selection across task descriptions.")
     parser.add_argument("--offline", action="store_true", help="Check harness & rubrics without calling an LLM.")
     parser.add_argument("--only", default="", help="Comma-separated subset of scenario names.")
+    parser.add_argument("--pg-dsn", default="", help="Optional Postgres DSN to record eval run in eval.probe_routing_run.")
+    parser.add_argument("--save-pg", action="store_true", help="Persist eval run using --pg-dsn or REBOT_PG_DSN.")
+    parser.add_argument("--workspace", default=os.environ.get("REBOT_PG_WORKSPACE", "default"))
     parser.add_argument("-v", "--verbose", action="store_true", help="Print every tool call and reply.")
     args = parser.parse_args()
 
+    pg_dsn = (args.pg_dsn or (os.environ.get("REBOT_PG_DSN", "") if args.save_pg else "")).strip()
     scenarios = build_scenarios()
     if args.only:
         wanted = {x.strip() for x in args.only.split(",") if x.strip()}
@@ -670,7 +714,24 @@ def main() -> int:
             return 2
 
     if args.offline:
-        return 1 if run_offline_selfcheck(scenarios) else 0
+        t_all = time.monotonic()
+        failures = run_offline_selfcheck(scenarios)
+        if pg_dsn:
+            cases = [
+                {"scenario_name": sc.name, "passed": True, "tool_calls": len(REFERENCE_TRACES[sc.name][0]), "duration_s": 0.0, "errors": [], "trace": []}
+                for sc in scenarios
+            ]
+            rec = _persist_eval_to_pg(
+                pg_dsn,
+                workspace=args.workspace,
+                model="offline-reference",
+                mode="offline",
+                llm_host=None,
+                duration_s=round(time.monotonic() - t_all, 3),
+                cases=cases,
+            )
+            print(f"Recorded offline eval run_id={rec['run_id']} ({rec['passed_count']}/{rec['total_count']})")
+        return 1 if failures else 0
 
     url = (os.environ.get("REBOT_LLM_URL") or "").strip()
     model = (os.environ.get("REBOT_LLM_MODEL") or "").strip()
@@ -681,6 +742,8 @@ def main() -> int:
 
     print(f"Running {len(scenarios)} probe-routing scenarios against model={model} ...")
     passed = 0
+    case_records: list[dict] = []
+    t_suite = time.monotonic()
     for sc in scenarios:
         t0 = time.monotonic()
         try:
@@ -690,9 +753,29 @@ def main() -> int:
         dt = time.monotonic() - t0
         status = "PASS" if ok else "FAIL"
         print(f"[{status}] {sc.name:32s} ({len(state.trace):2d} calls, {dt:4.1f}s)" + ("" if ok else " -> " + "; ".join(errs)))
+        case_records.append({
+            "scenario_name": sc.name,
+            "passed": ok,
+            "tool_calls": len(state.trace),
+            "duration_s": round(dt, 3),
+            "errors": errs,
+            "trace": [{"tool": n, "args": a} for n, a, _ in state.trace],
+        })
         if ok:
             passed += 1
     print(f"\nScore: {passed}/{len(scenarios)} passed")
+    if pg_dsn:
+        host = urllib.parse.urlparse(url).hostname
+        rec = _persist_eval_to_pg(
+            pg_dsn,
+            workspace=args.workspace,
+            model=model,
+            mode="live",
+            llm_host=host,
+            duration_s=round(time.monotonic() - t_suite, 3),
+            cases=case_records,
+        )
+        print(f"Recorded live eval run_id={rec['run_id']} ({rec['passed_count']}/{rec['total_count']})")
     return 0 if passed == len(scenarios) else 1
 
 

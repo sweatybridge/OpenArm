@@ -83,6 +83,17 @@ def validate_prior_fields(body: dict) -> dict:
     if payload_class is not None:
         meta["payload_class"] = payload_class
 
+    raw_emb = body.get("embedding")
+    embedding: list[float] | None = None
+    if raw_emb is not None:
+        if not isinstance(raw_emb, list) or len(raw_emb) != 768:
+            raise ValueError("'embedding' must be a list of 768 finite numbers")
+        embedding = []
+        for x in raw_emb:
+            if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(float(x)):
+                raise ValueError("'embedding' must contain only finite numbers")
+            embedding.append(float(x))
+
     out = {
         "object_key": key,
         "label": str(body.get("label") or key)[:120],
@@ -94,9 +105,14 @@ def validate_prior_fields(body: dict) -> dict:
         "uncap_step_deg": _opt_finite(body.get("uncap_step_deg"), "uncap_step_deg", 15.0, 180.0),
         "breakaway_tq6_nm": _opt_finite(body.get("breakaway_tq6_nm"), "breakaway_tq6_nm", 0.0, 20.0),
         "pitch_mm_per_rev": _opt_finite(body.get("pitch_mm_per_rev"), "pitch_mm_per_rev", 0.0, 10.0),
+        "closure_type": closure,
+        "payload_class": payload_class,
+        "last_verdict": str(body.get("last_verdict") or "")[:80] or None,
         "last_plan_id": str(body.get("last_plan_id") or "")[:64] or None,
         "meta": meta,
     }
+    if embedding is not None:
+        out["embedding"] = embedding
     return out
 
 
@@ -159,12 +175,23 @@ class ObjectPriorStore:
                         "SELECT object_key, label, cap_diameter_mm, stiffness_nm_per_rad, "
                         "recommended_force_profile, recommended_max_torque_nm, "
                         "uncap_turns, uncap_step_deg, breakaway_tq6_nm, pitch_mm_per_rev, "
-                        "sample_count, last_plan_id, meta, updated_at "
+                        "sample_count, last_plan_id, meta, updated_at, closure_type, payload_class "
                         "FROM world.object_priors WHERE workspace_id = %s "
                         "ORDER BY updated_at DESC LIMIT %s",
                         (self.workspace_id, lim),
                     ).fetchall()
-                return [self._row_to_dict(r) for r in rows]
+                out = []
+                for r in rows:
+                    if isinstance(r, dict):
+                        out.append(self._row_to_dict(r))
+                    else:
+                        d = self._row_to_dict(r[:14])
+                        if len(r) > 14 and r[14] is not None:
+                            d["closure_type"] = r[14]
+                        if len(r) > 15 and r[15] is not None:
+                            d["payload_class"] = r[15]
+                        out.append(d)
+                return out
             except Exception as exc:  # noqa: BLE001
                 logging.warning("PG object_priors list failed, falling back to file: %s", exc)
         items = [self._row_to_dict(v) for v in self._read_file().values()]
@@ -177,44 +204,39 @@ class ObjectPriorStore:
         object_key: str | None = None,
         cap_diameter_mm: float | None = None,
         tolerance_mm: float = 4.0,
+        embedding: list[float] | None = None,
+        max_cosine_dist: float = 0.25,
     ) -> dict | None:
         key = normalize_object_key(object_key) if object_key else None
         diam = _opt_finite(cap_diameter_mm, "cap_diameter_mm", 5.0, 120.0) if cap_diameter_mm is not None else None
         tol = max(0.5, min(25.0, float(tolerance_mm)))
+        emb_lit = None
+        if embedding is not None:
+            if not isinstance(embedding, list) or len(embedding) != 768:
+                raise ValueError("'embedding' must be a list of 768 finite numbers")
+            emb_lit = "[" + ",".join(f"{float(v):.6f}" for v in embedding) + "]"
 
         if self.pg_store is not None:
             try:
+                if hasattr(self.pg_store, "lookup_object_prior"):
+                    found = self.pg_store.lookup_object_prior(
+                        self.workspace_id,
+                        object_key=key,
+                        cap_diameter_mm=diam,
+                        tolerance_mm=tol,
+                        embedding=embedding,
+                        max_cosine_dist=max_cosine_dist,
+                    )
+                    if found is not None:
+                        return self._row_to_dict(found)
+                    return None
                 with self._pg_conn() as conn:
-                    if key:
-                        row = conn.execute(
-                            "SELECT object_key, label, cap_diameter_mm, stiffness_nm_per_rad, "
-                            "recommended_force_profile, recommended_max_torque_nm, "
-                            "uncap_turns, uncap_step_deg, breakaway_tq6_nm, pitch_mm_per_rev, "
-                            "sample_count, last_plan_id, meta, updated_at "
-                            "FROM world.object_priors WHERE workspace_id = %s AND object_key = %s",
-                            (self.workspace_id, key),
-                        ).fetchone()
-                        if row is not None:
-                            out = self._row_to_dict(row)
-                            out["match_kind"] = "exact_key"
-                            return out
-                    if diam is not None:
-                        row = conn.execute(
-                            "SELECT object_key, label, cap_diameter_mm, stiffness_nm_per_rad, "
-                            "recommended_force_profile, recommended_max_torque_nm, "
-                            "uncap_turns, uncap_step_deg, breakaway_tq6_nm, pitch_mm_per_rev, "
-                            "sample_count, last_plan_id, meta, updated_at "
-                            "FROM world.object_priors "
-                            "WHERE workspace_id = %s AND cap_diameter_mm IS NOT NULL "
-                            "  AND abs(cap_diameter_mm - %s) <= %s "
-                            "ORDER BY abs(cap_diameter_mm - %s) ASC, updated_at DESC LIMIT 1",
-                            (self.workspace_id, diam, tol, diam),
-                        ).fetchone()
-                        if row is not None:
-                            out = self._row_to_dict(row)
-                            out["match_kind"] = "diameter_mm"
-                            return out
-                return None
+                    row = conn.execute(
+                        "SELECT world.lookup_object_prior(%s, %s, %s, %s, %s::vector, %s) AS res",
+                        (self.workspace_id, key, diam, tol, emb_lit, float(max_cosine_dist)),
+                    ).fetchone()
+                val = row["res"] if isinstance(row, dict) else (row[0] if row else None)
+                return self._row_to_dict(val) if isinstance(val, dict) else None
             except Exception as exc:  # noqa: BLE001
                 logging.warning("PG object_priors lookup failed, falling back to file: %s", exc)
 
@@ -245,50 +267,18 @@ class ObjectPriorStore:
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if self.pg_store is not None:
             try:
+                if hasattr(self.pg_store, "upsert_object_prior"):
+                    res = self.pg_store.upsert_object_prior(self.workspace_id, fields)
+                    if isinstance(res, dict):
+                        return self._row_to_dict(res)
                 with self._pg_conn() as conn:
                     row = conn.execute(
-                        "INSERT INTO world.object_priors ("
-                        "  workspace_id, object_key, label, cap_diameter_mm, stiffness_nm_per_rad, "
-                        "  recommended_force_profile, recommended_max_torque_nm, "
-                        "  uncap_turns, uncap_step_deg, breakaway_tq6_nm, pitch_mm_per_rev, "
-                        "  sample_count, last_plan_id, meta, updated_at"
-                        ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s::jsonb, now()) "
-                        "ON CONFLICT (workspace_id, object_key) DO UPDATE SET "
-                        "  label = COALESCE(NULLIF(EXCLUDED.label, ''), world.object_priors.label), "
-                        "  cap_diameter_mm = COALESCE(EXCLUDED.cap_diameter_mm, world.object_priors.cap_diameter_mm), "
-                        "  stiffness_nm_per_rad = COALESCE(EXCLUDED.stiffness_nm_per_rad, world.object_priors.stiffness_nm_per_rad), "
-                        "  recommended_force_profile = COALESCE(EXCLUDED.recommended_force_profile, world.object_priors.recommended_force_profile), "
-                        "  recommended_max_torque_nm = COALESCE(EXCLUDED.recommended_max_torque_nm, world.object_priors.recommended_max_torque_nm), "
-                        "  uncap_turns = COALESCE(EXCLUDED.uncap_turns, world.object_priors.uncap_turns), "
-                        "  uncap_step_deg = COALESCE(EXCLUDED.uncap_step_deg, world.object_priors.uncap_step_deg), "
-                        "  breakaway_tq6_nm = COALESCE(EXCLUDED.breakaway_tq6_nm, world.object_priors.breakaway_tq6_nm), "
-                        "  pitch_mm_per_rev = COALESCE(EXCLUDED.pitch_mm_per_rev, world.object_priors.pitch_mm_per_rev), "
-                        "  sample_count = world.object_priors.sample_count + 1, "
-                        "  last_plan_id = COALESCE(EXCLUDED.last_plan_id, world.object_priors.last_plan_id), "
-                        "  meta = world.object_priors.meta || EXCLUDED.meta, "
-                        "  updated_at = now() "
-                        "RETURNING object_key, label, cap_diameter_mm, stiffness_nm_per_rad, "
-                        "  recommended_force_profile, recommended_max_torque_nm, "
-                        "  uncap_turns, uncap_step_deg, breakaway_tq6_nm, pitch_mm_per_rev, "
-                        "  sample_count, last_plan_id, meta, updated_at",
-                        (
-                            self.workspace_id,
-                            fields["object_key"],
-                            fields["label"],
-                            fields["cap_diameter_mm"],
-                            fields["stiffness_nm_per_rad"],
-                            fields["recommended_force_profile"],
-                            fields["recommended_max_torque_nm"],
-                            fields["uncap_turns"],
-                            fields["uncap_step_deg"],
-                            fields["breakaway_tq6_nm"],
-                            fields["pitch_mm_per_rev"],
-                            fields["last_plan_id"],
-                            json.dumps(fields["meta"]),
-                        ),
+                        "SELECT world.upsert_object_prior(%s, %s::jsonb) AS res",
+                        (self.workspace_id, json.dumps(fields)),
                     ).fetchone()
-                if row is not None:
-                    return self._row_to_dict(row)
+                val = row["res"] if isinstance(row, dict) else (row[0] if row else None)
+                if isinstance(val, dict):
+                    return self._row_to_dict(val)
             except Exception as exc:  # noqa: BLE001
                 logging.warning("PG object_priors upsert failed, falling back to file: %s", exc)
 

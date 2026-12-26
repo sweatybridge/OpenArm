@@ -56,6 +56,7 @@ SUBSTRATE_PY_TESTS = [
     "test_pg_trace.py",
     "test_pg_evidence.py",
     "test_extract.py",
+    "test_pg_probes_and_so101.py",
 ]
 
 PLANNER_PY_TESTS = [

@@ -779,14 +779,46 @@ def plan_targets(body):
         spec = get_arm_spec(arm_id)
         if spec.kind == "so101":
             started = time.time()
-            try:
-                payload, summary = multi_arm.plan_so101_request(body, spec)
-            except (ValueError, RuntimeError) as error:
-                raise GatewayError(str(error), 422) from error
-            inter_arm = _check_partner_static_clearance(body, spec.arm_id, payload)
-            plan_id = new_id()
-            summary["compute_s"] = round(time.time() - started, 3)
-            location, size = _save_plan_payload(plan_id, spec.arm_id, payload, summary)
+            mirror = pg_mirror()
+            pg_plan_res = None
+            if mirror is not None and hasattr(mirror.store, "plan_so101_one"):
+                try:
+                    pose = body.get("pose")
+                    if pose is None:
+                        pose = multi_arm.dump_arm_pose(spec)
+                    opts = dict(body.get("options")) if isinstance(body.get("options"), dict) else {}
+                    opts["frame"] = str(body.get("frame") or "arm").lower()
+                    opts["base_pose"] = list(multi_arm.parse_base_pose(body.get("base_pose"), spec.base_pose))
+                    if body.get("start_delay_s") is not None and "start_delay_s" not in opts:
+                        opts["start_delay_s"] = body["start_delay_s"]
+                    pg_plan_res = mirror.store.plan_so101_one(
+                        PG_WORKSPACE,
+                        pose,
+                        body.get("targets"),
+                        opts,
+                        str(body.get("gripper") or "none").lower(),
+                        spec.arm_id,
+                    )
+                except Exception as error:
+                    if _is_db_outage(error):
+                        raise GatewayError(str(error), 503) from error
+                    raise GatewayError(str(error), 422) from error
+            if isinstance(pg_plan_res, dict) and pg_plan_res.get("plan_id"):
+                payload = pg_plan_res["payload"]
+                summary = dict(pg_plan_res["summary"])
+                plan_id = pg_plan_res["plan_id"]
+                inter_arm = _check_partner_static_clearance(body, spec.arm_id, payload)
+                summary["compute_s"] = round(time.time() - started, 3)
+                location, size = "pg:evidence.plan/%s" % plan_id, 0
+            else:
+                try:
+                    payload, summary = multi_arm.plan_so101_request(body, spec)
+                except (ValueError, RuntimeError) as error:
+                    raise GatewayError(str(error), 422) from error
+                inter_arm = _check_partner_static_clearance(body, spec.arm_id, payload)
+                plan_id = new_id()
+                summary["compute_s"] = round(time.time() - started, 3)
+                location, size = _save_plan_payload(plan_id, spec.arm_id, payload, summary)
             resp = {
                 "ok": True,
                 "id": plan_id,
@@ -1178,14 +1210,39 @@ def home_arm_request(body):
             400,
         )
     started = time.time()
-    try:
-        payload, summary = multi_arm.plan_so101_home_request(body, spec)
-    except (ValueError, RuntimeError) as error:
-        raise GatewayError(str(error), 422) from error
-    inter_arm = _check_partner_static_clearance(body, spec.arm_id, payload)
-    plan_id = new_id()
-    summary["compute_s"] = round(time.time() - started, 3)
-    location, size = _save_plan_payload(plan_id, spec.arm_id, payload, summary)
+    mirror = pg_mirror()
+    pg_home_res = None
+    if mirror is not None and hasattr(mirror.store, "plan_so101_home_one"):
+        try:
+            pose = body.get("pose")
+            if pose is None:
+                pose = multi_arm.dump_arm_pose(spec)
+            opts = dict(body.get("options")) if isinstance(body.get("options"), dict) else {}
+            if body.get("home_q") is not None and "home_q" not in opts:
+                opts["home_q"] = body["home_q"]
+            if body.get("start_delay_s") is not None and "start_delay_s" not in opts:
+                opts["start_delay_s"] = body["start_delay_s"]
+            pg_home_res = mirror.store.plan_so101_home_one(PG_WORKSPACE, pose, opts, spec.arm_id)
+        except Exception as error:
+            if _is_db_outage(error):
+                raise GatewayError(str(error), 503) from error
+            raise GatewayError(str(error), 422) from error
+    if isinstance(pg_home_res, dict) and pg_home_res.get("plan_id"):
+        payload = pg_home_res["payload"]
+        summary = dict(pg_home_res["summary"])
+        plan_id = pg_home_res["plan_id"]
+        inter_arm = _check_partner_static_clearance(body, spec.arm_id, payload)
+        summary["compute_s"] = round(time.time() - started, 3)
+        location, size = "pg:evidence.plan/%s" % plan_id, 0
+    else:
+        try:
+            payload, summary = multi_arm.plan_so101_home_request(body, spec)
+        except (ValueError, RuntimeError) as error:
+            raise GatewayError(str(error), 422) from error
+        inter_arm = _check_partner_static_clearance(body, spec.arm_id, payload)
+        plan_id = new_id()
+        summary["compute_s"] = round(time.time() - started, 3)
+        location, size = _save_plan_payload(plan_id, spec.arm_id, payload, summary)
 
     if body.get("dry_run") or body.get("plan_only"):
         resp = {
@@ -1481,7 +1538,44 @@ def execute_one(body):
     # The full log as the edge sent it goes to disk for the oracle; the same
     # (already downsampled) block rides in the response next to executed/log.
     telemetry = payload.get("telemetry")
-    save_telemetry(plan_id, telemetry)
+    with so101_samples_lock:
+        so101_snapshot = list(so101_probe_samples)
+
+    pg_probe_done = False
+    pg_gs = None
+    pg_pr = None
+    mirror = pg_mirror()
+    if (
+        mirror is not None
+        and spec.kind == "b601"
+        and isinstance(telemetry, dict)
+        and hasattr(mirror.store, "record_probe_telemetry")
+    ):
+        try:
+            raw_tel = json.dumps(telemetry, separators=(",", ":")).encode("utf-8")
+            thresh_arg = body.get("probe_thresholds") if isinstance(body.get("probe_thresholds"), dict) else None
+            rec = mirror.store.record_probe_telemetry(
+                PG_WORKSPACE,
+                plan_id,
+                plan_id,
+                PG_ARM,
+                raw_tel,
+                sweep.format_kp_spec(telemetry.get("kp")),
+                aborted=aborted,
+                so101_baseline=so101_baseline_loads,
+                so101_samples=so101_snapshot or None,
+                thresholds=thresh_arg,
+            )
+            if isinstance(rec, dict):
+                pg_gs = rec.get("grasp_summary")
+                pg_pr = rec.get("probe_result")
+                pg_probe_done = True
+        except Exception as exc:  # noqa: BLE001 - §8.4: DB failure never fails a move
+            logging.warning("PG record_probe_telemetry for %s failed, falling back to Python: %s", plan_id, exc)
+
+    if not pg_probe_done:
+        save_telemetry(plan_id, telemetry)
+
     answer = {
         "ok": not aborted,
         "id": plan_id,
@@ -1498,26 +1592,30 @@ def execute_one(body):
         )
     if telemetry is not None:
         answer["telemetry"] = telemetry
-        gs = summarize_grasp_telemetry(telemetry)
-        if gs is not None:
-            answer["grasp_summary"] = gs
-        if probe_plan is not None and not aborted:
-            try:
-                thresh = uncap_probe.parse_thresholds(body.get("probe_thresholds"))
-            except ValueError:
-                thresh = uncap_probe.ProbeThresholds()
-            with so101_samples_lock:
-                so101_snapshot = list(so101_probe_samples)
-            pr = probe_telemetry.evaluate_trajectory_probe(
-                trajectory,
-                telemetry,
-                probe_plan=probe_plan,
-                so101_baseline_loads=so101_baseline_loads,
-                so101_probe_samples=so101_snapshot,
-                uncap_thresholds=thresh,
-            )
-            if pr is not None:
-                answer["probe_result"] = pr
+        if pg_probe_done:
+            if pg_gs is not None:
+                answer["grasp_summary"] = pg_gs
+            if pg_pr is not None:
+                answer["probe_result"] = pg_pr
+        else:
+            gs = summarize_grasp_telemetry(telemetry)
+            if gs is not None:
+                answer["grasp_summary"] = gs
+            if probe_plan is not None and not aborted:
+                try:
+                    thresh = uncap_probe.parse_thresholds(body.get("probe_thresholds"))
+                except ValueError:
+                    thresh = uncap_probe.ProbeThresholds()
+                pr = probe_telemetry.evaluate_trajectory_probe(
+                    trajectory,
+                    telemetry,
+                    probe_plan=probe_plan,
+                    so101_baseline_loads=so101_baseline_loads,
+                    so101_probe_samples=so101_snapshot,
+                    uncap_thresholds=thresh,
+                )
+                if pr is not None:
+                    answer["probe_result"] = pr
     return answer
 
 
