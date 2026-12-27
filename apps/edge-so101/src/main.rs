@@ -18,14 +18,14 @@ mod trajectory;
 
 use std::collections::BTreeMap;
 use std::io::BufReader;
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use hebbian_so101::calibration::load_calibration_path;
 use hebbian_so101::config::{
     FeetechConfig, FeetechGripper, FeetechMotor, Gains, MotorCalibration,
@@ -35,9 +35,15 @@ use hebbian_so101::servo_registers::{RETURN_DELAY_TIME, position_gains};
 use hebbian_so101::settings::{FeetechSettings, Sign};
 use hebbian_so101::setup::So101Joint;
 
-use crate::http::{MAX_BODY_BYTES, Request, constant_time_eq, read_request, write_json_response};
+use crate::http::{
+    HEADER_READ_TIMEOUT, MAX_BODY_BYTES, Request, RequestHead, constant_time_eq,
+    read_request_body, read_request_head_from_stream, write_json_response,
+};
 use crate::mock_bus::MockServoBus;
-use crate::trajectory::{Trajectory, load_trajectory, parse_trajectory};
+use crate::trajectory::{
+    MAX_JOINT_STEP_RAD, MAX_PLAY_VEL_RAD_S, Trajectory, load_trajectory, parse_trajectory,
+    validate_trajectory_speed,
+};
 
 const DEFAULT_PORT: &str = "/dev/so101-arm";
 const DEFAULT_LISTEN: &str = "0.0.0.0:8082";
@@ -55,9 +61,47 @@ fn parse_voltage_preset(raw: &str) -> anyhow::Result<(f64, f64)> {
 }
 const GRIPPER_STALL_ERROR_RAD: f64 = 0.08;
 const GRIPPER_STALL_MIN_S: f64 = 0.15;
+const GRIPPER_STALL_MAX_S: f64 = 10.0;
 const GRIPPER_STALL_PROGRESS_RAD: f64 = 0.025;
 const MAX_START_AHEAD_MS: u64 = 30_000;
 const MAX_START_STALE_MS: u64 = 5_000;
+/// Maximum allowed discrepancy (rad) between measured joint angle and waypoint 0 before motion.
+const MAX_START_POSE_ERR_RAD: f64 = 0.35;
+const MIN_PLAY_SPEED: f64 = 0.1;
+const MAX_PLAY_SPEED_HW: f64 = 2.0;
+const MAX_PLAY_SPEED_MOCK: f64 = 5.0;
+const MAX_SMALL_BODY_BYTES: usize = 64 * 1024;
+const MAX_STOP_BODY_BYTES: usize = 4 * 1024;
+
+/// Async-signal-safe termination flag set by `SIGINT` / `SIGTERM` handlers.
+static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_termination_signal(_sig: std::ffi::c_int) {
+    SHUTDOWN_SIGNALED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() -> anyhow::Result<()> {
+    unsafe extern "C" {
+        fn signal(signum: std::ffi::c_int, handler: extern "C" fn(std::ffi::c_int)) -> usize;
+    }
+    const SIGINT: std::ffi::c_int = 2;
+    const SIGTERM: std::ffi::c_int = 15;
+    const SIG_ERR: usize = usize::MAX;
+    for (sig, name) in [(SIGINT, "SIGINT"), (SIGTERM, "SIGTERM")] {
+        let prev = unsafe { signal(sig, handle_termination_signal) };
+        if prev == SIG_ERR {
+            bail!("failed to install {name} signal handler");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn install_signal_handlers() -> anyhow::Result<()> {
+    Ok(())
+}
 
 /// Motion-progress-aware closing-stall latch for the SO-101 gripper (motor 6).
 /// Resets the stall dwell timer while the jaw is still actively closing so slow
@@ -89,7 +133,7 @@ impl GripperStallTracker {
         now: Instant,
         fast_test_mode: bool,
     ) -> Option<f64> {
-        if stall_s <= 0.0 || self.latched_angle.is_some() {
+        if !stall_s.is_finite() || stall_s <= 0.0 || self.latched_angle.is_some() {
             return None;
         }
         if meas_g - raw_grip > GRIPPER_STALL_ERROR_RAD {
@@ -105,7 +149,10 @@ impl GripperStallTracker {
                         self.stalled_ticks = 1;
                     } else {
                         self.stalled_ticks = self.stalled_ticks.saturating_add(1);
-                        let dwell = Duration::from_secs_f64(stall_s.max(GRIPPER_STALL_MIN_S));
+                        let dwell = Duration::try_from_secs_f64(
+                            stall_s.clamp(GRIPPER_STALL_MIN_S, GRIPPER_STALL_MAX_S),
+                        )
+                        .unwrap_or(Duration::from_millis(250));
                         if (fast_test_mode && self.stalled_ticks >= 2)
                             || now.saturating_duration_since(since) >= dwell
                         {
@@ -224,20 +271,38 @@ fn gripper_offset_from_calibration(cal: &MotorCalibration) -> f64 {
     -((cal.range_min as f64) - ENCODER_MIDPOINT) * std::f64::consts::TAU / STS3215_STEPS
 }
 
-/// Build a validated `FeetechConfig` either from a real LeRobot calibration JSON
-/// or from a neutral zero-centered mock calibration for offline validation.
-fn build_feetech_config(hw: &HardwareArgs) -> anyhow::Result<FeetechConfig> {
+fn validate_hardware_args(hw: &HardwareArgs) -> anyhow::Result<()> {
     if !hw.min_voltage.is_finite()
         || !hw.max_voltage.is_finite()
         || hw.min_voltage <= 0.0
         || hw.min_voltage >= hw.max_voltage
     {
         bail!(
-            "invalid voltage limits: min_voltage ({}) must be > 0 and < max_voltage ({})",
+            "invalid voltage limits: min_voltage ({}) must be finite, > 0, and < max_voltage ({})",
             hw.min_voltage,
             hw.max_voltage
         );
     }
+    if !hw.gripper_stall_s.is_finite() || !(0.0..=GRIPPER_STALL_MAX_S).contains(&hw.gripper_stall_s)
+    {
+        bail!(
+            "invalid --gripper-stall ({}): must be finite in [0.0, {GRIPPER_STALL_MAX_S:.1}] s",
+            hw.gripper_stall_s
+        );
+    }
+    if !hw.gripper_force.is_finite() || !(0.05..=1.0).contains(&hw.gripper_force) {
+        bail!(
+            "invalid --gripper-force ({}): must be finite in [0.05, 1.0]",
+            hw.gripper_force
+        );
+    }
+    Ok(())
+}
+
+/// Build a validated `FeetechConfig` either from a real LeRobot calibration JSON
+/// or from a neutral zero-centered mock calibration for offline validation.
+fn build_feetech_config(hw: &HardwareArgs) -> anyhow::Result<FeetechConfig> {
+    validate_hardware_args(hw)?;
     let settings = default_feetech_settings(&hw.port, hw.min_voltage, hw.max_voltage);
     let sign_i32 = |s: Sign| -> i32 {
         match s {
@@ -340,10 +405,72 @@ fn build_feetech_config(hw: &HardwareArgs) -> anyhow::Result<FeetechConfig> {
     Ok(cfg)
 }
 
+/// RAII guard that guarantees `servos.release()` is attempted on every exit path,
+/// including partial `servos.enable()` failures, early `?` returns, and panics/unwinds.
+/// Always arm BEFORE calling `servos.enable()`.
+struct TorqueGuard<'a, B: ServoBus> {
+    servos: &'a mut Servos<B>,
+    armed: bool,
+    error_sink: Option<Arc<Mutex<Option<String>>>>,
+}
+
+impl<'a, B: ServoBus> TorqueGuard<'a, B> {
+    fn new_armed(
+        servos: &'a mut Servos<B>,
+        error_sink: Option<Arc<Mutex<Option<String>>>>,
+    ) -> Self {
+        Self {
+            servos,
+            armed: true,
+            error_sink,
+        }
+    }
+
+    fn servos(&mut self) -> &mut Servos<B> {
+        self.servos
+    }
+
+    /// Disarm ONLY after verified clean completion under `--stay-enabled`.
+    fn disarm_stay_enabled(&mut self) {
+        self.armed = false;
+    }
+
+    /// Explicitly release torque, disarming the drop guard and propagating any error.
+    fn release_now(mut self) -> anyhow::Result<()> {
+        self.armed = false;
+        let res = self.servos.release();
+        if let Err(ref err) = res {
+            let msg = format!("{err:#}");
+            eprintln!("CRITICAL: SO-101 torque release FAILED: {msg}");
+            if let Some(ref sink) = self.error_sink {
+                *sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+            }
+        }
+        res.context("SO-101 torque release failed")
+    }
+}
+
+impl<B: ServoBus> Drop for TorqueGuard<'_, B> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            if let Err(err) = self.servos.release() {
+                let msg = format!("{err:#}");
+                eprintln!("CRITICAL: SO-101 TorqueGuard Drop release FAILED: {msg}");
+                if let Some(ref sink) = self.error_sink {
+                    *sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PlayOutcome {
     executed: bool,
     stopped: bool,
+    torque_released: bool,
+    torque_release_error: Option<String>,
     output: String,
     telemetry: serde_json::Value,
     abort_reason: Option<String>,
@@ -370,6 +497,49 @@ fn dump_pose_from_servos<B: ServoBus>(servos: &mut Servos<B>) -> anyhow::Result<
     }))
 }
 
+fn validate_play_speed(speed_scale: f64, mock: bool) -> anyhow::Result<f64> {
+    let max_speed = if mock {
+        MAX_PLAY_SPEED_MOCK
+    } else {
+        MAX_PLAY_SPEED_HW
+    };
+    ensure!(
+        speed_scale.is_finite() && speed_scale >= MIN_PLAY_SPEED,
+        "invalid playback speed {speed_scale} (must be finite in [{MIN_PLAY_SPEED}, {max_speed}])"
+    );
+    if !mock && speed_scale > MAX_PLAY_SPEED_HW {
+        bail!("speed above {MAX_PLAY_SPEED_HW:.1} is only permitted in --mock mode");
+    }
+    ensure!(
+        speed_scale <= max_speed,
+        "invalid playback speed {speed_scale} (must be finite in [{MIN_PLAY_SPEED}, {max_speed}])"
+    );
+    Ok(speed_scale)
+}
+
+fn clamp_play_step(q_prev: &[f64], q_target: &[f64], max_delta: f64) -> anyhow::Result<Vec<f64>> {
+    ensure!(
+        q_prev.len() == q_target.len(),
+        "slew clamp length mismatch ({} vs {})",
+        q_prev.len(),
+        q_target.len()
+    );
+    ensure!(
+        max_delta.is_finite() && max_delta >= 0.0,
+        "non-finite max_delta {max_delta}"
+    );
+    let mut out = Vec::with_capacity(q_target.len());
+    for (j, (&prev, &target)) in q_prev.iter().zip(q_target).enumerate() {
+        ensure!(
+            prev.is_finite() && target.is_finite(),
+            "non-finite joint {j} value during playback slew clamp"
+        );
+        let delta = (target - prev).clamp(-max_delta, max_delta);
+        out.push(prev + delta);
+    }
+    Ok(out)
+}
+
 fn play_trajectory_on_servos<B: ServoBus>(
     servos: &mut Servos<B>,
     traj: &Trajectory,
@@ -379,36 +549,242 @@ fn play_trajectory_on_servos<B: ServoBus>(
     pace_realtime: bool,
     start_at_ms: Option<u64>,
 ) -> anyhow::Result<PlayOutcome> {
-    let has_gripper = traj.ids.len() == 6;
-    servos.preflight().context("SO-101 preflight failed")?;
-    servos.enable().context("SO-101 enable failed")?;
+    play_trajectory_on_servos_inner(
+        servos,
+        traj,
+        hw,
+        stop_flag,
+        speed_scale,
+        pace_realtime,
+        start_at_ms,
+        None,
+        None,
+    )
+}
 
-    let mut stopped = false;
+#[allow(clippy::too_many_arguments)]
+fn play_trajectory_on_servos_inner<B: ServoBus>(
+    servos: &mut Servos<B>,
+    traj: &Trajectory,
+    hw: &HardwareArgs,
+    stop_flag: &AtomicBool,
+    speed_scale: f64,
+    pace_realtime: bool,
+    start_at_ms: Option<u64>,
+    release_error_sink: Option<Arc<Mutex<Option<String>>>>,
+    before_enable_hook: Option<&dyn Fn() -> bool>,
+) -> anyhow::Result<PlayOutcome> {
+    validate_hardware_args(hw)?;
+    let speed = validate_play_speed(speed_scale, hw.mock)?;
+    validate_trajectory_speed(traj, speed)?;
+    let has_gripper = traj.ids.len() == 6;
+
+    servos.preflight().context("SO-101 preflight failed")?;
+
+    // P1-2: Convert `start_at_ms` into a monotonic `Instant` deadline and wait BEFORE
+    // energizing torque so NTP clock steps cannot hang playback and E-Stop aborts with torque off.
+    let mut stopped = stop_flag.load(Ordering::SeqCst);
     let wait_started = Instant::now();
-    if let Some(target_ms) = start_at_ms {
-        while unix_now_ms() < target_ms {
-            if stop_flag.load(Ordering::SeqCst) {
-                stopped = true;
-                break;
+    if !stopped && let Some(target_ms) = start_at_ms {
+        let now_ms = unix_now_ms();
+        if target_ms > now_ms {
+            let wait_ms = target_ms
+                .saturating_sub(now_ms)
+                .saturating_add(1)
+                .min(MAX_START_AHEAD_MS);
+            let deadline = Instant::now() + Duration::from_millis(wait_ms);
+            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                if stop_flag.load(Ordering::SeqCst) {
+                    stopped = true;
+                    break;
+                }
+                thread::sleep(rem.min(Duration::from_millis(2)));
             }
-            let rem_ms = target_ms.saturating_sub(unix_now_ms());
-            thread::sleep(Duration::from_millis(rem_ms.min(2).max(1)));
         }
     }
     let start_wait_ms = wait_started.elapsed().as_millis() as u64;
+
+    if stopped || stop_flag.load(Ordering::SeqCst) {
+        let mut torque_released = !hw.stay_enabled;
+        let mut torque_release_error: Option<String> = None;
+        if hw.stay_enabled {
+            match TorqueGuard::new_armed(servos, release_error_sink.clone()).release_now() {
+                Ok(()) => torque_released = true,
+                Err(err) => {
+                    torque_released = false;
+                    torque_release_error = Some(format!("{err:#}"));
+                }
+            }
+        }
+        let started_at_ms = unix_now_ms();
+        let telemetry = serde_json::json!({
+            "version": 1,
+            "arm_kind": "so101",
+            "ids": traj.ids,
+            "hz": traj.hz,
+            "ticks": 0,
+            "elapsed_s": 0.0,
+            "started_at_ms": started_at_ms,
+            "start_wait_ms": start_wait_ms,
+            "max_error_rad": 0.0,
+            "abort": torque_release_error.as_ref().map(|r| serde_json::json!({ "reason": r })),
+            "stopped": true,
+            "torque_released": torque_released,
+            "gripper_contacts": [],
+            "samples": [],
+        });
+        return Ok(PlayOutcome {
+            executed: false,
+            stopped: true,
+            torque_released,
+            abort_reason: torque_release_error.clone(),
+            torque_release_error,
+            output: "so101-edge stopped before enabling torque".to_owned(),
+            telemetry,
+        });
+    }
+
+    // P0-4: Read measured pose BEFORE enabling torque / commanding waypoint 0 and abort
+    // (releasing torque) if the arm is farther than MAX_START_POSE_ERR_RAD from waypoints[0].
+    let initial_fb = servos
+        .read_feedback()
+        .context("SO-101 initial feedback failed before playback")?;
+    let mut q_meas_init = Vec::with_capacity(traj.ids.len());
+    ensure!(
+        initial_fb.positions.len() >= 5,
+        "SO-101 initial feedback returned {} arm positions (expected 5)",
+        initial_fb.positions.len()
+    );
+    q_meas_init.extend_from_slice(&initial_fb.positions[..5]);
+    if has_gripper {
+        let g = initial_fb
+            .gripper_angle
+            .context("SO-101 initial feedback missing gripper angle for 6-DOF trajectory")?;
+        q_meas_init.push(g);
+    }
+
+    let mut pre_enable_abort: Option<String> = initial_fb
+        .fault
+        .clone()
+        .map(|f| format!("servo fault before playback start: {f}"));
+    if pre_enable_abort.is_none() {
+        let wp0 = &traj.raw.waypoints[0];
+        for (j, (&target, &meas)) in wp0.q.iter().zip(&q_meas_init).enumerate() {
+            let err = (target - meas).abs();
+            if !err.is_finite() || err > MAX_START_POSE_ERR_RAD {
+                pre_enable_abort = Some(format!(
+                    "start pose mismatch on motor {}: waypoint[0]={target:.3} rad vs measured={meas:.3} rad (|err|={err:.3} > {MAX_START_POSE_ERR_RAD:.2} rad)",
+                    traj.ids[j]
+                ));
+                break;
+            }
+        }
+    }
+
+    if let Some(mut reason) = pre_enable_abort {
+        let mut torque_released = true;
+        let mut torque_release_error: Option<String> = None;
+        if let Err(rel_err) =
+            TorqueGuard::new_armed(servos, release_error_sink.clone()).release_now()
+        {
+            torque_released = false;
+            let rel_msg = format!("{rel_err:#}");
+            reason = format!("{reason}; AND torque release FAILED: {rel_msg}");
+            torque_release_error = Some(rel_msg);
+        }
+        let started_at_ms = unix_now_ms();
+        let telemetry = serde_json::json!({
+            "version": 1,
+            "arm_kind": "so101",
+            "ids": traj.ids,
+            "hz": traj.hz,
+            "ticks": 0,
+            "elapsed_s": 0.0,
+            "started_at_ms": started_at_ms,
+            "start_wait_ms": start_wait_ms,
+            "max_error_rad": 0.0,
+            "abort": { "reason": reason },
+            "stopped": false,
+            "torque_released": torque_released,
+            "gripper_contacts": [],
+            "samples": [],
+        });
+        return Ok(PlayOutcome {
+            executed: false,
+            stopped: false,
+            torque_released,
+            torque_release_error,
+            output: format!("aborted before start: {reason}"),
+            telemetry,
+            abort_reason: Some(reason),
+        });
+    }
+
+    // P0-1 / P0-3: Check stop immediately BEFORE enabling torque (and atomically advance
+    // session lifecycle Starting -> Active if a hook is provided).
+    let hook_ok = before_enable_hook.map(|f| f()).unwrap_or(true);
+    if !hook_ok || stop_flag.load(Ordering::SeqCst) {
+        let mut torque_released = !hw.stay_enabled;
+        let mut torque_release_error: Option<String> = None;
+        if hw.stay_enabled {
+            match TorqueGuard::new_armed(servos, release_error_sink.clone()).release_now() {
+                Ok(()) => torque_released = true,
+                Err(err) => {
+                    torque_released = false;
+                    torque_release_error = Some(format!("{err:#}"));
+                }
+            }
+        }
+        let started_at_ms = unix_now_ms();
+        let telemetry = serde_json::json!({
+            "version": 1,
+            "arm_kind": "so101",
+            "ids": traj.ids,
+            "hz": traj.hz,
+            "ticks": 0,
+            "elapsed_s": 0.0,
+            "started_at_ms": started_at_ms,
+            "start_wait_ms": start_wait_ms,
+            "max_error_rad": 0.0,
+            "abort": torque_release_error.as_ref().map(|r| serde_json::json!({ "reason": r })),
+            "stopped": true,
+            "torque_released": torque_released,
+            "gripper_contacts": [],
+            "samples": [],
+        });
+        return Ok(PlayOutcome {
+            executed: false,
+            stopped: true,
+            torque_released,
+            abort_reason: torque_release_error.clone(),
+            torque_release_error,
+            output: "so101-edge stopped immediately before enabling torque".to_owned(),
+            telemetry,
+        });
+    }
+
+    // P0-6 / P0-7: Arm TorqueGuard BEFORE servos.enable() so partial enable failures
+    // (or panics/unwinds) always release torque on every motor.
+    let mut torque_guard = TorqueGuard::new_armed(servos, release_error_sink);
+    if let Err(enable_err) = torque_guard.servos().enable().context("SO-101 enable failed") {
+        return match torque_guard.release_now() {
+            Ok(()) => Err(enable_err),
+            Err(rel_err) => Err(anyhow::anyhow!(
+                "{enable_err:#}; AND torque release after partial enable FAILED: {rel_err:#}"
+            )),
+        };
+    }
+
     let started_at_ms = unix_now_ms();
     let started = Instant::now();
     let t0 = traj.raw.waypoints[0].t;
-    let speed = if speed_scale.is_finite() {
-        speed_scale.clamp(0.1, 5.0)
-    } else {
-        1.0
-    };
     let mut abort_reason: Option<String> = None;
     let mut samples: Vec<serde_json::Value> = Vec::new();
     let mut gripper_contacts: Vec<serde_json::Value> = Vec::new();
     let mut gripper_stall = GripperStallTracker::default();
     let mut prev_gripper_cmd: Option<f64> = None;
+    let mut q_cmd_prev = q_meas_init;
+    let mut follow_err_ticks = [0u32; 6];
     let mut max_err_rad: f64 = 0.0;
     let mut ticks: usize = 0;
 
@@ -420,7 +796,8 @@ fn play_trajectory_on_servos<B: ServoBus>(
             break;
         }
         if pace_realtime && idx > 0 {
-            let target_elapsed = Duration::from_secs_f64(((wp.t - t0) / speed).max(0.0));
+            let target_elapsed = Duration::try_from_secs_f64(((wp.t - t0) / speed).max(0.0))
+                .with_context(|| format!("invalid target duration at waypoint {idx}"))?;
             while let Some(rem) = target_elapsed.checked_sub(started.elapsed()) {
                 if stop_flag.load(Ordering::SeqCst) {
                     stopped = true;
@@ -433,23 +810,41 @@ fn play_trajectory_on_servos<B: ServoBus>(
             }
         }
 
-        if let Err(err) = servos.command(&wp.q[..5]) {
+        // P0-4: Per-tick slew-rate clamp before commanding servos.
+        let max_delta = if idx == 0 {
+            MAX_START_POSE_ERR_RAD
+        } else {
+            let eff_dt = ((wp.t - traj.raw.waypoints[idx - 1].t) / speed).max(1e-6);
+            (MAX_PLAY_VEL_RAD_S * eff_dt + 1e-6).min(MAX_JOINT_STEP_RAD)
+        };
+        let cmd_q = match clamp_play_step(&q_cmd_prev, &wp.q, max_delta) {
+            Ok(q) => q,
+            Err(err) => {
+                abort_reason = Some(format!("invalid command at waypoint {idx}: {err:#}"));
+                break;
+            }
+        };
+        q_cmd_prev = cmd_q.clone();
+
+        if let Err(err) = torque_guard.servos().command(&cmd_q[..5]) {
             abort_reason = Some(format!("command failed at waypoint {idx}: {err:#}"));
             break;
         }
 
+        let mut effective_grip_cmd: Option<f64> = None;
         if has_gripper {
-            let raw_grip = wp.q[5];
+            let raw_grip = cmd_q[5];
             // Release latch once trajectory commands opening again (increasing angle).
             let effective_grip = gripper_stall.effective_command(raw_grip);
-            if let Err(err) = servos.command_gripper(effective_grip) {
+            if let Err(err) = torque_guard.servos().command_gripper(effective_grip) {
                 abort_reason = Some(format!("gripper command failed at waypoint {idx}: {err:#}"));
                 break;
             }
             prev_gripper_cmd = Some(raw_grip);
+            effective_grip_cmd = Some(effective_grip);
         }
 
-        let fb = match servos.read_feedback() {
+        let fb = match torque_guard.servos().read_feedback() {
             Ok(fb) => fb,
             Err(err) => {
                 abort_reason = Some(format!("feedback failed at waypoint {idx}: {err:#}"));
@@ -463,7 +858,7 @@ fn play_trajectory_on_servos<B: ServoBus>(
             }
             samples.push(serde_json::json!({
                 "t": wp.t,
-                "q_cmd": wp.q,
+                "q_cmd": cmd_q,
                 "q_meas": q_meas,
                 "load_pct": fb.efforts,
                 "voltage_v": fb.voltages_volts,
@@ -472,11 +867,6 @@ fn play_trajectory_on_servos<B: ServoBus>(
             }));
             abort_reason = Some(format!("servo fault at waypoint {idx}: {fault}"));
             break;
-        }
-
-        // Track arm following error.
-        for (cmd, meas) in wp.q[..5].iter().zip(&fb.positions) {
-            max_err_rad = max_err_rad.max((cmd - meas).abs());
         }
 
         // Closing-stall contact latch for motor 6 (closing decreases gripper angle toward 0).
@@ -499,6 +889,53 @@ fn play_trajectory_on_servos<B: ServoBus>(
             }));
         }
 
+        // P0-4: Track arm following error and abort on persistent tracking loss.
+        let mut follow_fault: Option<String> = None;
+        for (i, (&cmd, &meas)) in cmd_q[..5].iter().zip(&fb.positions).enumerate() {
+            let err = (cmd - meas).abs();
+            max_err_rad = max_err_rad.max(err);
+            if err > TELEOP_MAX_FOLLOW_ERR_RAD {
+                follow_err_ticks[i] = follow_err_ticks[i].saturating_add(1);
+                if follow_err_ticks[i] >= TELEOP_FOLLOW_ERR_TICKS {
+                    follow_fault = Some(format!(
+                        "joint {} following error {err:.3} rad exceeded {TELEOP_MAX_FOLLOW_ERR_RAD:.2} rad for {} ticks at waypoint {idx}",
+                        i + 1,
+                        follow_err_ticks[i]
+                    ));
+                    break;
+                }
+            } else {
+                follow_err_ticks[i] = 0;
+            }
+        }
+        // Check unlatched, non-closing-contact gripper following error (motor 6).
+        if follow_fault.is_none()
+            && has_gripper
+            && gripper_stall.latched_angle.is_none()
+            && gripper_stall.anchor.is_none()
+            && let (Some(eff_g), Some(meas_g)) = (effective_grip_cmd, fb.gripper_angle)
+        {
+            let err = (eff_g - meas_g).abs();
+            if err > TELEOP_MAX_FOLLOW_ERR_RAD {
+                follow_err_ticks[5] = follow_err_ticks[5].saturating_add(1);
+                if follow_err_ticks[5] >= TELEOP_FOLLOW_ERR_TICKS {
+                    follow_fault = Some(format!(
+                        "joint 6 (gripper) following error {err:.3} rad exceeded {TELEOP_MAX_FOLLOW_ERR_RAD:.2} rad for {} ticks at waypoint {idx}",
+                        follow_err_ticks[5]
+                    ));
+                }
+            } else {
+                follow_err_ticks[5] = 0;
+            }
+        } else {
+            follow_err_ticks[5] = 0;
+        }
+
+        if let Some(reason) = follow_fault {
+            abort_reason = Some(reason);
+            break;
+        }
+
         ticks += 1;
         if idx == 0 || idx + 1 == traj.raw.waypoints.len() || idx % sample_stride == 0 {
             let mut q_meas = fb.positions.clone();
@@ -507,7 +944,7 @@ fn play_trajectory_on_servos<B: ServoBus>(
             }
             samples.push(serde_json::json!({
                 "t": wp.t,
-                "q_cmd": wp.q,
+                "q_cmd": cmd_q,
                 "q_meas": q_meas,
                 "load_pct": fb.efforts,
                 "voltage_v": fb.voltages_volts,
@@ -516,8 +953,29 @@ fn play_trajectory_on_servos<B: ServoBus>(
         }
     }
 
-    if !hw.stay_enabled {
-        let _ = servos.release();
+    // P0-2 / P0-7 / R2-P1: Re-sample stop_flag after the final waypoint's bus I/O so
+    // a signal arriving during the last command still forces torque release under `--stay-enabled`.
+    if !stopped && stop_flag.load(Ordering::SeqCst) {
+        stopped = true;
+    }
+    // `--stay-enabled` ONLY keeps torque on after a clean, un-stopped,
+    // un-aborted completion. Every stop or abort MUST release torque and propagate failure.
+    let mut torque_released = false;
+    let mut torque_release_error: Option<String> = None;
+    if hw.stay_enabled && !stopped && abort_reason.is_none() {
+        torque_guard.disarm_stay_enabled();
+    } else {
+        match torque_guard.release_now() {
+            Ok(()) => torque_released = true,
+            Err(err) => {
+                let msg = format!("{err:#}");
+                torque_release_error = Some(msg.clone());
+                abort_reason = Some(match abort_reason {
+                    Some(prev) => format!("{prev}; AND torque release FAILED: {msg}"),
+                    None => format!("torque release FAILED: {msg}"),
+                });
+            }
+        }
     }
 
     let elapsed_s = started.elapsed().as_secs_f64();
@@ -533,6 +991,7 @@ fn play_trajectory_on_servos<B: ServoBus>(
         "max_error_rad": max_err_rad,
         "abort": abort_reason.as_ref().map(|r| serde_json::json!({ "reason": r })),
         "stopped": stopped,
+        "torque_released": torque_released,
         "gripper_contacts": gripper_contacts,
         "samples": samples,
     });
@@ -541,6 +1000,8 @@ fn play_trajectory_on_servos<B: ServoBus>(
         return Ok(PlayOutcome {
             executed: false,
             stopped,
+            torque_released,
+            torque_release_error,
             output: format!("aborted after {ticks} ticks ({elapsed_s:.2} s): {reason}"),
             telemetry,
             abort_reason: Some(reason),
@@ -558,6 +1019,8 @@ fn play_trajectory_on_servos<B: ServoBus>(
     Ok(PlayOutcome {
         executed: !stopped,
         stopped,
+        torque_released,
+        torque_release_error,
         output,
         telemetry,
         abort_reason: None,
@@ -605,6 +1068,8 @@ struct TeleopSlot {
     q_meas: [f64; 6],
     watchdog_tripped: bool,
     fault: Option<String>,
+    #[cfg(test)]
+    tick_count: u64,
 }
 
 impl Default for TeleopSlot {
@@ -622,6 +1087,8 @@ impl Default for TeleopSlot {
             q_meas: [0.0; 6],
             watchdog_tripped: false,
             fault: None,
+            #[cfg(test)]
+            tick_count: 0,
         }
     }
 }
@@ -643,28 +1110,70 @@ fn teleop_loop_on_servos<B: ServoBus>(
     stop_flag: &AtomicBool,
     wake: &Arc<Condvar>,
     ready_tx: Option<mpsc::SyncSender<Result<[f64; 6], String>>>,
+    release_error_sink: Option<Arc<Mutex<Option<String>>>>,
+    before_enable_hook: Option<&dyn Fn() -> bool>,
 ) -> anyhow::Result<()> {
+    validate_hardware_args(hw)?;
+
     if let Err(err) = servos.preflight().context("SO-101 teleop preflight failed") {
         if let Some(tx) = ready_tx {
-            let _ = tx.send(Err(format!("{err:#}")));
-        }
-        return Err(err);
-    }
-    if let Err(err) = servos.enable().context("SO-101 teleop enable failed") {
-        if let Some(tx) = ready_tx {
-            let _ = tx.send(Err(format!("{err:#}")));
+            let _ = tx.try_send(Err(format!("{err:#}")));
         }
         return Err(err);
     }
 
-    let initial_fb = match servos.read_feedback().context("SO-101 initial feedback failed") {
+    // P0-1 / P0-3: Check stop immediately BEFORE enabling torque so a concurrent
+    // POST /stop during preflight prevents servos.enable() from ever energizing motors.
+    let pre_stopped = stop_flag.load(Ordering::SeqCst)
+        || slot.lock().unwrap_or_else(|e| e.into_inner()).stop_requested
+        || !before_enable_hook.map(|f| f()).unwrap_or(true);
+    if pre_stopped {
+        if hw.stay_enabled {
+            TorqueGuard::new_armed(servos, release_error_sink).release_now()?;
+        }
+        if let Some(tx) = ready_tx {
+            let _ = tx.try_send(Err("SO-101 teleop aborted before enable".into()));
+        }
+        return Ok(());
+    }
+
+    // P0-6 / P0-7: Arm TorqueGuard BEFORE servos.enable() so partial enable failures
+    // or panics/unwinds always de-energize every motor and report release failures.
+    let mut torque_guard = TorqueGuard::new_armed(servos, release_error_sink);
+    if let Err(enable_err) = torque_guard
+        .servos()
+        .enable()
+        .context("SO-101 teleop enable failed")
+    {
+        let final_err = match torque_guard.release_now() {
+            Ok(()) => enable_err,
+            Err(rel_err) => anyhow::anyhow!(
+                "{enable_err:#}; AND torque release after partial enable FAILED: {rel_err:#}"
+            ),
+        };
+        if let Some(tx) = ready_tx {
+            let _ = tx.try_send(Err(format!("{final_err:#}")));
+        }
+        return Err(final_err);
+    }
+
+    let initial_fb = match torque_guard
+        .servos()
+        .read_feedback()
+        .context("SO-101 initial feedback failed")
+    {
         Ok(fb) => fb,
         Err(err) => {
-            let _ = servos.release();
+            let final_err = match torque_guard.release_now() {
+                Ok(()) => err,
+                Err(rel_err) => {
+                    anyhow::anyhow!("{err:#}; AND torque release FAILED: {rel_err:#}")
+                }
+            };
             if let Some(tx) = ready_tx {
-                let _ = tx.send(Err(format!("{err:#}")));
+                let _ = tx.try_send(Err(format!("{final_err:#}")));
             }
-            return Err(err);
+            return Err(final_err);
         }
     };
     let mut q_seed = [0.0; 6];
@@ -677,12 +1186,13 @@ fn teleop_loop_on_servos<B: ServoBus>(
     let (hz, watchdog_ms, max_step_rad) = {
         let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
         if s.stop_requested || stop_flag.load(Ordering::SeqCst) {
+            s.active = false;
             drop(s);
-            let _ = servos.release();
+            let rel_res = torque_guard.release_now();
             if let Some(tx) = ready_tx {
-                let _ = tx.send(Err("SO-101 teleop aborted during startup".into()));
+                let _ = tx.try_send(Err("SO-101 teleop aborted during startup".into()));
             }
-            return Ok(());
+            return rel_res;
         }
         s.q_cmd = q_seed;
         s.q_target = q_seed;
@@ -700,10 +1210,10 @@ fn teleop_loop_on_servos<B: ServoBus>(
         )
     };
     if let Some(tx) = ready_tx {
-        let _ = tx.send(Ok(q_seed));
+        let _ = tx.try_send(Ok(q_seed));
     }
 
-    let period = Duration::from_secs_f64(1.0 / hz as f64);
+    let period = Duration::try_from_secs_f64(1.0 / hz as f64).unwrap_or(Duration::from_millis(20));
     let idle_abort = Duration::from_millis(watchdog_ms) + Duration::from_secs(TELEOP_IDLE_ABORT_S);
     let mut gripper_stall = GripperStallTracker::default();
     let mut follow_err_ticks = [0u32; 5];
@@ -724,24 +1234,58 @@ fn teleop_loop_on_servos<B: ServoBus>(
             let expired = elapsed >= Duration::from_millis(watchdog_ms);
             s.watchdog_tripped = expired;
             let desired = if expired { s.q_cmd } else { s.q_target };
+
+            // P1-4: Defense-in-depth RT check on q_target/desired finiteness & SO101_TELEOP_LIMITS.
+            let mut bad_target: Option<String> = None;
+            for i in 0..6 {
+                let (lo, hi) = SO101_TELEOP_LIMITS[i];
+                if !desired[i].is_finite() || desired[i] < lo || desired[i] > hi {
+                    bad_target = Some(format!(
+                        "teleop RT loop rejected invalid joint {} target {} (allowed [{lo:.2}, {hi:.2}])",
+                        i + 1,
+                        desired[i]
+                    ));
+                    break;
+                }
+            }
+            if let Some(reason) = bad_target {
+                s.fault = Some(reason);
+                s.active = false;
+                break;
+            }
+
             let next = clamp_teleop_step(&s.q_cmd, &desired, max_step_rad);
+            if next.iter().enumerate().any(|(i, &v)| {
+                let (lo, hi) = SO101_TELEOP_LIMITS[i];
+                !v.is_finite() || v < lo || v > hi
+            }) {
+                s.fault = Some("teleop RT loop computed out-of-bounds command".to_owned());
+                s.active = false;
+                break;
+            }
             s.q_cmd = next;
+            #[cfg(test)]
+            {
+                s.tick_count = s.tick_count.saturating_add(1);
+            }
             (next, next[5])
         };
 
-        if let Err(err) = servos.command(&q_next[..5]) {
+        if let Err(err) = torque_guard.servos().command(&q_next[..5]) {
             let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
             s.fault = Some(format!("teleop command failed: {err:#}"));
+            s.active = false;
             break;
         }
         let effective_grip = gripper_stall.effective_command(raw_grip);
-        if let Err(err) = servos.command_gripper(effective_grip) {
+        if let Err(err) = torque_guard.servos().command_gripper(effective_grip) {
             let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
             s.fault = Some(format!("teleop gripper command failed: {err:#}"));
+            s.active = false;
             break;
         }
 
-        match servos.read_feedback() {
+        match torque_guard.servos().read_feedback() {
             Ok(fb) => {
                 let mut q_meas = [0.0; 6];
                 for (i, v) in fb.positions.iter().take(5).enumerate() {
@@ -777,31 +1321,365 @@ fn teleop_loop_on_servos<B: ServoBus>(
                 let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
                 s.q_meas = q_meas;
                 if let Some(fault) = fb.fault.or(follow_fault) {
+                    // P1-4: Clear `s.active` immediately when latching `s.fault` before release.
                     s.fault = Some(fault);
+                    s.active = false;
                     break;
                 }
             }
             Err(err) => {
                 let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
                 s.fault = Some(format!("teleop feedback failed: {err:#}"));
+                s.active = false;
                 break;
             }
         }
 
-        if let Some(rem) = period.checked_sub(tick_start.elapsed()) {
-            let s = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if s.active && !s.stop_requested && !stop_flag.load(Ordering::SeqCst) {
-                let _ = wake.wait_timeout(s, rem);
+        // P1-4: Guard `wait_timeout` in a `while` loop against spurious Condvar wakeups.
+        let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+        while s.active && !s.stop_requested && !stop_flag.load(Ordering::SeqCst) {
+            let Some(rem) = period.checked_sub(tick_start.elapsed()) else {
+                break;
+            };
+            let (guard, timeout_res) = wake
+                .wait_timeout(s, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            s = guard;
+            if timeout_res.timed_out() {
+                break;
             }
         }
     }
 
+    // Clear `active` before releasing torque so callers immediately observe inactive state.
+    {
+        let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+        s.active = false;
+    }
     // Always release torque on teleop exit (stop/E-Stop, fault, or idle timeout),
-    // even when --stay-enabled is configured for agent-mode playback.
-    let _ = servos.release();
-    let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
-    s.active = false;
-    Ok(())
+    // even when --stay-enabled is configured for agent-mode playback, and propagate failures.
+    torque_guard.release_now()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionKind {
+    Play,
+    Teleop,
+    Pose,
+    IdleRelease,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionPhase {
+    Idle,
+    Starting(SessionKind),
+    Active(SessionKind),
+    Stopping(SessionKind),
+}
+
+impl SessionPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Starting(_) => "starting",
+            Self::Active(_) => "active",
+            Self::Stopping(_) => "stopping",
+        }
+    }
+}
+
+struct SessionLifecycle {
+    phase: SessionPhase,
+    generation: u64,
+    active_stop_flag: Option<Arc<AtomicBool>>,
+    stop_requested_gen: Option<u64>,
+    torque_may_be_enabled: bool,
+    torque_release_failed: Option<String>,
+    teleop_thread: Option<thread::JoinHandle<()>>,
+    shutting_down: bool,
+}
+
+impl Default for SessionLifecycle {
+    fn default() -> Self {
+        Self {
+            phase: SessionPhase::Idle,
+            generation: 0,
+            active_stop_flag: None,
+            stop_requested_gen: None,
+            torque_may_be_enabled: false,
+            torque_release_failed: None,
+            teleop_thread: None,
+            shutting_down: false,
+        }
+    }
+}
+
+struct SessionManager {
+    state: Mutex<SessionLifecycle>,
+    cv: Condvar,
+}
+
+impl SessionManager {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SessionLifecycle::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn begin_shutdown(&self) {
+        let mut lc = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        lc.shutting_down = true;
+    }
+
+    fn try_start(
+        self: &Arc<Self>,
+        kind: SessionKind,
+        allow_when_release_failed: bool,
+        teleop_slot: Option<Arc<Mutex<TeleopSlot>>>,
+    ) -> Result<(SessionGuard, Option<thread::JoinHandle<()>>), (u16, String)> {
+        let mut lc = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if lc.shutting_down && kind != SessionKind::IdleRelease {
+            return Err((503, "server is shutting down".to_owned()));
+        }
+        if lc.phase != SessionPhase::Idle {
+            let msg = match kind {
+                SessionKind::Pose => "arm bus is busy (playback or teleop transition in progress)",
+                SessionKind::Play => "a trajectory or teleop session is already active; POST /stop first",
+                SessionKind::Teleop => "a trajectory or teleop session is already active; POST /stop first",
+                SessionKind::IdleRelease => "session is busy",
+            };
+            return Err((409, msg.to_owned()));
+        }
+        if !allow_when_release_failed && let Some(ref err) = lc.torque_release_failed {
+            return Err((
+                503,
+                format!(
+                    "torque release previously failed ({err}); POST /stop to verify torque off before starting motion"
+                ),
+            ));
+        }
+        lc.generation = lc.generation.wrapping_add(1);
+        let session_gen = lc.generation;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        lc.phase = match kind {
+            SessionKind::Pose | SessionKind::IdleRelease => SessionPhase::Active(kind),
+            SessionKind::Play | SessionKind::Teleop => SessionPhase::Starting(kind),
+        };
+        lc.active_stop_flag = Some(Arc::clone(&stop_flag));
+        lc.stop_requested_gen = None;
+        let stale_thread = lc.teleop_thread.take();
+        Ok((
+            SessionGuard {
+                manager: Arc::clone(self),
+                generation: session_gen,
+                kind,
+                stop_flag,
+                release_error_sink: Arc::new(Mutex::new(None)),
+                teleop_slot,
+                keep_torque_enabled: false,
+                torque_confirmed_released: false,
+                explicit_release_error: None,
+                finished: false,
+            },
+            stale_thread,
+        ))
+    }
+
+    #[cfg(test)]
+    fn is_busy(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).phase != SessionPhase::Idle
+    }
+}
+
+/// RAII session guard ensuring panics or early exits never wedge `SessionLifecycle`
+/// and always propagate `TorqueGuard` release errors before waking `POST /stop` waiters.
+struct SessionGuard {
+    manager: Arc<SessionManager>,
+    generation: u64,
+    kind: SessionKind,
+    stop_flag: Arc<AtomicBool>,
+    release_error_sink: Arc<Mutex<Option<String>>>,
+    teleop_slot: Option<Arc<Mutex<TeleopSlot>>>,
+    keep_torque_enabled: bool,
+    torque_confirmed_released: bool,
+    explicit_release_error: Option<String>,
+    finished: bool,
+}
+
+impl SessionGuard {
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop_flag)
+    }
+
+    fn release_error_sink(&self) -> Arc<Mutex<Option<String>>> {
+        Arc::clone(&self.release_error_sink)
+    }
+
+    /// Atomically advance `Starting(kind) -> Active(kind)` unless stop was requested
+    /// for this generation. Returns `false` if stop was requested.
+    fn mark_active(&self) -> bool {
+        let mut lc = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
+        if lc.generation != self.generation
+            || lc.stop_requested_gen == Some(self.generation)
+            || self.stop_flag.load(Ordering::SeqCst)
+            || matches!(lc.phase, SessionPhase::Stopping(_))
+        {
+            return false;
+        }
+        lc.phase = SessionPhase::Active(self.kind);
+        true
+    }
+
+    fn set_keep_torque_enabled(&mut self, keep: bool) {
+        self.keep_torque_enabled = keep;
+    }
+
+    fn record_release_outcome(&mut self, res: Result<(), String>) {
+        match res {
+            Ok(()) => {
+                self.torque_confirmed_released = true;
+                self.explicit_release_error = None;
+            }
+            Err(err) => {
+                self.torque_confirmed_released = false;
+                self.explicit_release_error = Some(err);
+            }
+        }
+    }
+
+    fn finish(mut self) {
+        self.finish_inner();
+    }
+
+    fn finish_inner(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+
+        // Clear teleop active flag first (outside lifecycle lock to avoid nested locks).
+        if let Some(ref slot) = self.teleop_slot {
+            let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+            s.active = false;
+        }
+
+        let sink_err = self
+            .release_error_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let release_err = self.explicit_release_error.take().or(sink_err);
+
+        let mut lc = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = release_err {
+            lc.torque_release_failed = Some(err);
+            lc.torque_may_be_enabled = true;
+        } else if self.keep_torque_enabled {
+            lc.torque_may_be_enabled = true;
+        } else if self.torque_confirmed_released {
+            lc.torque_may_be_enabled = false;
+            lc.torque_release_failed = None;
+        }
+        if lc.generation == self.generation {
+            lc.phase = SessionPhase::Idle;
+            lc.active_stop_flag = None;
+            lc.stop_requested_gen = None;
+        }
+        self.manager.cv.notify_all();
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.finish_inner();
+    }
+}
+
+const MAX_NORMAL_CONNECTIONS: usize = 28;
+const RESERVED_STOP_CONNECTIONS: usize = 4;
+const MAX_TOTAL_CONNECTIONS: usize = MAX_NORMAL_CONNECTIONS + RESERVED_STOP_CONNECTIONS;
+
+struct ConnectionPool {
+    normal_cap: usize,
+    total_cap: usize,
+    normal_active: AtomicUsize,
+    total_active: AtomicUsize,
+}
+
+impl ConnectionPool {
+    fn new(normal_cap: usize, reserved_stop: usize) -> Self {
+        Self {
+            normal_cap,
+            total_cap: normal_cap + reserved_stop,
+            normal_active: AtomicUsize::new(0),
+            total_active: AtomicUsize::new(0),
+        }
+    }
+
+    fn try_acquire_total(self: &Arc<Self>) -> Option<TotalConnGuard> {
+        let mut cur = self.total_active.load(Ordering::SeqCst);
+        loop {
+            if cur >= self.total_cap {
+                return None;
+            }
+            match self.total_active.compare_exchange(
+                cur,
+                cur + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(TotalConnGuard { pool: Arc::clone(self) }),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn try_acquire_normal(self: &Arc<Self>) -> Option<NormalConnGuard> {
+        let mut cur = self.normal_active.load(Ordering::SeqCst);
+        loop {
+            if cur >= self.normal_cap {
+                return None;
+            }
+            match self.normal_active.compare_exchange(
+                cur,
+                cur + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(NormalConnGuard { pool: Arc::clone(self) }),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn normal_slots_full(&self) -> bool {
+        self.normal_active.load(Ordering::SeqCst) >= self.normal_cap
+    }
+}
+
+struct TotalConnGuard {
+    pool: Arc<ConnectionPool>,
+}
+
+impl Drop for TotalConnGuard {
+    fn drop(&mut self) {
+        self.pool.total_active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct NormalConnGuard {
+    pool: Arc<ConnectionPool>,
+}
+
+impl Drop for NormalConnGuard {
+    fn drop(&mut self) {
+        self.pool.normal_active.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 enum Backend {
@@ -812,11 +1690,10 @@ enum Backend {
 struct ServerState {
     args: ServeArgs,
     started: Instant,
-    playing: Arc<AtomicBool>,
-    stop_flag: Arc<AtomicBool>,
+    sessions: Arc<SessionManager>,
     teleop: Arc<Mutex<TeleopSlot>>,
     teleop_wake: Arc<Condvar>,
-    teleop_thread: Mutex<Option<thread::JoinHandle<()>>>,
+    connections: Arc<ConnectionPool>,
     backend: Backend,
 }
 
@@ -834,43 +1711,82 @@ impl ServerState {
         Ok(Self {
             args,
             started: Instant::now(),
-            playing: Arc::new(AtomicBool::new(false)),
-            stop_flag: Arc::new(AtomicBool::new(false)),
+            sessions: Arc::new(SessionManager::new()),
             teleop: Arc::new(Mutex::new(TeleopSlot::default())),
             teleop_wake: Arc::new(Condvar::new()),
-            teleop_thread: Mutex::new(None),
+            connections: Arc::new(ConnectionPool::new(
+                MAX_NORMAL_CONNECTIONS,
+                RESERVED_STOP_CONNECTIONS,
+            )),
             backend,
+        })
+    }
+
+    #[cfg(test)]
+    fn new_with_mock_bus(args: ServeArgs, bus: MockServoBus) -> anyhow::Result<Self> {
+        let cfg = build_feetech_config(&args.hw)?;
+        let servos = Servos::new(bus, cfg)?;
+        Ok(Self {
+            args,
+            started: Instant::now(),
+            sessions: Arc::new(SessionManager::new()),
+            teleop: Arc::new(Mutex::new(TeleopSlot::default())),
+            teleop_wake: Arc::new(Condvar::new()),
+            connections: Arc::new(ConnectionPool::new(
+                MAX_NORMAL_CONNECTIONS,
+                RESERVED_STOP_CONNECTIONS,
+            )),
+            backend: Backend::Mock(Arc::new(Mutex::new(servos))),
         })
     }
 }
 
-fn authorised(state: &ServerState, request: &Request) -> bool {
+fn authorised_headers(state: &ServerState, headers: &BTreeMap<String, String>) -> bool {
     if state.args.token.is_empty() {
         return true;
     }
-    let provided = request
-        .headers
+    let provided = headers
         .get("x-rebot-token")
         .map(String::as_str)
         .unwrap_or("");
     constant_time_eq(provided.as_bytes(), state.args.token.as_bytes())
 }
 
+fn authorised(state: &ServerState, request: &Request) -> bool {
+    authorised_headers(state, &request.headers)
+}
+
 fn health(state: &ServerState) -> serde_json::Value {
+    let (playing, phase_str, torque_may_be_enabled, torque_release_error) = {
+        let lc = state.sessions.state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            lc.phase != SessionPhase::Idle,
+            lc.phase.as_str(),
+            lc.torque_may_be_enabled,
+            lc.torque_release_failed.clone(),
+        )
+    };
+    let teleop_active = state.teleop.lock().unwrap_or_else(|e| e.into_inner()).active;
+    let torque_release_failed = torque_release_error.is_some();
     serde_json::json!({
-        "ok": true,
+        "ok": !torque_release_failed,
         "version": env!("CARGO_PKG_VERSION"),
         "arm_kind": "so101",
         "port": state.args.hw.port,
         "mock": state.args.hw.mock,
         "can_up": state.args.hw.mock || Path::new(&state.args.hw.port).exists(),
         "allow_execute": state.args.allow_execute,
+        "stay_enabled": state.args.hw.stay_enabled,
         "gripper_force": state.args.hw.gripper_force,
         "gripper_stall_s": state.args.hw.gripper_stall_s,
         "min_voltage_v": state.args.hw.min_voltage,
         "max_voltage_v": state.args.hw.max_voltage,
-        "playing": state.playing.load(Ordering::SeqCst),
-        "teleop_active": state.teleop.lock().unwrap_or_else(|e| e.into_inner()).active,
+        "playing": playing,
+        "session_phase": phase_str,
+        "teleop_active": teleop_active,
+        "torque_may_be_enabled": torque_may_be_enabled,
+        "torque_release_failed": torque_release_failed,
+        "torque_release_error": torque_release_error,
         "uptime_s": state.started.elapsed().as_secs(),
     })
 }
@@ -891,26 +1807,16 @@ fn handle_pose(state: &ServerState) -> (u16, serde_json::Value) {
             );
         }
     }
-    if state
-        .playing
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
+    let (session_guard, stale_thread) = match state.sessions.try_start(SessionKind::Pose, true, None)
     {
-        return (
-            409,
-            serde_json::json!({
-                "ok": false,
-                "error": "arm bus is busy (playback or teleop transition in progress)",
-            }),
-        );
-    }
-    struct PlayingGuard<'a>(&'a AtomicBool);
-    impl Drop for PlayingGuard<'_> {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
+        Ok(pair) => pair,
+        Err((code, msg)) => {
+            return (code, serde_json::json!({ "ok": false, "error": msg }));
         }
+    };
+    if let Some(prev) = stale_thread {
+        let _ = prev.join();
     }
-    let _bus_guard = PlayingGuard(&state.playing);
     let res = match &state.backend {
         Backend::Mock(lock) => {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -920,6 +1826,7 @@ fn handle_pose(state: &ServerState) -> (u16, serde_json::Value) {
             Servos::<SerialBus>::open(cfg.clone()).and_then(|mut s| dump_pose_from_servos(&mut s))
         }
     };
+    session_guard.finish();
     match res {
         Ok(payload) => (200, payload),
         Err(err) => (
@@ -972,6 +1879,50 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
         _ => None,
     };
 
+    let speed: f64 = match request.query.get("speed") {
+        Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<f64>() {
+            Ok(v) => match validate_play_speed(v, state.args.hw.mock) {
+                Ok(ok_v) => ok_v,
+                Err(err) => {
+                    return (
+                        400,
+                        serde_json::json!({ "ok": false, "error": format!("{err:#}") }),
+                    );
+                }
+            },
+            Err(_) => {
+                return (
+                    400,
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "invalid 'speed' parameter (must be a finite number in [0.1, 2.0])",
+                    }),
+                );
+            }
+        },
+        _ => 1.0,
+    };
+    if let Err(err) = validate_trajectory_speed(&traj, speed) {
+        return (
+            400,
+            serde_json::json!({ "ok": false, "error": format!("{err:#}") }),
+        );
+    }
+    let fast_requested = request
+        .query
+        .get("fast")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false);
+    if fast_requested && !state.args.hw.mock {
+        return (
+            400,
+            serde_json::json!({
+                "ok": false,
+                "error": "fast=1 unpaced playback is only permitted in --mock mode",
+            }),
+        );
+    }
+
     if dry {
         return (
             200,
@@ -984,114 +1935,90 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
         );
     }
 
-    if state
-        .playing
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return (
-            409,
-            serde_json::json!({
-                "ok": false,
-                "error": "a trajectory is already playing; POST /stop first",
-            }),
-        );
-    }
-    if let Some(prev) = state
-        .teleop_thread
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
+    let (mut session_guard, stale_thread) =
+        match state.sessions.try_start(SessionKind::Play, false, None) {
+            Ok(pair) => pair,
+            Err((code, msg)) => {
+                return (code, serde_json::json!({ "ok": false, "error": msg }));
+            }
+        };
+    if let Some(prev) = stale_thread {
         let _ = prev.join();
     }
-    state.stop_flag.store(false, Ordering::SeqCst);
 
-    let speed: f64 = match request.query.get("speed") {
-        Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<f64>() {
-            Ok(v) if v.is_finite() && (0.1..=5.0).contains(&v) => {
-                if !state.args.hw.mock && v > 2.0 {
-                    state.playing.store(false, Ordering::SeqCst);
-                    return (
-                        400,
-                        serde_json::json!({
-                            "ok": false,
-                            "error": "speed above 2.0 is only permitted in --mock mode",
-                        }),
-                    );
-                }
-                v
-            }
-            _ => {
-                state.playing.store(false, Ordering::SeqCst);
-                return (
-                    400,
-                    serde_json::json!({
-                        "ok": false,
-                        "error": "invalid 'speed' parameter (must be a finite number in [0.1, 2.0])",
-                    }),
-                );
-            }
-        },
-        _ => 1.0,
-    };
-    let fast_requested = request
-        .query
-        .get("fast")
-        .map(|v| v == "1" || v == "true")
-        .unwrap_or(false);
-    if fast_requested && !state.args.hw.mock {
-        state.playing.store(false, Ordering::SeqCst);
-        return (
-            400,
-            serde_json::json!({
-                "ok": false,
-                "error": "fast=1 unpaced playback is only permitted in --mock mode",
-            }),
-        );
-    }
+    let stop_flag = session_guard.stop_flag();
+    let release_sink = session_guard.release_error_sink();
     let pace_realtime = !fast_requested;
+    let mark_active = || session_guard.mark_active();
 
     let outcome = match &state.backend {
         Backend::Mock(lock) => {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            play_trajectory_on_servos(
+            play_trajectory_on_servos_inner(
                 &mut *guard,
                 &traj,
                 &state.args.hw,
-                &state.stop_flag,
+                &stop_flag,
                 speed,
                 pace_realtime,
                 start_at_ms,
+                Some(release_sink),
+                Some(&mark_active),
             )
         }
         Backend::Hardware(cfg) => Servos::<SerialBus>::open(cfg.clone()).and_then(|mut s| {
-            play_trajectory_on_servos(
+            play_trajectory_on_servos_inner(
                 &mut s,
                 &traj,
                 &state.args.hw,
-                &state.stop_flag,
+                &stop_flag,
                 speed,
                 pace_realtime,
                 start_at_ms,
+                Some(release_sink),
+                Some(&mark_active),
             )
         }),
     };
-    state.playing.store(false, Ordering::SeqCst);
+
+    match &outcome {
+        Ok(res) => {
+            if let Some(ref rel_err) = res.torque_release_error {
+                session_guard.record_release_outcome(Err(rel_err.clone()));
+            } else if res.torque_released {
+                session_guard.record_release_outcome(Ok(()));
+            } else if state.args.hw.stay_enabled
+                && res.executed
+                && !res.stopped
+                && res.abort_reason.is_none()
+            {
+                session_guard.set_keep_torque_enabled(true);
+            }
+        }
+        Err(_) => {
+            // If TorqueGuard failed to release during partial enable, `release_error_sink`
+            // already holds the error and `session_guard.finish()` will latch it.
+        }
+    }
+    session_guard.finish();
 
     match outcome {
-        Ok(res) if res.abort_reason.is_none() => (
+        Ok(res) if res.abort_reason.is_none() && res.torque_release_error.is_none() => (
             200,
             serde_json::json!({
                 "ok": true,
                 "executed": res.executed,
                 "stopped": res.stopped,
+                "torque_released": res.torque_released,
                 "output": res.output,
                 "telemetry": res.telemetry,
             }),
         ),
         Ok(res) => {
-            let reason = res.abort_reason.unwrap_or_else(|| "playback aborted".to_owned());
+            let reason = res
+                .abort_reason
+                .or(res.torque_release_error)
+                .unwrap_or_else(|| "playback aborted".to_owned());
             eprintln!("POST /play aborted: {reason}");
             (
                 500,
@@ -1099,6 +2026,7 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
                     "ok": false,
                     "executed": false,
                     "stopped": res.stopped,
+                    "torque_released": res.torque_released,
                     "error": reason,
                     "output": res.output,
                     "telemetry": res.telemetry,
@@ -1119,8 +2047,29 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
     }
 }
 
-fn handle_stop(state: &ServerState) -> (u16, serde_json::Value) {
-    if !state.args.allow_execute {
+fn release_idle_bus_torque(state: &ServerState) -> Result<(), String> {
+    let res = match &state.backend {
+        Backend::Mock(lock) => {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.release()
+        }
+        Backend::Hardware(cfg) => {
+            Servos::<SerialBus>::open(cfg.clone()).and_then(|mut s| s.release())
+        }
+    };
+    res.map_err(|err| {
+        let msg = format!("{err:#}");
+        eprintln!("CRITICAL: SO-101 idle torque release FAILED: {msg}");
+        msg
+    })
+}
+
+/// Core stop routine shared by `POST /stop`, `POST /teleop/stop`, and `SIGINT`/`SIGTERM` shutdown.
+/// Blocks on `SessionManager::cv` until any active session reaches `Idle` (after `servos.release()`
+/// completes) and, if torque may still be enabled (e.g. `--stay-enabled` or prior release failure),
+/// acquires the bus and explicitly calls `servos.release()`.
+fn perform_stop(state: &ServerState, allow_without_execute_flag: bool) -> (u16, serde_json::Value) {
+    if !allow_without_execute_flag && !state.args.allow_execute {
         return (
             403,
             serde_json::json!({
@@ -1129,34 +2078,168 @@ fn handle_stop(state: &ServerState) -> (u16, serde_json::Value) {
             }),
         );
     }
-    let was_playing = state.playing.load(Ordering::SeqCst);
-    {
-        let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
-        s.active = false;
-        s.stop_requested = true;
-        state.teleop_wake.notify_all();
-    }
-    state.stop_flag.store(true, Ordering::SeqCst);
-    let joined_teleop = {
-        let handle = state
-            .teleop_thread
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(h) = handle {
-            let _ = h.join();
-            true
-        } else {
-            false
+
+    let mut was_active = false;
+    loop {
+        let active_target = {
+            let mut lc = state.sessions.state.lock().unwrap_or_else(|e| e.into_inner());
+            if lc.phase != SessionPhase::Idle {
+                let session_gen = lc.generation;
+                let flag = lc.active_stop_flag.clone();
+                let kind = match lc.phase {
+                    SessionPhase::Starting(k)
+                    | SessionPhase::Active(k)
+                    | SessionPhase::Stopping(k) => k,
+                    SessionPhase::Idle => unreachable!(),
+                };
+                lc.stop_requested_gen = Some(session_gen);
+                lc.phase = SessionPhase::Stopping(kind);
+                Some((session_gen, kind, flag))
+            } else {
+                None
+            }
+        };
+
+        if let Some((session_gen, kind, flag)) = active_target {
+            was_active = true;
+            if let Some(f) = flag {
+                f.store(true, Ordering::SeqCst);
+            }
+            {
+                let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
+                s.active = false;
+                s.stop_requested = true;
+            }
+            state.teleop_wake.notify_all();
+
+            // Block on Condvar until generation `session_gen` completes `servos.release()` and reaches `Idle`.
+            let join_handle = {
+                let lc = state.sessions.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut lc = state
+                    .sessions
+                    .cv
+                    .wait_while(lc, |s| s.phase != SessionPhase::Idle && s.generation == session_gen)
+                    .unwrap_or_else(|e| e.into_inner());
+                if lc.phase == SessionPhase::Idle {
+                    lc.teleop_thread.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(h) = join_handle {
+                let _ = h.join();
+            }
+
+            // Re-check lifecycle state after the stopped session reached Idle.
+            let (release_failed, still_may_be_enabled, still_busy) = {
+                let lc = state.sessions.state.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    lc.torque_release_failed.clone(),
+                    lc.torque_may_be_enabled,
+                    lc.phase != SessionPhase::Idle,
+                )
+            };
+            // Read-only `Pose` never attempts `servos.release()`; when `torque_release_failed`
+            // was latched earlier, fall through to `IdleRelease` to actively de-energize the bus.
+            if kind != SessionKind::Pose
+                && let Some(err) = release_failed
+            {
+                return (
+                    500,
+                    serde_json::json!({
+                        "ok": false,
+                        "stopping": true,
+                        "torque_released": false,
+                        "error": format!("stop completed but torque release FAILED: {err}"),
+                    }),
+                );
+            }
+            if still_busy {
+                // Another session started concurrently; keep stopping until Idle.
+                continue;
+            }
+            if !still_may_be_enabled && release_failed.is_none() {
+                return (
+                    200,
+                    serde_json::json!({
+                        "ok": true,
+                        "stopping": true,
+                        "torque_released": true,
+                    }),
+                );
+            }
+            // Fall through to idle release if torque may still be energized (e.g. --stay-enabled
+            // finished right before stop arrived, or a read-only Pose overlapped a latched fault).
         }
-    };
-    (
-        200,
-        serde_json::json!({
-            "ok": true,
-            "stopping": was_playing || joined_teleop,
-        }),
-    )
+
+        // Now `Idle` — check whether torque might be enabled (or needs recovery release).
+        let need_idle_release = {
+            let lc = state.sessions.state.lock().unwrap_or_else(|e| e.into_inner());
+            if lc.phase != SessionPhase::Idle {
+                continue;
+            }
+            state.args.hw.stay_enabled
+                || lc.torque_may_be_enabled
+                || lc.torque_release_failed.is_some()
+        };
+
+        if !need_idle_release {
+            let stale = {
+                let mut lc = state.sessions.state.lock().unwrap_or_else(|e| e.into_inner());
+                lc.teleop_thread.take()
+            };
+            if let Some(h) = stale {
+                let _ = h.join();
+            }
+            return (
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "stopping": was_active,
+                }),
+            );
+        }
+
+        // Acquire exclusive IdleRelease session so concurrent stops/plays cannot race on the bus.
+        let (mut session_guard, stale_thread) =
+            match state.sessions.try_start(SessionKind::IdleRelease, true, None) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    // Another thread took the bus (e.g. concurrent POST /stop); loop and wait.
+                    continue;
+                }
+            };
+        if let Some(h) = stale_thread {
+            let _ = h.join();
+        }
+        let rel_res = release_idle_bus_torque(state);
+        session_guard.record_release_outcome(rel_res.clone());
+        session_guard.finish();
+
+        return match rel_res {
+            Ok(()) => (
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "stopping": was_active,
+                    "torque_released": true,
+                }),
+            ),
+            Err(err) => (
+                500,
+                serde_json::json!({
+                    "ok": false,
+                    "stopping": was_active,
+                    "torque_released": false,
+                    "error": format!("idle torque release FAILED: {err}"),
+                }),
+            ),
+        };
+    }
+}
+
+fn handle_stop(state: &ServerState) -> (u16, serde_json::Value) {
+    perform_stop(state, false)
 }
 
 fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
@@ -1199,33 +2282,28 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
         .unwrap_or(DEFAULT_TELEOP_MAX_STEP_RAD);
     let max_step_rad = effective_teleop_step(raw_max_step, hz);
 
-    if state
-        .playing
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return (
-            409,
-            serde_json::json!({
-                "ok": false,
-                "error": "a trajectory or teleop session is already active; POST /stop first",
-            }),
-        );
-    }
-    if let Some(prev) = state
-        .teleop_thread
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
+    let (session_guard, stale_thread) = match state.sessions.try_start(
+        SessionKind::Teleop,
+        false,
+        Some(Arc::clone(&state.teleop)),
+    ) {
+        Ok(pair) => pair,
+        Err((code, msg)) => {
+            return (code, serde_json::json!({ "ok": false, "error": msg }));
+        }
+    };
+    if let Some(prev) = stale_thread {
         let _ = prev.join();
     }
-    state.stop_flag.store(false, Ordering::SeqCst);
+
+    let session_gen = session_guard.generation();
+    let stop_flag = session_guard.stop_flag();
+    let release_sink = session_guard.release_error_sink();
     {
         let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
         *s = TeleopSlot {
             active: false,
-            stop_requested: false,
+            stop_requested: stop_flag.load(Ordering::SeqCst),
             hz,
             watchdog_ms,
             max_step_rad,
@@ -1234,8 +2312,6 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
     }
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<[f64; 6], String>>(1);
-    let playing = Arc::clone(&state.playing);
-    let stop_flag = Arc::clone(&state.stop_flag);
     let wake = Arc::clone(&state.teleop_wake);
     let slot = Arc::clone(&state.teleop);
     let hw = state.args.hw.clone();
@@ -1243,58 +2319,116 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
         Backend::Mock(lock) => {
             let lock = Arc::clone(lock);
             thread::spawn(move || {
-                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(err) = teleop_loop_on_servos(
-                    &mut *guard,
-                    &hw,
-                    &slot,
-                    &stop_flag,
-                    &wake,
-                    Some(ready_tx.clone()),
-                ) {
-                    let msg = format!("{err:#}");
-                    let _ = ready_tx.send(Err(msg.clone()));
-                    let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    s.fault = Some(msg);
-                    s.active = false;
+                // Declared FIRST so `session_guard` drops LAST — after `guard` (bus lock)
+                // and `TorqueGuard` complete `servos.release()`, even on panic!
+                let mut session_guard = session_guard;
+                let res = {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let mark_active = || session_guard.mark_active();
+                    teleop_loop_on_servos(
+                        &mut *guard,
+                        &hw,
+                        &slot,
+                        &stop_flag,
+                        &wake,
+                        Some(ready_tx.clone()),
+                        Some(release_sink),
+                        Some(&mark_active),
+                    )
+                };
+                match res {
+                    Ok(()) => {
+                        session_guard.record_release_outcome(Ok(()));
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        let _ = ready_tx.try_send(Err(msg.clone()));
+                        let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        s.fault = Some(msg);
+                        s.active = false;
+                    }
                 }
-                playing.store(false, Ordering::SeqCst);
+                session_guard.finish();
             })
         }
         Backend::Hardware(cfg) => {
             let cfg = cfg.clone();
             thread::spawn(move || {
+                let mut session_guard = session_guard;
                 let res = Servos::<SerialBus>::open(cfg).and_then(|mut s| {
-                    teleop_loop_on_servos(&mut s, &hw, &slot, &stop_flag, &wake, Some(ready_tx.clone()))
+                    let mark_active = || session_guard.mark_active();
+                    teleop_loop_on_servos(
+                        &mut s,
+                        &hw,
+                        &slot,
+                        &stop_flag,
+                        &wake,
+                        Some(ready_tx.clone()),
+                        Some(release_sink),
+                        Some(&mark_active),
+                    )
                 });
-                if let Err(err) = res {
-                    let msg = format!("{err:#}");
-                    let _ = ready_tx.send(Err(msg.clone()));
-                    let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    s.fault = Some(msg);
-                    s.active = false;
+                match res {
+                    Ok(()) => {
+                        session_guard.record_release_outcome(Ok(()));
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        let _ = ready_tx.try_send(Err(msg.clone()));
+                        let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        s.fault = Some(msg);
+                        s.active = false;
+                    }
                 }
-                playing.store(false, Ordering::SeqCst);
+                session_guard.finish();
             })
         }
     };
-    // Register handle BEFORE waiting on bring-up so a concurrent POST /stop
-    // always joins the thread and never returns 200 while servos are still live.
-    *state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    // Register handle inside lifecycle BEFORE waiting on bring-up so a concurrent POST /stop
+    // always waits for `Idle` and joins the thread.
+    {
+        let mut lc = state.sessions.state.lock().unwrap_or_else(|e| e.into_inner());
+        if lc.generation == session_gen {
+            lc.teleop_thread = Some(handle);
+        } else {
+            // Thread already finished and exited before we stored its handle; join immediately.
+            drop(lc);
+            let _ = handle.join();
+        }
+    }
 
-    match ready_rx.recv_timeout(Duration::from_secs(10)) {
+    let wait_gen_idle_and_join = || {
+        let h = {
+            let lc = state.sessions.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut lc = state
+                .sessions
+                .cv
+                .wait_while(lc, |s| s.phase != SessionPhase::Idle && s.generation == session_gen)
+                .unwrap_or_else(|e| e.into_inner());
+            if lc.phase == SessionPhase::Idle {
+                lc.teleop_thread.take()
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = h {
+            let _ = handle.join();
+        }
+    };
+
+    let ready_res = ready_rx.recv_timeout(Duration::from_secs(10));
+    // Drop receiver before any wait_gen_idle_and_join so worker sends can never block.
+    drop(ready_rx);
+    match ready_res {
         Ok(Ok(initial_q)) => {
-            let aborted = state.teleop.lock().unwrap_or_else(|e| e.into_inner()).stop_requested
-                || state.stop_flag.load(Ordering::SeqCst);
+            let aborted = {
+                let lc = state.sessions.state.lock().unwrap_or_else(|e| e.into_inner());
+                lc.generation != session_gen
+                    || lc.stop_requested_gen == Some(session_gen)
+                    || matches!(lc.phase, SessionPhase::Stopping(_) | SessionPhase::Idle)
+            };
             if aborted {
-                if let Some(h) = state
-                    .teleop_thread
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                {
-                    let _ = h.join();
-                }
+                wait_gen_idle_and_join();
                 return (
                     503,
                     serde_json::json!({
@@ -1316,14 +2450,7 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
             )
         }
         Ok(Err(msg)) => {
-            if let Some(h) = state
-                .teleop_thread
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
-                let _ = h.join();
-            }
+            wait_gen_idle_and_join();
             (
                 503,
                 serde_json::json!({
@@ -1333,13 +2460,28 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
             )
         }
         Err(_) => {
+            // Startup timed out or worker panicked: only transition to Stopping if the
+            // session has NOT already reached Idle, avoiding a permanent Condvar deadlock.
+            let flag = {
+                let mut lc = state.sessions.state.lock().unwrap_or_else(|e| e.into_inner());
+                if lc.generation == session_gen && lc.phase != SessionPhase::Idle {
+                    lc.stop_requested_gen = Some(session_gen);
+                    lc.phase = SessionPhase::Stopping(SessionKind::Teleop);
+                    lc.active_stop_flag.clone()
+                } else {
+                    None
+                }
+            };
+            if let Some(f) = flag {
+                f.store(true, Ordering::SeqCst);
+            }
             {
                 let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
                 s.active = false;
                 s.stop_requested = true;
-                state.teleop_wake.notify_all();
             }
-            state.stop_flag.store(true, Ordering::SeqCst);
+            state.teleop_wake.notify_all();
+            wait_gen_idle_and_join();
             (
                 503,
                 serde_json::json!({
@@ -1489,61 +2631,210 @@ fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
     }
 }
 
-const MAX_CONNECTIONS: usize = 32;
-static LIVE_CONNECTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn is_stop_head(head: &RequestHead) -> bool {
+    head.method == "POST" && (head.path == "/stop" || head.path == "/teleop/stop")
+}
 
-struct ConnectionGuard;
-impl Drop for ConnectionGuard {
-    fn drop(&mut self) {
-        LIVE_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+/// Pre-body validation for two-phase HTTP handling: returns either an immediate
+/// `(status, payload)` error/health response (without reading any body) or the
+/// per-route `max_body` cap for phase 2 body reading.
+fn precheck_request_head(
+    state: &ServerState,
+    head: &RequestHead,
+) -> Result<usize, (u16, serde_json::Value)> {
+    if head.path == "/health" {
+        return if head.method == "GET" {
+            Err((200, health(state)))
+        } else {
+            Err((
+                405,
+                serde_json::json!({ "ok": false, "error": "wrong method for this path" }),
+            ))
+        };
+    }
+    if !authorised_headers(state, &head.headers) {
+        return Err((
+            401,
+            serde_json::json!({ "ok": false, "error": "missing or wrong X-Rebot-Token" }),
+        ));
+    }
+    match (head.method.as_str(), head.path.as_str()) {
+        ("GET", "/pose") => Ok(MAX_STOP_BODY_BYTES),
+        ("POST", "/play") => Ok(MAX_BODY_BYTES),
+        ("POST", "/stop") | ("POST", "/teleop/stop") => Ok(MAX_STOP_BODY_BYTES),
+        ("POST", "/teleop/start") | ("POST", "/teleop/setpoint") => Ok(MAX_SMALL_BODY_BYTES),
+        ("GET", "/play")
+        | ("POST", "/pose")
+        | ("GET", "/stop")
+        | ("GET", "/teleop/start")
+        | ("GET", "/teleop/setpoint")
+        | ("GET", "/teleop/stop") => Err((
+            405,
+            serde_json::json!({ "ok": false, "error": "wrong method for this path" }),
+        )),
+        _ => Err((404, serde_json::json!({ "ok": false, "error": "no such path" }))),
     }
 }
 
-fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
+/// P1-1: Two-phase HTTP connection handler (header -> stop-slot reservation -> auth/route -> body).
+fn handle_stream(mut stream: TcpStream, state: &ServerState) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let header_timeout = if state.connections.normal_slots_full() {
+        Duration::from_millis(500)
+    } else {
+        HEADER_READ_TIMEOUT
+    };
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(c) => c,
+        Err(_) => return,
+    });
+    let head = match read_request_head_from_stream(&mut reader, header_timeout) {
+        Ok(h) => h,
+        Err((code, msg)) => {
+            let _ = write_json_response(
+                &mut stream,
+                code,
+                &serde_json::json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+    };
+
+    // Reserve overflow connection slots exclusively for `POST /stop` and `POST /teleop/stop`.
+    let _normal_guard = if !is_stop_head(&head) {
+        match state.connections.try_acquire_normal() {
+            Some(g) => Some(g),
+            None => {
+                let _ = write_json_response(
+                    &mut stream,
+                    503,
+                    &serde_json::json!({
+                        "ok": false,
+                        "error": "server busy; reserved connection slots are for emergency stop only",
+                    }),
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let max_body = match precheck_request_head(state, &head) {
+        Ok(limit) => limit,
+        Err((status, payload)) => {
+            let _ = write_json_response(&mut stream, status, &payload);
+            return;
+        }
+    };
+
+    let _ = reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(10)));
+    let body = match read_request_body(&mut reader, head.content_length, max_body) {
+        Ok(b) => b,
+        Err((code, msg)) => {
+            let _ = write_json_response(
+                &mut stream,
+                code,
+                &serde_json::json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+    };
+    let req = Request::from_head_and_body(head, body);
+    let (status, payload) = route(state, &req);
+    let _ = write_json_response(&mut stream, status, &payload);
+}
+
+fn is_loopback_listen(listen: &str) -> bool {
+    let trimmed = listen.trim();
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split_once(']').map(|(h, _)| h).unwrap_or(trimmed)
+    } else if let Some((h, _port)) = trimmed.rsplit_once(':') {
+        h
+    } else {
+        trimmed
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn validate_serve_args(args: &ServeArgs) -> anyhow::Result<()> {
+    validate_hardware_args(&args.hw)?;
     if args.token.is_empty() && !args.allow_no_token {
         bail!("refusing to serve without --token (or pass --allow-no-token for local/mock use)");
     }
+    if args.token.is_empty() && args.allow_execute && !is_loopback_listen(&args.listen) {
+        bail!(
+            "refusing --allow-no-token with --allow-execute on non-loopback address '{}' (bind to 127.0.0.1/localhost or set --token)",
+            args.listen
+        );
+    }
+    Ok(())
+}
+
+fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
+    validate_serve_args(&args)?;
+    SHUTDOWN_SIGNALED.store(false, Ordering::SeqCst);
+    install_signal_handlers()?;
+
     let state = Arc::new(ServerState::new(args.clone())?);
     let listener = TcpListener::bind(&args.listen)
         .with_context(|| format!("cannot bind {}", args.listen))?;
+    listener
+        .set_nonblocking(true)
+        .context("cannot configure non-blocking accept on HTTP listener")?;
     eprintln!(
         "so101-edge listening on {} (mock={}, allow_execute={})",
         args.listen, args.hw.mock, args.allow_execute
     );
-    for stream in listener.incoming() {
-        let mut stream = match stream {
-            Ok(s) => s,
+    loop {
+        if SHUTDOWN_SIGNALED.load(Ordering::SeqCst) {
+            eprintln!("so101-edge: shutdown signal received; closing listener, rejecting new sessions, and releasing torque...");
+            drop(listener);
+            state.sessions.begin_shutdown();
+            let (status, payload) = perform_stop(&state, true);
+            if status != 200 {
+                bail!(
+                    "shutdown torque release failed: {}",
+                    payload["error"].as_str().unwrap_or("unknown error")
+                );
+            }
+            eprintln!("so101-edge: torque released cleanly; exiting.");
+            return Ok(());
+        }
+        match listener.accept() {
+            Ok((mut stream, _addr)) => {
+                let Some(total_guard) = state.connections.try_acquire_total() else {
+                    eprintln!("http: total connection limit ({MAX_TOTAL_CONNECTIONS}) reached, rejecting request");
+                    let _ = stream.set_nonblocking(false);
+                    let _ = write_json_response(
+                        &mut stream,
+                        503,
+                        &serde_json::json!({ "ok": false, "error": "connection limit reached" }),
+                    );
+                    continue;
+                };
+                let state = Arc::clone(&state);
+                thread::spawn(move || {
+                    let _total_guard = total_guard;
+                    handle_stream(stream, &state);
+                });
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => {
                 eprintln!("accept error: {err}");
-                continue;
+                thread::sleep(Duration::from_millis(20));
             }
-        };
-        if LIVE_CONNECTIONS.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-            LIVE_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
-            eprintln!("http: connection limit reached, dropping request");
-            continue;
         }
-        let state = Arc::clone(&state);
-        thread::spawn(move || {
-            let _guard = ConnectionGuard;
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
-            let mut reader = BufReader::new(match stream.try_clone() {
-                Ok(c) => c,
-                Err(_) => return,
-            });
-            let (status, payload) = match read_request(&mut reader, MAX_BODY_BYTES) {
-                Ok(req) => route(&state, &req),
-                Err(err) => {
-                    let msg = format!("{err:#}");
-                    let code = if msg.starts_with("body too large") { 413 } else { 400 };
-                    (code, serde_json::json!({ "ok": false, "error": msg }))
-                }
-            };
-            let _ = write_json_response(&mut stream, status, &payload);
-        });
     }
-    Ok(())
 }
 
 fn parse_common_hw(args: &[String]) -> anyhow::Result<HardwareArgs> {
@@ -1597,6 +2888,7 @@ fn parse_common_hw(args: &[String]) -> anyhow::Result<HardwareArgs> {
         }
         i += 1;
     }
+    validate_hardware_args(&hw)?;
     Ok(hw)
 }
 
@@ -1684,17 +2976,40 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             let cfg = build_feetech_config(&hw)?;
-            let stop = AtomicBool::new(false);
+            SHUTDOWN_SIGNALED.store(false, Ordering::SeqCst);
+            install_signal_handlers()?;
             let outcome = if hw.mock {
                 let mut servos =
                     Servos::new(MockServoBus::from_config(&cfg, &traj.raw.waypoints[0].q), cfg)?;
-                play_trajectory_on_servos(&mut servos, &traj, &hw, &stop, 1.0, false, None)?
+                play_trajectory_on_servos(
+                    &mut servos,
+                    &traj,
+                    &hw,
+                    &SHUTDOWN_SIGNALED,
+                    1.0,
+                    false,
+                    None,
+                )?
             } else {
                 let mut servos = Servos::<SerialBus>::open(cfg)?;
-                play_trajectory_on_servos(&mut servos, &traj, &hw, &stop, 1.0, true, None)?
+                play_trajectory_on_servos(
+                    &mut servos,
+                    &traj,
+                    &hw,
+                    &SHUTDOWN_SIGNALED,
+                    1.0,
+                    true,
+                    None,
+                )?
             };
+            if let Some(rel_err) = outcome.torque_release_error {
+                bail!("torque release FAILED: {rel_err}");
+            }
             if let Some(reason) = outcome.abort_reason {
                 bail!("{reason}");
+            }
+            if outcome.stopped {
+                eprintln!("so101-edge play stopped by signal; torque released.");
             }
             println!("{}", outcome.output);
             Ok(())
@@ -1780,6 +3095,8 @@ fn main() -> anyhow::Result<()> {
                 &cal_path,
                 c_rad,
                 o_rad,
+                hw.min_voltage,
+                hw.max_voltage,
                 dry_run,
             )?;
             if !dry_run {
@@ -1814,7 +3131,13 @@ fn main() -> anyhow::Result<()> {
                 }
                 i += 1;
             }
-            calibrate::run_sync_calibration_from_eeprom(&hw.port, &cal_path, dry_run)?;
+            let hw_validate = hw.clone();
+            calibrate::run_sync_calibration_from_eeprom(&hw.port, &cal_path, dry_run, |staged| {
+                let mut check_hw = hw_validate.clone();
+                check_hw.mock = false;
+                check_hw.calibration = Some(staged.to_path_buf());
+                build_feetech_config(&check_hw).map(|_| ())
+            })?;
             if !dry_run {
                 hw.calibration = Some(cal_path);
                 let cfg = build_feetech_config(&hw)?;
@@ -1833,6 +3156,7 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::read_request;
 
     fn mock_state(allow_execute: bool, token: &str) -> ServerState {
         ServerState::new(ServeArgs {
@@ -1875,9 +3199,9 @@ mod tests {
             "control_hz": 50,
             "waypoints": [
                 { "t": 0.00, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.8] },
-                { "t": 0.02, "q": [0.1, -0.1, 0.1, 0.05, 0.0, 0.6] },
-                { "t": 0.04, "q": [0.2, -0.2, 0.2, 0.10, 0.0, 0.4] },
-                { "t": 0.06, "q": [0.2, -0.2, 0.2, 0.10, 0.0, 0.1] }
+                { "t": 0.06, "q": [0.1, -0.1, 0.1, 0.05, 0.0, 0.6] },
+                { "t": 0.12, "q": [0.2, -0.2, 0.2, 0.10, 0.0, 0.4] },
+                { "t": 0.20, "q": [0.2, -0.2, 0.2, 0.10, 0.0, 0.1] }
             ]
         })
         .to_string()
@@ -2102,7 +3426,7 @@ mod tests {
             "limits": [[-1.92, 1.92], [-1.807, 1.75], [-1.69, 1.69], [-1.66, 1.66], [-2.75, 2.85], [-0.18, 1.99]],
             "waypoints": [
                 { "t": 0.0, "q": [0.0, -1.807, 1.67, 1.35, -1.56, 1.99] },
-                { "t": 0.02, "q": [0.0, -1.75, 1.67, 1.35, -1.56, 1.50] }
+                { "t": 0.10, "q": [0.0, -1.75, 1.67, 1.35, -1.56, 1.50] }
             ]
         })
         .to_string();
@@ -2432,7 +3756,7 @@ mod tests {
 
         let (st_stop, _) = route(&state, &req("POST", "/teleop/stop", Some("secret"), "{}"));
         assert_eq!(st_stop, 200);
-        assert!(!state.playing.load(Ordering::SeqCst));
+        assert!(!state.sessions.is_busy());
 
         // Raising hz to 100 must tighten per-tick step so rad/s stays <= MAX_TELEOP_VEL_RAD_S.
         let (st_100, body_100) = route(
@@ -2445,11 +3769,14 @@ mod tests {
         let (st_stop2, _) = route(&state, &req("POST", "/teleop/stop", Some("secret"), "{}"));
         assert_eq!(st_stop2, 200);
 
-        // Single-writer bus safety: GET /pose must return 409 while playing=true and teleop is not active.
-        state.playing.store(true, Ordering::SeqCst);
+        // Single-writer bus safety: GET /pose must return 409 while a Play session is active.
+        let (busy_guard, _) = state
+            .sessions
+            .try_start(SessionKind::Play, false, None)
+            .expect("acquire play session");
         let (st_busy_pose, _) = route(&state, &req("GET", "/pose", Some("secret"), ""));
         assert_eq!(st_busy_pose, 409);
-        state.playing.store(false, Ordering::SeqCst);
+        busy_guard.finish();
     }
 
     #[test]
@@ -2480,7 +3807,7 @@ mod tests {
         let mut reader2 = BufReader::new(std::io::Cursor::new(raw.into_bytes()));
         assert!(read_request(&mut reader2, MAX_BODY_BYTES).is_err());
 
-        // Non-finite speed and fast=1 on non-mock hardware must return 400 and release playing lock.
+        // Non-finite speed and fast=1 on non-mock hardware must return 400 and leave lifecycle idle.
         let state = mock_state(true, "secret");
         let body = serde_json::json!({
             "format": "rebot-joint-trajectory",
@@ -2494,15 +3821,878 @@ mod tests {
         .to_string();
         let (st_nan, _) = route(&state, &req("POST", "/play?speed=NaN", Some("secret"), &body));
         assert_eq!(st_nan, 400);
-        assert!(!state.playing.load(Ordering::SeqCst));
+        assert!(!state.sessions.is_busy());
 
         let mut hw_state = mock_state(true, "secret");
         hw_state.args.hw.mock = false;
         let (st_fast, _) = route(&hw_state, &req("POST", "/play?fast=1", Some("secret"), &body));
         assert_eq!(st_fast, 400);
-        assert!(!hw_state.playing.load(Ordering::SeqCst));
+        assert!(!hw_state.sessions.is_busy());
         let (st_speed, _) = route(&hw_state, &req("POST", "/play?speed=3.5", Some("secret"), &body));
         assert_eq!(st_speed, 400);
-        assert!(!hw_state.playing.load(Ordering::SeqCst));
+        assert!(!hw_state.sessions.is_busy());
+    }
+
+    fn mock_state_with_hw(
+        allow_execute: bool,
+        token: &str,
+        hw: HardwareArgs,
+        bus: MockServoBus,
+    ) -> ServerState {
+        ServerState::new_with_mock_bus(
+            ServeArgs {
+                listen: "127.0.0.1:0".into(),
+                token: token.into(),
+                allow_execute,
+                allow_no_token: token.is_empty(),
+                hw,
+            },
+            bus,
+        )
+        .expect("mock server state with custom bus")
+    }
+
+    fn mock_torque_states(state: &ServerState) -> Vec<(u8, bool)> {
+        match &state.backend {
+            Backend::Mock(lock) => lock.lock().unwrap_or_else(|e| e.into_inner()).bus().torque_states(),
+            Backend::Hardware(_) => panic!("expected mock backend"),
+        }
+    }
+
+    fn mock_counts(state: &ServerState) -> (usize, usize, usize) {
+        match &state.backend {
+            Backend::Mock(lock) => {
+                let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                (g.bus().enable_count, g.bus().release_count, g.bus().write_count)
+            }
+            Backend::Hardware(_) => panic!("expected mock backend"),
+        }
+    }
+
+    fn long_traj_json(steps: usize, dt: f64, joint0_step: f64) -> String {
+        let mut wps = Vec::with_capacity(steps);
+        for i in 0..steps {
+            let t = i as f64 * dt;
+            let q0 = (i as f64 * joint0_step).clamp(-1.5, 1.5);
+            wps.push(serde_json::json!({
+                "t": t,
+                "q": [q0, 0.0, 0.0, 0.0, 0.0, 0.8],
+            }));
+        }
+        serde_json::json!({
+            "format": "rebot-joint-trajectory",
+            "ids": [1, 2, 3, 4, 5, 6],
+            "control_hz": 50,
+            "waypoints": wps,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn p0_1_p0_3_stop_during_play_blocks_until_idle_and_torque_off() {
+        let state = Arc::new(mock_state(true, "tok"));
+        let body = long_traj_json(30, 0.02, 0.01); // 0.58 s paced trajectory
+
+        let st_play = Arc::clone(&state);
+        let play_body = body.clone();
+        let play_handle = thread::spawn(move || {
+            route(&st_play, &req("POST", "/play", Some("tok"), &play_body))
+        });
+
+        // Wait until playback reaches Active phase.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let h = health(&state);
+            if h["session_phase"] == "active" {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(health(&state)["session_phase"], "active");
+
+        // Fire two concurrent POST /stop calls: BOTH must block until Idle & torque off.
+        let st_s1 = Arc::clone(&state);
+        let st_s2 = Arc::clone(&state);
+        let s1 = thread::spawn(move || route(&st_s1, &req("POST", "/stop", Some("tok"), "")));
+        let s2 = thread::spawn(move || route(&st_s2, &req("POST", "/stop", Some("tok"), "")));
+
+        let (code1, body1) = s1.join().unwrap();
+        assert_eq!(code1, 200, "stop 1 failed: {body1}");
+        assert!(!state.sessions.is_busy(), "must be Idle when stop 1 returns");
+        assert!(
+            mock_torque_states(&state).iter().all(|(_, on)| !*on),
+            "all motors must be torque-off when stop 1 returns"
+        );
+
+        let (code2, body2) = s2.join().unwrap();
+        assert_eq!(code2, 200, "stop 2 failed: {body2}");
+        assert!(!state.sessions.is_busy());
+        assert!(mock_torque_states(&state).iter().all(|(_, on)| !*on));
+
+        let (play_code, play_res) = play_handle.join().unwrap();
+        assert_eq!(play_code, 200, "unexpected play response: {play_res}");
+        assert_eq!(play_res["stopped"], true);
+        assert_eq!(play_res["executed"], false);
+        assert_eq!(play_res["torque_released"], true);
+    }
+
+    #[test]
+    fn p0_1_p0_3_stop_during_teleop_preflight_prevents_enable_and_blocks_until_idle() {
+        let hw = HardwareArgs {
+            mock: true,
+            ..HardwareArgs::default()
+        };
+        let cfg = build_feetech_config(&hw).unwrap();
+        let mut bus = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.8]);
+        // Delay each register read during preflight so POST /stop arrives while Starting.
+        bus.read_delay = Some(Duration::from_millis(12));
+        let state = Arc::new(mock_state_with_hw(true, "tok", hw, bus));
+
+        let st_start = Arc::clone(&state);
+        let start_handle = thread::spawn(move || {
+            route(
+                &st_start,
+                &req("POST", "/teleop/start", Some("tok"), r#"{"hz":50}"#),
+            )
+        });
+
+        // Wait until lifecycle enters Starting(Teleop).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if health(&state)["session_phase"] == "starting" {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(health(&state)["session_phase"], "starting");
+
+        let (stop_code, stop_body) = route(&state, &req("POST", "/stop", Some("tok"), ""));
+        assert_eq!(stop_code, 200, "stop failed: {stop_body}");
+        assert!(!state.sessions.is_busy());
+        assert!(mock_torque_states(&state).iter().all(|(_, on)| !*on));
+
+        let (start_code, _) = start_handle.join().unwrap();
+        assert_eq!(start_code, 503, "aborted teleop start must return 503");
+        let (enables, _, _) = mock_counts(&state);
+        assert_eq!(enables, 0, "servos.enable() must NOT be called after stop during preflight");
+    }
+
+    #[test]
+    fn p0_2_stay_enabled_releases_torque_on_stop_abort_and_idle_stop() {
+        // 1. Clean play under --stay-enabled keeps torque ON; idle POST /stop releases it.
+        let hw = HardwareArgs {
+            mock: true,
+            stay_enabled: true,
+            ..HardwareArgs::default()
+        };
+        let cfg = build_feetech_config(&hw).unwrap();
+        let bus = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.8]);
+        let state = mock_state_with_hw(true, "tok", hw.clone(), bus);
+
+        let (st, res) = route(
+            &state,
+            &req("POST", "/play?fast=1", Some("tok"), &sample_traj_json()),
+        );
+        assert_eq!(st, 200, "unexpected play response: {res}");
+        assert_eq!(res["torque_released"], false);
+        assert!(
+            mock_torque_states(&state).iter().all(|(_, on)| *on),
+            "clean stay-enabled completion should hold torque"
+        );
+        assert_eq!(health(&state)["torque_may_be_enabled"], true);
+
+        let (st_stop, body_stop) = route(&state, &req("POST", "/stop", Some("tok"), ""));
+        assert_eq!(st_stop, 200, "idle stay-enabled stop failed: {body_stop}");
+        assert_eq!(body_stop["torque_released"], true);
+        assert!(
+            mock_torque_states(&state).iter().all(|(_, on)| !*on),
+            "idle POST /stop must release torque under --stay-enabled"
+        );
+        assert_eq!(health(&state)["torque_may_be_enabled"], false);
+
+        // 2. Mid-playback alarm abort under --stay-enabled MUST release torque.
+        let mut alarm_bus = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.8]);
+        alarm_bus.set_mid_playback_alarm(2, 3, 0x04);
+        let alarm_state = mock_state_with_hw(true, "tok", hw.clone(), alarm_bus);
+        let (st_ab, body_ab) = route(
+            &alarm_state,
+            &req("POST", "/play?fast=1", Some("tok"), &sample_traj_json()),
+        );
+        assert_eq!(st_ab, 500, "mid-playback alarm must abort with 500: {body_ab}");
+        assert_eq!(body_ab["torque_released"], true);
+        assert!(
+            mock_torque_states(&alarm_state).iter().all(|(_, on)| !*on),
+            "alarm abort must release torque even with --stay-enabled"
+        );
+
+        // 3. Mid-playback POST /stop under --stay-enabled MUST release torque.
+        let stop_bus = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.8]);
+        let stop_state = Arc::new(mock_state_with_hw(true, "tok", hw, stop_bus));
+        let st_p = Arc::clone(&stop_state);
+        let traj_body = long_traj_json(30, 0.02, 0.01);
+        let play_h = thread::spawn(move || route(&st_p, &req("POST", "/play", Some("tok"), &traj_body)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && health(&stop_state)["session_phase"] != "active" {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (code_s, _) = route(&stop_state, &req("POST", "/stop", Some("tok"), ""));
+        assert_eq!(code_s, 200);
+        let (code_p, res_p) = play_h.join().unwrap();
+        assert_eq!(code_p, 200);
+        assert_eq!(res_p["stopped"], true);
+        assert_eq!(res_p["torque_released"], true);
+        assert!(
+            mock_torque_states(&stop_state).iter().all(|(_, on)| !*on),
+            "stopped playback must release torque even with --stay-enabled"
+        );
+    }
+
+    #[test]
+    fn p0_4_start_pose_mismatch_aborts_and_releases_torque() {
+        let hw = HardwareArgs {
+            mock: true,
+            stay_enabled: true,
+            ..HardwareArgs::default()
+        };
+        let cfg = build_feetech_config(&hw).unwrap();
+        let bus = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.8]);
+        let mut servos = Servos::new(bus, cfg.clone()).unwrap();
+
+        let far_traj_json = serde_json::json!({
+            "format": "rebot-joint-trajectory",
+            "ids": [1, 2, 3, 4, 5, 6],
+            "control_hz": 50,
+            "waypoints": [
+                { "t": 0.0, "q": [0.8, 0.0, 0.0, 0.0, 0.0, 0.8] },
+                { "t": 0.2, "q": [0.9, 0.0, 0.0, 0.0, 0.0, 0.8] }
+            ]
+        })
+        .to_string();
+        let far_traj = parse_trajectory(&far_traj_json).unwrap();
+        let stop = AtomicBool::new(false);
+        let outcome =
+            play_trajectory_on_servos(&mut servos, &far_traj, &hw, &stop, 1.0, false, None)
+                .unwrap();
+        assert!(!outcome.executed);
+        assert!(outcome.torque_released);
+        assert_eq!(servos.bus().enable_count, 0, "must not enable torque on bad start pose");
+        assert!(servos.bus().release_count >= 1, "must explicitly release torque on abort");
+        assert!(
+            outcome
+                .abort_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("start pose mismatch"),
+            "expected start pose mismatch abort, got {:?}",
+            outcome.abort_reason
+        );
+        assert!(
+            servos.bus().torque_states().iter().all(|(_, on)| !*on),
+            "start pose abort must leave all motors torque-off"
+        );
+
+        // Also verify HTTP POST /play returns 500 on start pose mismatch.
+        let state = mock_state(true, "tok");
+        let (st, body) = route(&state, &req("POST", "/play?fast=1", Some("tok"), &far_traj_json));
+        assert_eq!(st, 500, "expected 500 on start pose mismatch, got {body}");
+        assert!(body["error"].as_str().unwrap_or("").contains("start pose mismatch"));
+    }
+
+    #[test]
+    fn p0_4_speed_velocity_slew_clamp_and_following_error_abort() {
+        assert!(validate_play_speed(2.1, false).is_err());
+        assert!(validate_play_speed(2.0, false).is_ok());
+        assert!(validate_play_speed(5.0, true).is_ok());
+        assert!(validate_play_speed(5.1, true).is_err());
+
+        // Speed scaling that pushes velocity past MAX_PLAY_VEL_RAD_S (6.0 rad/s) must be rejected.
+        let state = mock_state(true, "tok");
+        let fast_at_2x = serde_json::json!({
+            "format": "rebot-joint-trajectory",
+            "ids": [1, 2, 3, 4, 5, 6],
+            "control_hz": 50,
+            "waypoints": [
+                { "t": 0.0, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.8] },
+                { "t": 0.1, "q": [0.4, 0.0, 0.0, 0.0, 0.0, 0.8] }
+            ]
+        })
+        .to_string();
+        let (st_2x, _) = route(&state, &req("POST", "/play?fast=1&speed=2.0", Some("tok"), &fast_at_2x));
+        assert_eq!(st_2x, 400, "4 rad/s at speed=2.0 = 8 rad/s > 6.0 must return 400");
+
+        // Direct slew clamp verification.
+        let clamped = clamp_play_step(&[0.0; 6], &[1.0, -1.0, 0.05, 0.0, 0.0, 0.8], 0.12).unwrap();
+        assert!((clamped[0] - 0.12).abs() < 1e-9);
+        assert!((clamped[1] + 0.12).abs() < 1e-9);
+        assert!((clamped[2] - 0.05).abs() < 1e-9);
+        assert!(clamp_play_step(&[0.0; 6], &[f64::NAN, 0.0, 0.0, 0.0, 0.0, 0.0], 0.12).is_err());
+
+        // Persistent arm following error must abort playback and release torque.
+        let hw = HardwareArgs {
+            mock: true,
+            ..HardwareArgs::default()
+        };
+        let cfg = build_feetech_config(&hw).unwrap();
+        let mut bus = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.8]);
+        bus.freeze_motor(2, true);
+        let mut servos = Servos::new(bus, cfg).unwrap();
+
+        let mut wps = Vec::new();
+        for i in 0..25 {
+            let q1 = (i as f64 * 0.05).min(1.0);
+            wps.push(serde_json::json!({
+                "t": i as f64 * 0.02,
+                "q": [0.0, q1, 0.0, 0.0, 0.0, 0.8],
+            }));
+        }
+        let traj = parse_trajectory(
+            &serde_json::json!({
+                "format": "rebot-joint-trajectory",
+                "ids": [1, 2, 3, 4, 5, 6],
+                "control_hz": 50,
+                "waypoints": wps,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let stop = AtomicBool::new(false);
+        let outcome =
+            play_trajectory_on_servos(&mut servos, &traj, &hw, &stop, 1.0, false, None).unwrap();
+        assert!(!outcome.executed);
+        assert!(outcome.torque_released);
+        assert!(
+            outcome
+                .abort_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("following error"),
+            "expected following error abort, got {:?}",
+            outcome.abort_reason
+        );
+        assert!(servos.bus().torque_states().iter().all(|(_, on)| !*on));
+    }
+
+    #[test]
+    fn p0_5_trajectory_enforces_canonical_ids_dt_velocity_and_time_bounds() {
+        // Reordered / non-canonical ids must be rejected.
+        for bad_ids in [vec![5, 4, 3, 2, 1], vec![1, 2, 3, 4, 6], vec![1, 2, 3, 4, 6, 5]] {
+            let raw = serde_json::json!({
+                "format": "rebot-joint-trajectory",
+                "ids": bad_ids,
+                "control_hz": 50,
+                "waypoints": [
+                    { "t": 0.0, "q": vec![0.0; bad_ids.len()] },
+                    { "t": 0.1, "q": vec![0.0; bad_ids.len()] }
+                ]
+            })
+            .to_string();
+            assert!(parse_trajectory(&raw).is_err(), "must reject non-canonical ids {bad_ids:?}");
+        }
+
+        // Duplicate / sub-1e-4 dt must be rejected.
+        for bad_t1 in [0.0, 5e-5] {
+            let raw = serde_json::json!({
+                "format": "rebot-joint-trajectory",
+                "ids": [1, 2, 3, 4, 5],
+                "control_hz": 50,
+                "waypoints": [
+                    { "t": 0.0, "q": [0.0, 0.0, 0.0, 0.0, 0.0] },
+                    { "t": bad_t1, "q": [0.0, 0.0, 0.0, 0.0, 0.0] }
+                ]
+            })
+            .to_string();
+            assert!(parse_trajectory(&raw).is_err(), "must reject dt={bad_t1}");
+        }
+
+        // Exceeding MAX_PLAY_VEL_RAD_S (6.0 rad/s) must be rejected.
+        let too_fast = serde_json::json!({
+            "format": "rebot-joint-trajectory",
+            "ids": [1, 2, 3, 4, 5],
+            "control_hz": 50,
+            "waypoints": [
+                { "t": 0.0, "q": [0.0, 0.0, 0.0, 0.0, 0.0] },
+                { "t": 0.02, "q": [0.25, 0.0, 0.0, 0.0, 0.0] }
+            ]
+        })
+        .to_string();
+        assert!(parse_trajectory(&too_fast).is_err());
+
+        // Timestamp > 3600 s or < 0 s must be rejected.
+        for bad_t in [-0.1, 3600.1] {
+            let raw = serde_json::json!({
+                "format": "rebot-joint-trajectory",
+                "ids": [1, 2, 3, 4, 5],
+                "control_hz": 50,
+                "waypoints": [
+                    { "t": 0.0, "q": [0.0, 0.0, 0.0, 0.0, 0.0] },
+                    { "t": bad_t, "q": [0.0, 0.0, 0.0, 0.0, 0.0] }
+                ]
+            })
+            .to_string();
+            assert!(parse_trajectory(&raw).is_err(), "must reject timestamp {bad_t}");
+        }
+    }
+
+    #[test]
+    fn p0_6_raii_guards_recover_from_panic_and_validate_gripper_stall() {
+        let state = mock_state(true, "tok");
+        let (session_guard, _) = state
+            .sessions
+            .try_start(SessionKind::Play, false, None)
+            .unwrap();
+        assert!(state.sessions.is_busy());
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _session_guard = session_guard;
+            let Backend::Mock(ref lock) = state.backend else {
+                unreachable!();
+            };
+            let mut servos = lock.lock().unwrap();
+            let mut tg = TorqueGuard::new_armed(&mut *servos, None);
+            tg.servos().enable().unwrap();
+            assert!(tg.servos().bus().torque_states().iter().all(|(_, on)| *on));
+            panic!("simulated runtime panic while torque is enabled");
+        }));
+        assert!(panicked.is_err());
+        // Both guards must have unwound cleanly: torque OFF and lifecycle Idle!
+        assert!(!state.sessions.is_busy(), "SessionGuard must reset lifecycle to Idle on panic");
+        assert!(
+            mock_torque_states(&state).iter().all(|(_, on)| !*on),
+            "TorqueGuard must release torque on panic unwind"
+        );
+
+        // Validate hw.gripper_stall_s finite in [0.0, 10.0].
+        for bad in ["-0.1", "10.5", "NaN", "inf"] {
+            let argv = vec!["--mock".into(), "--gripper-stall".into(), bad.into()];
+            assert!(parse_common_hw(&argv).is_err(), "must reject --gripper-stall {bad}");
+        }
+        assert!(parse_common_hw(&["--mock".into(), "--gripper-stall=0.0".into()]).is_ok());
+        assert!(parse_common_hw(&["--mock".into(), "--gripper-stall=10.0".into()]).is_ok());
+
+        // Signal handler installation succeeds on Unix.
+        install_signal_handlers().expect("install SIGINT/SIGTERM handlers");
+    }
+
+    #[test]
+    fn p0_7_partial_enable_rollback_and_release_failure_500_latch() {
+        // 1. Partial enable failure (motor 3 fails after motors 1 & 2 energize) rolls back via TorqueGuard.
+        let hw = HardwareArgs {
+            mock: true,
+            ..HardwareArgs::default()
+        };
+        let cfg = build_feetech_config(&hw).unwrap();
+        let mut bus = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.8]);
+        bus.set_fail_enable_at(Some(3));
+        let mut servos = Servos::new(bus, cfg.clone()).unwrap();
+        let traj = parse_trajectory(&sample_traj_json()).unwrap();
+        let stop = AtomicBool::new(false);
+        let err = play_trajectory_on_servos(&mut servos, &traj, &hw, &stop, 1.0, false, None)
+            .expect_err("partial enable must return error");
+        assert!(format!("{err:#}").contains("enable"));
+        assert!(
+            servos.bus().torque_states().iter().all(|(_, on)| !*on),
+            "TorqueGuard must release partially enabled motors 1 & 2"
+        );
+        assert!(servos.bus().release_count >= 1);
+
+        // 2. Torque release failure on POST /play returns 500, latches GET /health, blocks new /play,
+        //    and returns 500 from POST /stop.
+        let mut bad_rel_bus = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.8]);
+        bad_rel_bus.set_fail_release(true);
+        let state = mock_state_with_hw(true, "tok", hw.clone(), bad_rel_bus);
+
+        let (st_play, body_play) = route(
+            &state,
+            &req("POST", "/play?fast=1", Some("tok"), &sample_traj_json()),
+        );
+        assert_eq!(st_play, 500, "torque release failure must return 500: {body_play}");
+        assert_eq!(body_play["torque_released"], false);
+
+        let (st_h, body_h) = route(&state, &req("GET", "/health", None, ""));
+        assert_eq!(st_h, 200);
+        assert_eq!(body_h["ok"], false);
+        assert_eq!(body_h["torque_release_failed"], true);
+        assert!(body_h["torque_release_error"].as_str().is_some());
+
+        // New play blocked with 503 while torque_release_failed is latched.
+        let (st_blocked, _) = route(
+            &state,
+            &req("POST", "/play?fast=1", Some("tok"), &sample_traj_json()),
+        );
+        assert_eq!(st_blocked, 503);
+
+        // POST /stop also fails with 500 because bus still fails release.
+        let (st_stop, body_stop) = route(&state, &req("POST", "/stop", Some("tok"), ""));
+        assert_eq!(st_stop, 500, "POST /stop must return 500 on release failure: {body_stop}");
+        assert_eq!(body_stop["torque_released"], false);
+
+        // 3. Teleop + POST /stop with fail_release returns 500 and latches health.
+        let mut teleop_bad_bus = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.8]);
+        teleop_bad_bus.set_fail_release(true);
+        let t_state = mock_state_with_hw(true, "tok", hw, teleop_bad_bus);
+        let (st_ts, _) = route(&t_state, &req("POST", "/teleop/start", Some("tok"), r#"{"hz":50}"#));
+        assert_eq!(st_ts, 200);
+        let (st_tstop, body_tstop) = route(&t_state, &req("POST", "/stop", Some("tok"), ""));
+        assert_eq!(st_tstop, 500, "teleop stop release failure must return 500: {body_tstop}");
+        assert_eq!(health(&t_state)["torque_release_failed"], true);
+    }
+
+    #[test]
+    fn p0_8_calibrate_safety_invariants() {
+        use hebbian_so101::calibration::LerobotMotorCalibration;
+        use hebbian_so101::commissioning::{EncoderSweep, MOTOR_NAMES, SetupBus};
+
+        // 1. Arm joint 1..5 whose reference cannot anchor at 2047 without spilling [0, 4095] must fail.
+        let mut wide = EncoderSweep::start(1000).unwrap();
+        wide.record(2000).unwrap();
+        wide.record(3000).unwrap();
+        wide.record(3500).unwrap();
+        // base_shift = 2047 - 1000 = +1047 -> rmax = 4547 >= 4096 -> must bail on arm joint 1.
+        assert!(
+            calibrate::compute_joint_calibration(1, MOTOR_NAMES[0], 1000, wide, 0).is_err(),
+            "arm joint must refuse non-zero model_offset_radians fallback"
+        );
+
+        // 2. Exact ref_homing == -2048 edge case nudges by ±1 tick and stays centered_on_reference.
+        let mut edge_sweep = EncoderSweep::start(4095).unwrap();
+        edge_sweep.record(3500).unwrap();
+        edge_sweep.record(4095).unwrap();
+        let edge_res =
+            calibrate::compute_joint_calibration(1, MOTOR_NAMES[0], 4095, edge_sweep, 0).unwrap();
+        assert!(edge_res.centered_on_reference);
+        assert!((-2047..=2047).contains(&edge_res.homing_offset));
+
+        // 3. EncoderSweep::record error (ambiguous 2048-tick half-turn jump) surfaces immediately.
+        let mut sweeps = [
+            EncoderSweep::start(1000).unwrap(),
+            EncoderSweep::start(2047).unwrap(),
+            EncoderSweep::start(2047).unwrap(),
+            EncoderSweep::start(2047).unwrap(),
+            EncoderSweep::start(2047).unwrap(),
+            EncoderSweep::start(2047).unwrap(),
+        ];
+        assert!(
+            calibrate::record_sweep_sample(&mut sweeps, &[3048, 2047, 2047, 2047, 2047, 2047])
+                .is_err(),
+            "ambiguous half-turn jump must surface error"
+        );
+
+        // 4. Out-of-range voltage bails.
+        assert!(calibrate::check_bus_voltages(&[50, 50, 50, 50, 50, 40], 4.5, 6.5).is_err());
+        assert!(calibrate::check_bus_voltages(&[50, 50, 50, 50, 50, 70], 4.5, 6.5).is_err());
+        assert!(calibrate::check_bus_voltages(&[50, 50, 50, 50, 50, 55], 4.5, 6.5).is_ok());
+
+        // 5. calibrate_gripper_from_radians_on_bus verifies homing_offset match and bus voltage.
+        let hw = HardwareArgs {
+            mock: true,
+            ..HardwareArgs::default()
+        };
+        let cfg = build_feetech_config(&hw).unwrap();
+        let mut bus = MockServoBus::from_config(&cfg, &[0.0; 6]);
+        SetupBus::write(&mut bus, 6, "homing_offset", 500).unwrap();
+        let mismatched = LerobotMotorCalibration {
+            id: 6,
+            drive_mode: 0,
+            homing_offset: 123,
+            range_min: 1400,
+            range_max: 2700,
+        };
+        assert!(
+            calibrate::calibrate_gripper_from_radians_on_bus(&mut bus, &mismatched, 0.0, 1.4, 4.5, 6.5)
+                .is_err(),
+            "mismatched gripper homing_offset must fail"
+        );
+        let matched = LerobotMotorCalibration {
+            homing_offset: 500,
+            ..mismatched
+        };
+        bus.set_voltage_tenths(6, 35); // 3.5V under-voltage
+        assert!(
+            calibrate::calibrate_gripper_from_radians_on_bus(&mut bus, &matched, 0.0, 1.4, 4.5, 6.5)
+                .is_err(),
+            "out-of-range motor 6 voltage must fail"
+        );
+        bus.set_voltage_tenths(6, 55);
+        assert!(
+            calibrate::calibrate_gripper_from_radians_on_bus(&mut bus, &matched, 0.0, 1.4, 4.5, 6.5)
+                .is_ok()
+        );
+
+        // 6. sync_calibration_on_bus validates before overwriting calibration.json.
+        let tmp = std::env::temp_dir().join(format!("so101-sync-val-{}.json", std::process::id()));
+        let sentinel = "{\"sentinel\": true}\n";
+        std::fs::write(&tmp, sentinel).unwrap();
+        // Force validator failure; existing file must stay untouched (note: parse existing fails unless valid map).
+        let valid_existing = serde_json::json!({
+            "shoulder_pan":  { "id": 1, "drive_mode": 0, "homing_offset": 0, "range_min": 100, "range_max": 3995 },
+            "shoulder_lift": { "id": 2, "drive_mode": 0, "homing_offset": 0, "range_min": 100, "range_max": 3995 },
+            "elbow_flex":    { "id": 3, "drive_mode": 0, "homing_offset": 0, "range_min": 100, "range_max": 3995 },
+            "wrist_flex":    { "id": 4, "drive_mode": 0, "homing_offset": 0, "range_min": 100, "range_max": 3995 },
+            "wrist_roll":    { "id": 5, "drive_mode": 0, "homing_offset": 0, "range_min": 100, "range_max": 3995 },
+            "gripper":       { "id": 6, "drive_mode": 0, "homing_offset": 0, "range_min": 100, "range_max": 3995 }
+        })
+        .to_string();
+        std::fs::write(&tmp, &valid_existing).unwrap();
+        let sync_res = calibrate::sync_calibration_on_bus(&mut bus, &tmp, false, |_staged| {
+            bail!("simulated config validation failure")
+        });
+        assert!(sync_res.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&tmp).unwrap(),
+            valid_existing,
+            "failed sync validation must not overwrite calibration.json"
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn p1_1_http_two_phase_auth_chunked_rejection_loopback_and_stop_slots() {
+        use std::io::{Read, Write};
+
+        // 1. Refuse --allow-no-token + --allow-execute on non-loopback listen address.
+        let non_loopback = ServeArgs {
+            listen: "0.0.0.0:8082".into(),
+            token: String::new(),
+            allow_execute: true,
+            allow_no_token: true,
+            hw: HardwareArgs {
+                mock: true,
+                ..HardwareArgs::default()
+            },
+        };
+        assert!(validate_serve_args(&non_loopback).is_err());
+
+        let loopback = ServeArgs {
+            listen: "127.0.0.1:8082".into(),
+            ..non_loopback.clone()
+        };
+        assert!(validate_serve_args(&loopback).is_ok());
+        assert!(is_loopback_listen("[::1]:8082"));
+        assert!(is_loopback_listen("localhost:8082"));
+        assert!(!is_loopback_listen("192.168.1.20:8082"));
+
+        // 2. Live TCP two-phase handler tests (chunked 501, duplicate Content-Length 400,
+        //    unauthorized huge body immediate 401, reserved stop slots when normal slots full).
+        let state = Arc::new(mock_state(true, "secret"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let send_raw = |raw: &str| -> String {
+            let st = Arc::clone(&state);
+            let l = listener.try_clone().unwrap();
+            let srv = thread::spawn(move || {
+                let (stream, _) = l.accept().unwrap();
+                handle_stream(stream, &st);
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            client.write_all(raw.as_bytes()).unwrap();
+            client.flush().unwrap();
+            let mut resp = String::new();
+            let _ = client.read_to_string(&mut resp);
+            srv.join().unwrap();
+            resp
+        };
+
+        // Transfer-Encoding: chunked -> 501
+        let r_chunked = send_raw(
+            "POST /play HTTP/1.1\r\nHost: localhost\r\nX-Rebot-Token: secret\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        assert!(r_chunked.starts_with("HTTP/1.1 501 "), "expected 501, got {r_chunked}");
+
+        // Conflicting duplicate Content-Length -> 400
+        let r_dup = send_raw(
+            "POST /play HTTP/1.1\r\nHost: localhost\r\nX-Rebot-Token: secret\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n",
+        );
+        assert!(r_dup.starts_with("HTTP/1.1 400 "), "expected 400, got {r_dup}");
+
+        // Unauthorized request advertising huge body returns 401 immediately without waiting for body!
+        let t0 = Instant::now();
+        let r_unauth = send_raw(
+            "POST /play HTTP/1.1\r\nHost: localhost\r\nContent-Length: 50000000\r\n\r\n",
+        );
+        assert!(r_unauth.starts_with("HTTP/1.1 401 "), "expected 401, got {r_unauth}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "unauth check must reject before reading body"
+        );
+
+        // Saturate all normal connection slots -> GET /pose returns 503, POST /stop STILL gets 200!
+        let mut held = Vec::new();
+        while let Some(g) = state.connections.try_acquire_normal() {
+            held.push(g);
+        }
+        assert_eq!(held.len(), MAX_NORMAL_CONNECTIONS);
+
+        let r_pose = send_raw("GET /pose HTTP/1.1\r\nHost: localhost\r\nX-Rebot-Token: secret\r\n\r\n");
+        assert!(r_pose.starts_with("HTTP/1.1 503 "), "normal request must get 503 when saturated: {r_pose}");
+
+        let r_stop = send_raw("POST /stop HTTP/1.1\r\nHost: localhost\r\nX-Rebot-Token: secret\r\nContent-Length: 0\r\n\r\n");
+        assert!(r_stop.starts_with("HTTP/1.1 200 "), "POST /stop must bypass normal cap via reserved slots: {r_stop}");
+
+        let r_tstop = send_raw("POST /teleop/stop HTTP/1.1\r\nHost: localhost\r\nX-Rebot-Token: secret\r\nContent-Length: 2\r\n\r\n{}");
+        assert!(r_tstop.starts_with("HTTP/1.1 200 "), "POST /teleop/stop must bypass normal cap: {r_tstop}");
+        drop(held);
+    }
+
+    #[test]
+    fn p1_2_stop_during_start_at_ms_wait_aborts_without_enabling_torque() {
+        let state = Arc::new(mock_state(true, "tok"));
+        let target_ms = unix_now_ms() + 400;
+        let path = format!("/play?fast=1&start_at_ms={target_ms}");
+        let body = sample_traj_json();
+
+        let st_p = Arc::clone(&state);
+        let play_h = thread::spawn(move || route(&st_p, &req("POST", &path, Some("tok"), &body)));
+
+        // Wait until the play request is in the start_at_ms wait (Starting phase).
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline && !state.sessions.is_busy() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(30));
+
+        let (st_stop, _) = route(&state, &req("POST", "/stop", Some("tok"), ""));
+        assert_eq!(st_stop, 200);
+
+        let (st_play, res_play) = play_h.join().unwrap();
+        assert_eq!(st_play, 200, "unexpected play response: {res_play}");
+        assert_eq!(res_play["stopped"], true);
+        assert_eq!(res_play["executed"], false);
+        assert_eq!(res_play["telemetry"]["ticks"], 0);
+        let (enables, _, _) = mock_counts(&state);
+        assert_eq!(enables, 0, "stopping during start_at_ms wait must never enable torque");
+    }
+
+    #[test]
+    fn p1_4_teleop_rt_rechecks_limits_clears_active_on_fault_and_guards_spurious_wakeups() {
+        // 1. Spurious Condvar wakeups must NOT accelerate the teleop RT loop beyond its configured period.
+        let state = mock_state(true, "tok");
+        let (st, _) = route(
+            &state,
+            &req("POST", "/teleop/start", Some("tok"), r#"{"hz":20,"watchdog_ms":250}"#),
+        );
+        assert_eq!(st, 200);
+        let ticks_before = state.teleop.lock().unwrap().tick_count;
+        for _ in 0..20 {
+            state.teleop_wake.notify_all();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let ticks_after = state.teleop.lock().unwrap().tick_count;
+        // At 20 Hz (50 ms/tick), ~20 ms elapsed should execute at most 1-2 ticks,
+        // NOT 20 ticks from spurious wakeups!
+        assert!(
+            ticks_after.saturating_sub(ticks_before) <= 3,
+            "spurious wakeups accelerated teleop loop: {} ticks in ~20 ms",
+            ticks_after.saturating_sub(ticks_before)
+        );
+
+        // 2. Corrupting q_target directly with NaN/OOB must be caught by RT loop, immediately
+        //    clearing s.active = false, latching s.fault, and releasing torque.
+        {
+            let mut s = state.teleop.lock().unwrap();
+            s.q_target[0] = f64::NAN;
+            s.last_rx = Instant::now();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && state.sessions.is_busy() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!state.sessions.is_busy(), "RT invalid target must terminate teleop session");
+        {
+            let s = state.teleop.lock().unwrap();
+            assert!(!s.active, "s.active must be cleared on RT fault");
+            assert!(
+                s.fault.as_deref().unwrap_or("").contains("rejected invalid"),
+                "expected RT target validation fault, got {:?}",
+                s.fault
+            );
+        }
+        assert!(
+            mock_torque_states(&state).iter().all(|(_, on)| !*on),
+            "RT fault must release torque"
+        );
+    }
+
+    #[test]
+    fn r2_p0_p1_shutdown_latch_pose_overlap_and_final_waypoint_stay_enabled_stop() {
+        // 1. begin_shutdown() must reject new Play/Teleop/Pose starts with 503 while allowing IdleRelease.
+        let state = mock_state(true, "tok");
+        state.sessions.begin_shutdown();
+        let valid_traj = r#"{"format":"rebot-joint-trajectory","ids":[1,2,3,4,5,6],"control_hz":50,"waypoints":[{"t":0.0,"q":[0,0,0,0,0,0]},{"t":0.1,"q":[0.02,0,0,0,0,0]}]}"#;
+        let (st_play, _) = route(&state, &req("POST", "/play", Some("tok"), valid_traj));
+        assert_eq!(st_play, 503);
+        let (st_teleop, _) = route(&state, &req("POST", "/teleop/start", Some("tok"), "{}"));
+        assert_eq!(st_teleop, 503);
+        let (st_pose, _) = route(&state, &req("GET", "/pose", Some("tok"), ""));
+        assert_eq!(st_pose, 503);
+        let (st_stop, _) = perform_stop(&state, true);
+        assert_eq!(st_stop, 200, "IdleRelease must still succeed after begin_shutdown");
+
+        // 2. POST /stop overlapping read-only GET /pose while torque_release_failed is latched
+        //    must fall through to IdleRelease and actually release torque + clear the latch.
+        let state2 = Arc::new(mock_state(true, "tok"));
+        {
+            let mut lc = state2.sessions.state.lock().unwrap();
+            lc.torque_release_failed = Some("transient serial glitch".into());
+            lc.torque_may_be_enabled = true;
+        }
+        let (pose_guard, _) = state2
+            .sessions
+            .try_start(SessionKind::Pose, true, None)
+            .expect("Pose allowed when torque_release_failed");
+        let state2_bg = Arc::clone(&state2);
+        let stop_h = thread::spawn(move || perform_stop(&state2_bg, false));
+        thread::sleep(Duration::from_millis(20));
+        pose_guard.finish();
+        let (st_rec, res_rec) = stop_h.join().unwrap();
+        assert_eq!(
+            st_rec, 200,
+            "stop overlapping Pose must fall through to IdleRelease: {res_rec}"
+        );
+        assert_eq!(res_rec["torque_released"], true);
+        let lc_after = state2.sessions.state.lock().unwrap();
+        assert!(lc_after.torque_release_failed.is_none());
+        assert!(!lc_after.torque_may_be_enabled);
+        drop(lc_after);
+
+        // 3. Signal arriving before final disarm under --stay-enabled must release torque.
+        let state3 = mock_state(true, "tok");
+        let mut hw = state3.args.hw.clone();
+        hw.stay_enabled = true;
+        let stop_flag = Arc::new(AtomicBool::new(true));
+        let traj = trajectory::parse_trajectory(
+            r#"{
+              "format": "rebot-joint-trajectory",
+              "ids": [1, 2, 3, 4, 5, 6],
+              "control_hz": 50,
+              "waypoints": [
+                {"t": 0.0, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                {"t": 0.04, "q": [0.02, 0.0, 0.0, 0.0, 0.0, 0.0]}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let Backend::Mock(ref mock_servos) = state3.backend else {
+            panic!("expected mock backend");
+        };
+        let out = {
+            let mut servos = mock_servos.lock().unwrap();
+            play_trajectory_on_servos_inner(
+                &mut servos,
+                &traj,
+                &hw,
+                &stop_flag,
+                1.0,
+                false,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        assert!(out.stopped);
+        assert!(out.torque_released);
+        assert!(mock_torque_states(&state3).iter().all(|(_, on)| !*on));
     }
 }

@@ -648,8 +648,8 @@ fn rebot_inter_arm_path_safe(
     min_clearance_m: default!(f64, 0.015),
     samples: default!(i32, 60),
 ) -> pgrx::JsonB {
-    if !(2..=2000).contains(&samples) || !min_clearance_m.is_finite() {
-        panic!("invalid samples or min_clearance_m");
+    if !(2..=2000).contains(&samples) || !min_clearance_m.is_finite() || min_clearance_m < 0.0 {
+        panic!("invalid samples (2..=2000) or min_clearance_m (must be finite and >= 0)");
     }
     let b_wps = b601_traj.0["waypoints"]
         .as_array()
@@ -674,45 +674,71 @@ fn rebot_inter_arm_path_safe(
     let mut worst_b = "";
     let mut worst_s = "";
 
-    let n = samples as usize;
+    // Guarantee temporal sampling density dt <= 0.05 s and sweep a bounded
+    // inter-arm clock skew band |t_a - t_b| <= 0.15 s.
+    const MAX_DT_S: f64 = 0.05;
+    const SKEW_OFFSETS_S: [f64; 5] = [-0.15, -0.075, 0.0, 0.075, 0.15];
+    let min_samples = ((total_dur / MAX_DT_S).ceil() as usize + 1).max(2);
+    let n = (samples as usize).max(min_samples).min(10_000);
+    let mut pairs_checked: usize = 0;
+
     for i in 0..n {
         let frac = if n > 1 { i as f64 / (n - 1) as f64 } else { 0.0 };
-        let t = frac * total_dur;
-        let bq = sample_traj_at(b_wps, t, 6);
-        let sq = sample_traj_at(s_wps, t, 5);
+        let t_a = frac * total_dur;
+        let bq = sample_traj_at(b_wps, t_a, 6);
         // Convert B601 motor 7 rad (0..4.9) roughly to finger slide (0..0.05 m).
         let b_jaw_m = if bq.len() >= 7 {
             ((bq[6] / 4.90).clamp(0.0, 1.0)) * 0.045
         } else {
             0.0
         };
-        let s_jaw_rad = if sq.len() >= 6 { sq[5] } else { 0.0 };
-        let chk = mesh_collision::inter_arm_clearance(
-            &b601,
-            &bq[..6],
-            b_jaw_m,
-            &b_iso,
-            &so101,
-            &sq[..5],
-            s_jaw_rad,
-            &s_iso,
-        );
-        if chk.min_clearance_m < worst_clr {
-            worst_clr = chk.min_clearance_m;
-            worst_t = t;
-            worst_b = chk.b601_link;
-            worst_s = chk.so101_link;
+        let mut last_tb: Option<f64> = None;
+        for &dt in &SKEW_OFFSETS_S {
+            let t_b = (t_a + dt).clamp(0.0, total_dur);
+            if let Some(prev) = last_tb {
+                if (t_b - prev).abs() < 1e-9 {
+                    continue;
+                }
+            }
+            last_tb = Some(t_b);
+            let sq = sample_traj_at(s_wps, t_b, 5);
+            let s_jaw_rad = if sq.len() >= 6 { sq[5] } else { 0.0 };
+            let chk = mesh_collision::inter_arm_clearance(
+                &b601,
+                &bq[..6],
+                b_jaw_m,
+                &b_iso,
+                &so101,
+                &sq[..5],
+                s_jaw_rad,
+                &s_iso,
+            );
+            pairs_checked += 1;
+            let clr = if chk.min_clearance_m.is_finite() {
+                chk.min_clearance_m
+            } else {
+                f64::NEG_INFINITY
+            };
+            if clr < worst_clr {
+                worst_clr = clr;
+                worst_t = t_a;
+                worst_b = chk.b601_link;
+                worst_s = chk.so101_link;
+            }
         }
     }
 
+    let safe = worst_clr.is_finite() && worst_clr >= min_clearance_m;
     pgrx::JsonB(serde_json::json!({
-        "safe": worst_clr >= min_clearance_m,
-        "min_clearance_m": worst_clr,
+        "safe": safe,
+        "min_clearance_m": if worst_clr.is_finite() { serde_json::json!(worst_clr) } else { serde_json::json!(null) },
         "required_clearance_m": min_clearance_m,
         "worst_t_s": worst_t,
         "b601_link": worst_b,
         "so101_link": worst_s,
         "samples_checked": n,
+        "pairs_checked": pairs_checked,
+        "skew_band_s": 0.15,
     }))
 }
 

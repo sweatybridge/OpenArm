@@ -56,10 +56,13 @@ pub struct JointCalibrationResult {
 /// Compute `(homing_offset, range_min, range_max)` from a captured reference pose
 /// and unwrapped sweep bounds.
 ///
-/// Prefers anchoring the reference pose at `2047` (`0.0 rad`) so the URDF zero pose
-/// matches the operator's physical reference pose. If the swept travel would spill
-/// outside `[0, 4095]` when anchored at `reference`, falls back to centering the
-/// swept interval via `EncoderSweep::estimate`.
+/// Anchors the reference pose at `2047` (`0.0 rad`) so the URDF zero pose matches
+/// the operator's physical reference pose. If `ref_homing == -2048`, nudges the
+/// shift by ±1 tick (~0.088 deg) when the shifted travel fits in `[0, 4095]`.
+/// For arm joints (`1..=5`), refuses (`bail!`) if the swept interval spills outside
+/// `[0, 4095]` rather than silently discarding `EncoderSweep::estimate`'s
+/// `model_offset_radians`. Motor 6 (gripper) anchors zero at `range_min` dynamically
+/// and may still center on sweep.
 pub fn compute_joint_calibration(
     id: u8,
     name: &'static str,
@@ -73,21 +76,49 @@ pub fn compute_joint_calibration(
         sweep.maximum - sweep.minimum
     );
 
-    let shift = ENCODER_MIDPOINT - reference;
-    let ref_min = sweep.minimum + shift;
-    let ref_max = sweep.maximum + shift;
-    let ref_homing = (prior_homing - shift + HALF_REVOLUTION).rem_euclid(STS3215_RESOLUTION)
-        - HALF_REVOLUTION;
+    let base_shift = ENCODER_MIDPOINT - reference;
+    let try_shift = |shift: i64| -> Option<JointCalibrationResult> {
+        let rmin = sweep.minimum + shift;
+        let rmax = sweep.maximum + shift;
+        let homing = (prior_homing - shift + HALF_REVOLUTION).rem_euclid(STS3215_RESOLUTION)
+            - HALF_REVOLUTION;
+        if rmin >= 0
+            && rmax < STS3215_RESOLUTION
+            && (-ENCODER_MIDPOINT..=ENCODER_MIDPOINT).contains(&homing)
+        {
+            Some(JointCalibrationResult {
+                id,
+                name,
+                homing_offset: homing,
+                range_min: rmin,
+                range_max: rmax,
+                centered_on_reference: true,
+            })
+        } else {
+            None
+        }
+    };
 
-    if ref_min >= 0 && ref_max < STS3215_RESOLUTION && (-ENCODER_MIDPOINT..=ENCODER_MIDPOINT).contains(&ref_homing) {
-        return Ok(JointCalibrationResult {
-            id,
-            name,
-            homing_offset: ref_homing,
-            range_min: ref_min,
-            range_max: ref_max,
-            centered_on_reference: true,
-        });
+    if let Some(res) = try_shift(base_shift) {
+        return Ok(res);
+    }
+
+    let base_homing = (prior_homing - base_shift + HALF_REVOLUTION).rem_euclid(STS3215_RESOLUTION)
+        - HALF_REVOLUTION;
+    if base_homing == -HALF_REVOLUTION {
+        if let Some(res) = try_shift(base_shift + 1).or_else(|| try_shift(base_shift - 1)) {
+            return Ok(res);
+        }
+    }
+
+    if (1..=5).contains(&id) {
+        let ref_min = sweep.minimum + base_shift;
+        let ref_max = sweep.maximum + base_shift;
+        bail!(
+            "motor {id} ({name}) reference pose ({reference}) cannot be anchored at {ENCODER_MIDPOINT} \
+             without spilling outside [0, 4095] (shifted range [{ref_min}..{ref_max}], homing {base_homing}); \
+             refusing to silently discard non-zero model_offset_radians — re-center the joint/horn and recalibrate"
+        );
     }
 
     let est = sweep.estimate(prior_homing, Sign::Positive, 0.0)?;
@@ -99,6 +130,36 @@ pub fn compute_joint_calibration(
         range_max: est.range_max,
         centered_on_reference: false,
     })
+}
+
+/// Validate bus voltages (in tenths of a volt from STS3215 `present_voltage`) against `[min_v, max_v]`.
+pub fn check_bus_voltages(voltages_tenths: &[i64], min_v: f64, max_v: f64) -> Result<Vec<f64>> {
+    ensure!(
+        min_v.is_finite() && max_v.is_finite() && min_v > 0.0 && min_v < max_v,
+        "invalid voltage window [{min_v}, {max_v}] V"
+    );
+    let volts_v: Vec<f64> = voltages_tenths.iter().map(|v| (*v as f64) / 10.0).collect();
+    if volts_v.iter().any(|v| !(*v >= min_v && *v <= max_v)) {
+        bail!(
+            "bus voltage outside configured {min_v:.1}..{max_v:.1} V window: {volts_v:?} \
+             (refusing EEPROM operations; check power supply or --voltage 5v|7.4v|12v)"
+        );
+    }
+    Ok(volts_v)
+}
+
+/// Record a 6-motor encoder sample into `sweeps`, surfacing any `EncoderSweep::record` error
+/// (e.g. ambiguous half-turn jump or > 1 revolution travel) immediately.
+pub fn record_sweep_sample(sweeps: &mut [EncoderSweep; 6], pos: &[i64; 6]) -> Result<()> {
+    for i in 0..6 {
+        sweeps[i].record(pos[i]).with_context(|| {
+            format!(
+                "encoder sweep failed on motor {} ({}) at position {}",
+                ARM_IDS[i], MOTOR_NAMES[i], pos[i]
+            )
+        })?;
+    }
+    Ok(())
 }
 
 pub fn calibration_map(results: &[JointCalibrationResult]) -> BTreeMap<String, LerobotMotorCalibration> {
@@ -341,14 +402,15 @@ pub fn write_and_verify_gripper_eeprom(
     Ok(())
 }
 
-/// Re-calibrate ONLY motor 6 (gripper) from measured `(closed_rad, open_rad)` reported
-/// under the existing `calibration.json`, leaving joints 1..5 untouched in both EEPROM and JSON.
-pub fn run_calibrate_gripper_from_radians(
-    port: &str,
-    cal_path: &Path,
+/// Pure/bus-generic gripper recalibration helper: verifies `old_grip.homing_offset == eeprom_homing`
+/// BEFORE computing ticks, validates motor 6 bus voltage, and computes updated gripper bounds.
+pub fn calibrate_gripper_from_radians_on_bus(
+    bus: &mut impl SetupBus,
+    old_grip: &LerobotMotorCalibration,
     closed_rad: f64,
     open_rad: f64,
-    dry_run: bool,
+    min_voltage: f64,
+    max_voltage: f64,
 ) -> Result<LerobotMotorCalibration> {
     ensure!(
         closed_rad.is_finite() && open_rad.is_finite(),
@@ -359,14 +421,15 @@ pub fn run_calibrate_gripper_from_radians(
         "open_rad ({open_rad:.4}) must be greater than closed_rad ({closed_rad:.4}) by at least 0.15 rad"
     );
 
-    let text = std::fs::read_to_string(cal_path)
-        .with_context(|| format!("cannot read existing calibration {}", cal_path.display()))?;
-    let mut map: BTreeMap<String, LerobotMotorCalibration> =
-        serde_json::from_str(&text).context("cannot parse existing calibration JSON")?;
-    let old_grip = map
-        .get("gripper")
-        .cloned()
-        .context("existing calibration JSON has no 'gripper' entry")?;
+    let eeprom_homing = bus.read(&[6], "homing_offset")?[0];
+    ensure!(
+        old_grip.homing_offset == eeprom_homing,
+        "gripper homing_offset mismatch: calibration.json has {} but motor 6 EEPROM has {}; run sync-calibration first",
+        old_grip.homing_offset,
+        eeprom_homing
+    );
+    let voltages = bus.read(&[6], "present_voltage")?;
+    let _ = check_bus_voltages(&voltages, min_voltage, max_voltage)?;
 
     let old_offset_rad =
         -((old_grip.range_min as f64) - ENCODER_MIDPOINT as f64) * std::f64::consts::TAU
@@ -387,27 +450,59 @@ pub fn run_calibrate_gripper_from_radians(
         "computed gripper ticks ({closed_tick}..{open_tick}) fall outside [0, 4095]"
     );
 
-    let mut bus = SerialBus::open(port, &[6])
-        .with_context(|| format!("cannot open SO-101 serial bus at {port}"))?;
-    let eeprom_homing = bus.read(&[6], "homing_offset")?[0];
-    let eeprom_min = bus.read(&[6], "min_position_limit")?[0];
-    let eeprom_max = bus.read(&[6], "max_position_limit")?[0];
-    let live_pos = bus.read(&[6], "present_position")?[0];
-    println!(
-        "Gripper motor 6 live: pos={live_pos} eeprom=(homing={eeprom_homing}, min={eeprom_min}, max={eeprom_max})"
-    );
-    println!(
-        "New gripper bounds:   homing={eeprom_homing} range_min={closed_tick} range_max={open_tick} (stroke {:.1} deg)",
-        ((open_tick - closed_tick) as f64) * 360.0 / (STS3215_RESOLUTION as f64)
-    );
-
-    let updated = LerobotMotorCalibration {
+    Ok(LerobotMotorCalibration {
         id: 6,
         drive_mode: old_grip.drive_mode,
         homing_offset: eeprom_homing,
         range_min: closed_tick,
         range_max: open_tick,
-    };
+    })
+}
+
+/// Re-calibrate ONLY motor 6 (gripper) from measured `(closed_rad, open_rad)` reported
+/// under the existing `calibration.json`, leaving joints 1..5 untouched in both EEPROM and JSON.
+pub fn run_calibrate_gripper_from_radians(
+    port: &str,
+    cal_path: &Path,
+    closed_rad: f64,
+    open_rad: f64,
+    min_voltage: f64,
+    max_voltage: f64,
+    dry_run: bool,
+) -> Result<LerobotMotorCalibration> {
+    let text = std::fs::read_to_string(cal_path)
+        .with_context(|| format!("cannot read existing calibration {}", cal_path.display()))?;
+    let mut map: BTreeMap<String, LerobotMotorCalibration> =
+        serde_json::from_str(&text).context("cannot parse existing calibration JSON")?;
+    let old_grip = map
+        .get("gripper")
+        .cloned()
+        .context("existing calibration JSON has no 'gripper' entry")?;
+
+    let mut bus = SerialBus::open(port, &[6])
+        .with_context(|| format!("cannot open SO-101 serial bus at {port}"))?;
+    let updated = calibrate_gripper_from_radians_on_bus(
+        &mut bus,
+        &old_grip,
+        closed_rad,
+        open_rad,
+        min_voltage,
+        max_voltage,
+    )?;
+    let eeprom_min = bus.read(&[6], "min_position_limit")?[0];
+    let eeprom_max = bus.read(&[6], "max_position_limit")?[0];
+    let live_pos = bus.read(&[6], "present_position")?[0];
+    println!(
+        "Gripper motor 6 live: pos={live_pos} eeprom=(homing={}, min={eeprom_min}, max={eeprom_max})",
+        updated.homing_offset
+    );
+    println!(
+        "New gripper bounds:   homing={} range_min={} range_max={} (stroke {:.1} deg)",
+        updated.homing_offset,
+        updated.range_min,
+        updated.range_max,
+        ((updated.range_max - updated.range_min) as f64) * 360.0 / (STS3215_RESOLUTION as f64)
+    );
 
     if dry_run {
         println!("DRY RUN: no EEPROM or file writes performed.");
@@ -429,7 +524,7 @@ pub fn run_calibrate_gripper_from_radians(
 }
 
 /// Read all 6 servos' live EEPROM (`homing_offset`, `min_position_limit`, `max_position_limit`)
-/// without writing any servo registers, and build a synced `LerobotMotorCalibration` map.
+/// without writing any servo registers, and build a validated `LerobotMotorCalibration` map.
 pub fn read_calibration_from_eeprom(
     bus: &mut impl SetupBus,
     existing: Option<&BTreeMap<String, LerobotMotorCalibration>>,
@@ -440,11 +535,22 @@ pub fn read_calibration_from_eeprom(
     let mut out = BTreeMap::new();
     for (idx, &name) in MOTOR_NAMES.iter().enumerate() {
         ensure!(
-            rmin[idx] < rmax[idx],
-            "motor {} ({name}) EEPROM has invalid range {}..{}",
+            (0..STS3215_RESOLUTION).contains(&rmin[idx])
+                && (0..STS3215_RESOLUTION).contains(&rmax[idx])
+                && rmin[idx] < rmax[idx],
+            "motor {} ({name}) EEPROM has invalid position range {}..{} (must satisfy 0 <= min < max < {})",
             ARM_IDS[idx],
             rmin[idx],
-            rmax[idx]
+            rmax[idx],
+            STS3215_RESOLUTION
+        );
+        ensure!(
+            (-ENCODER_MIDPOINT..=ENCODER_MIDPOINT).contains(&homing[idx]),
+            "motor {} ({name}) EEPROM has out-of-range homing_offset {} (must be in {}..={})",
+            ARM_IDS[idx],
+            homing[idx],
+            -ENCODER_MIDPOINT,
+            ENCODER_MIDPOINT
         );
         let drive_mode = existing
             .and_then(|m| m.get(name))
@@ -464,12 +570,19 @@ pub fn read_calibration_from_eeprom(
     Ok(out)
 }
 
-/// Sync a calibration JSON file from the 6 servos' live EEPROM registers (zero EEPROM writes).
-pub fn run_sync_calibration_from_eeprom(
-    port: &str,
+/// Bus-generic sync helper: reads live EEPROM, validates ranges + homing offsets, writes to a
+/// staging file, runs `validate_file` (e.g. `build_feetech_config`) BEFORE touching `cal_path`,
+/// and only then backs up and atomically replaces `cal_path`.
+pub fn sync_calibration_on_bus<B, F>(
+    bus: &mut B,
     cal_path: &Path,
     dry_run: bool,
-) -> Result<BTreeMap<String, LerobotMotorCalibration>> {
+    validate_file: F,
+) -> Result<BTreeMap<String, LerobotMotorCalibration>>
+where
+    B: SetupBus,
+    F: FnOnce(&Path) -> Result<()>,
+{
     let existing: Option<BTreeMap<String, LerobotMotorCalibration>> = if cal_path.exists() {
         let text = std::fs::read_to_string(cal_path)
             .with_context(|| format!("cannot read existing calibration {}", cal_path.display()))?;
@@ -478,10 +591,29 @@ pub fn run_sync_calibration_from_eeprom(
         None
     };
 
-    let mut bus = SerialBus::open(port, &ARM_IDS)
-        .with_context(|| format!("cannot open SO-101 serial bus at {port}"))?;
-    let live_pos = read_six(&mut bus, "present_position")?;
-    let synced = read_calibration_from_eeprom(&mut bus, existing.as_ref())?;
+    let live_pos = read_six(bus, "present_position")?;
+    let synced = read_calibration_from_eeprom(bus, existing.as_ref())?;
+
+    // Validate the serialized calibration via `build_feetech_config` on a temporary file
+    // BEFORE backing up or overwriting `cal_path`.
+    let stage_path = std::env::temp_dir().join(format!(
+        "so101-sync-validate-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let stage_body = serde_json::to_string_pretty(&synced)? + "\n";
+    std::fs::write(&stage_path, stage_body.as_bytes()).with_context(|| {
+        format!(
+            "cannot write temporary validation file {}",
+            stage_path.display()
+        )
+    })?;
+    let val_res = validate_file(&stage_path);
+    let _ = std::fs::remove_file(&stage_path);
+    val_res.context("synced EEPROM calibration failed config validation; refusing to overwrite calibration.json")?;
 
     println!("Live EEPROM -> calibration JSON sync (read-only on servos):");
     for (idx, &name) in MOTOR_NAMES.iter().enumerate() {
@@ -513,6 +645,21 @@ pub fn run_sync_calibration_from_eeprom(
     Ok(synced)
 }
 
+/// Sync a calibration JSON file from the 6 servos' live EEPROM registers (zero EEPROM writes).
+pub fn run_sync_calibration_from_eeprom<F>(
+    port: &str,
+    cal_path: &Path,
+    dry_run: bool,
+    validate_file: F,
+) -> Result<BTreeMap<String, LerobotMotorCalibration>>
+where
+    F: FnOnce(&Path) -> Result<()>,
+{
+    let mut bus = SerialBus::open(port, &ARM_IDS)
+        .with_context(|| format!("cannot open SO-101 serial bus at {port}"))?;
+    sync_calibration_on_bus(&mut bus, cal_path, dry_run, validate_file)
+}
+
 fn wait_enter(prompt: &str) -> Result<()> {
     print!("{prompt}");
     io::stdout().flush()?;
@@ -535,17 +682,8 @@ pub fn run_calibrate(args: &CalibrateArgs) -> Result<()> {
 
     let prior_homing = read_six(&mut bus, "homing_offset")?;
     let voltages = read_six(&mut bus, "present_voltage")?;
-    let volts_v: Vec<f64> = voltages.iter().map(|v| (*v as f64) / 10.0).collect();
+    let volts_v = check_bus_voltages(&voltages, args.min_voltage, args.max_voltage)?;
     println!("Detected all 6 servos (torque OFF). Bus voltages (V): {volts_v:?}");
-    if volts_v
-        .iter()
-        .any(|v| !(*v >= args.min_voltage && *v <= args.max_voltage))
-    {
-        println!(
-            "WARNING: voltage outside configured {:.1}..{:.1} V window (check --voltage 5v|7.4v|12v).",
-            args.min_voltage, args.max_voltage
-        );
-    }
 
     println!();
     println!("Step 1/2 — Reference (zero) pose:");
@@ -578,28 +716,44 @@ pub fn run_calibrate(args: &CalibrateArgs) -> Result<()> {
     });
 
     let mut tick_count: u64 = 0;
+    let mut consecutive_read_errs: u32 = 0;
+    let mut sweep_err: Option<anyhow::Error> = None;
     while !done.load(Ordering::SeqCst) {
-        if let Ok(pos) = read_six(&mut bus, "present_position") {
-            for i in 0..6 {
-                let _ = sweeps[i].record(pos[i]);
+        match read_six(&mut bus, "present_position") {
+            Ok(pos) => {
+                consecutive_read_errs = 0;
+                if let Err(err) = record_sweep_sample(&mut sweeps, &pos) {
+                    sweep_err = Some(err);
+                    break;
+                }
+                if tick_count % 5 == 0 {
+                    let spans: Vec<String> = (0..6)
+                        .map(|i| {
+                            let deg = (sweeps[i].maximum - sweeps[i].minimum) as f64 * 360.0
+                                / (STS3215_RESOLUTION as f64);
+                            format!("J{}:{:3.0}°", i + 1, deg)
+                        })
+                        .collect();
+                    print!("\r  Swept travel: {}   ", spans.join("  "));
+                    let _ = io::stdout().flush();
+                }
+                tick_count += 1;
             }
-            if tick_count % 5 == 0 {
-                let spans: Vec<String> = (0..6)
-                    .map(|i| {
-                        let deg = (sweeps[i].maximum - sweeps[i].minimum) as f64 * 360.0
-                            / (STS3215_RESOLUTION as f64);
-                        format!("J{}:{:3.0}°", i + 1, deg)
-                    })
-                    .collect();
-                print!("\r  Swept travel: {}   ", spans.join("  "));
-                let _ = io::stdout().flush();
+            Err(err) => {
+                consecutive_read_errs += 1;
+                if consecutive_read_errs >= 10 {
+                    sweep_err = Some(err.context("lost bus communication during calibration sweep"));
+                    break;
+                }
             }
-            tick_count += 1;
         }
         thread::sleep(Duration::from_millis(40));
     }
-    let _ = stdin_thread.join();
     println!();
+    if let Some(err) = sweep_err {
+        return Err(err);
+    }
+    let _ = stdin_thread.join();
 
     let mut results_vec = Vec::with_capacity(6);
     for i in 0..6 {
@@ -648,6 +802,10 @@ pub fn run_calibrate(args: &CalibrateArgs) -> Result<()> {
             bail!("calibration cancelled by operator (nothing written)");
         }
     }
+
+    // Re-check bus voltage immediately before unlocking/writing EEPROM to prevent brownout corruption.
+    let pre_write_voltages = read_six(&mut bus, "present_voltage")?;
+    let _ = check_bus_voltages(&pre_write_voltages, args.min_voltage, args.max_voltage)?;
 
     write_and_verify_eeprom(&mut bus, &results)?;
     save_calibration_json(&args.out, &results)?;

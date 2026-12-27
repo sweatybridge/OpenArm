@@ -1,6 +1,7 @@
 """Gateway options, config/runtime hook, error formatting, and PG/file persistence."""
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -393,3 +394,180 @@ def _get_plan_partner(plan_id: str) -> str | None:
         except Exception as exc:  # noqa: BLE001
             logging.debug("plan_get_partner(%s) failed: %s", plan_id, exc)
     return None
+
+
+# ---------------------------------------------------------------------------
+# P0-2 / P1-7 / P1-8 / P1-9: Safety state primitives
+# ---------------------------------------------------------------------------
+
+_STOP_EPOCH_LOCK = threading.Lock()
+_STOP_EPOCH = 0
+
+_ARM_EXEC_LOCKS_GUARD = threading.Lock()
+_ARM_EXEC_LOCKS: dict[str, threading.Lock] = {}
+_THREAD_HELD_ARMS = threading.local()
+
+_PLAN_META_LOCK = threading.Lock()
+_CONSUMED_PLANS: dict[str, float] = {}
+_CONSUMED_GROUPS: dict[str, float] = {}
+_DRY_RUN_ONLY_PLANS: dict[str, bool] = {}
+_REJECTED_PLANS: dict[str, bool] = {}
+_PLAN_PARTNER_SPEC: dict[str, dict] = {}
+
+
+def _bounded_put(store: dict, key: str, value, limit: int = 1024) -> None:
+    store[str(key)] = value
+    while len(store) > limit:
+        store.pop(next(iter(store)))
+
+
+def get_stop_epoch() -> int:
+    """Return the monotonic E-Stop epoch counter (incremented on every /stop, never cleared)."""
+    with _STOP_EPOCH_LOCK:
+        return int(_STOP_EPOCH)
+
+
+def bump_stop_epoch() -> int:
+    """Atomically increment and return the monotonic E-Stop epoch counter."""
+    global _STOP_EPOCH
+    with _STOP_EPOCH_LOCK:
+        _STOP_EPOCH += 1
+        return int(_STOP_EPOCH)
+
+
+def check_stop_epoch(expected_epoch: int | None, context: str = "execution") -> None:
+    """Refuse to dispatch motion (HTTP 409) if an E-Stop occurred after `expected_epoch`."""
+    if expected_epoch is None:
+        return
+    if get_stop_epoch() != int(expected_epoch):
+        raise GatewayError(
+            "aborted %s: emergency /stop was triggered before launch" % context,
+            409,
+        )
+
+
+def parse_optional_bool(body, key: str, default: bool = False) -> bool:
+    """Strictly parse an optional boolean field from a JSON object (reject strings/ints)."""
+    if not isinstance(body, dict) or key not in body or body[key] is None:
+        return default
+    val = body[key]
+    if not isinstance(val, bool):
+        raise GatewayError("'%s' must be a boolean (true or false)" % key, 400)
+    return val is True
+
+
+def parse_shadow_flag(body) -> bool:
+    """Validate optional `body['shadow']` as bool and combine with host `REBOT_SHADOW`."""
+    req_shadow = parse_optional_bool(body, "shadow", default=False)
+    return bool(cfg("SHADOW")) or req_shadow
+
+
+def _arm_lock_for(arm_id: str) -> threading.Lock:
+    key = str(arm_id).strip().lower()
+    with _ARM_EXEC_LOCKS_GUARD:
+        lock = _ARM_EXEC_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _ARM_EXEC_LOCKS[key] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def acquire_arm_locks(arm_ids):
+    """Acquire per-arm non-blocking execution locks in sorted order (HTTP 409 on contention).
+
+    Reentrant within the same thread so `home_arm_request -> execute_one` keeps the
+    arm lock continuously held while blocking all concurrent callers with 409.
+    """
+    ordered = sorted({str(a).strip().lower() for a in (arm_ids or ()) if str(a or "").strip()})
+    held_local = getattr(_THREAD_HELD_ARMS, "arms", None)
+    if held_local is None:
+        held_local = set()
+        _THREAD_HELD_ARMS.arms = held_local
+
+    newly_acquired: list[tuple[str, threading.Lock]] = []
+    try:
+        for aid in ordered:
+            if aid in held_local:
+                continue
+            lock = _arm_lock_for(aid)
+            if not lock.acquire(blocking=False):
+                raise GatewayError("arm '%s' is already executing another command" % aid, 409)
+            newly_acquired.append((aid, lock))
+            held_local.add(aid)
+        yield
+    finally:
+        for aid, lock in reversed(newly_acquired):
+            held_local.discard(aid)
+            lock.release()
+
+
+def try_consume_plan(plan_id: str) -> bool:
+    """Atomically mark a single-arm plan consumed; return False if already consumed."""
+    pid = str(plan_id or "")
+    if not pid:
+        return False
+    with _PLAN_META_LOCK:
+        if pid in _CONSUMED_PLANS:
+            return False
+        _bounded_put(_CONSUMED_PLANS, pid, time.time())
+        return True
+
+
+def is_plan_consumed(plan_id: str) -> bool:
+    with _PLAN_META_LOCK:
+        return str(plan_id or "") in _CONSUMED_PLANS
+
+
+def try_consume_group(group_id: str) -> bool:
+    """Atomically mark a plan group consumed; return False if already consumed."""
+    gid = str(group_id or "")
+    if not gid:
+        return False
+    with _PLAN_META_LOCK:
+        if gid in _CONSUMED_GROUPS:
+            return False
+        _bounded_put(_CONSUMED_GROUPS, gid, time.time())
+        return True
+
+
+def mark_plan_dry_run_only(plan_id: str) -> None:
+    if not plan_id:
+        return
+    with _PLAN_META_LOCK:
+        _bounded_put(_DRY_RUN_ONLY_PLANS, str(plan_id), True)
+
+
+def is_plan_dry_run_only(plan_id: str, payload: dict | None = None) -> bool:
+    if isinstance(payload, dict) and payload.get("dry_run_only") is True:
+        return True
+    with _PLAN_META_LOCK:
+        return str(plan_id or "") in _DRY_RUN_ONLY_PLANS
+
+
+def mark_plan_rejected(plan_id: str) -> None:
+    if not plan_id:
+        return
+    with _PLAN_META_LOCK:
+        _bounded_put(_REJECTED_PLANS, str(plan_id), True)
+
+
+def is_plan_rejected(plan_id: str) -> bool:
+    with _PLAN_META_LOCK:
+        return str(plan_id or "") in _REJECTED_PLANS
+
+
+def remember_plan_partner_spec(plan_id: str, spec: dict) -> None:
+    if not plan_id or not isinstance(spec, dict):
+        return
+    with _PLAN_PARTNER_LOCK:
+        _bounded_put(_PLAN_PARTNER_SPEC, str(plan_id), json.loads(json.dumps(spec)), limit=256)
+    if spec.get("arm"):
+        _remember_plan_partner(plan_id, spec["arm"])
+
+
+def get_plan_partner_spec(plan_id: str) -> dict | None:
+    with _PLAN_PARTNER_LOCK:
+        val = _PLAN_PARTNER_SPEC.get(str(plan_id or ""))
+        return json.loads(json.dumps(val)) if val is not None else None
+

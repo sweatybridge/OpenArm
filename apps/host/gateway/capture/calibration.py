@@ -32,6 +32,7 @@ from .common import (
     _normalize_cam,
     _pg_mirror_rig,
     check_camera_override,
+    get_stop_epoch,
     grab_one,
     new_plan_id,
     planner_call,
@@ -48,6 +49,34 @@ from .oracle_flow import (
     oracle_finish,
     oracle_prepare,
 )
+
+
+class _StopAbortedError(RuntimeError):
+    """Raised when an E-Stop advances stop_epoch before or during calibration/coverage motion."""
+
+
+class _StopGuardedArm:
+    """Proxy around `ArmGateway` that aborts before dispatching `/move` if E-Stop fired."""
+
+    def __init__(self, inner, app, start_epoch: int) -> None:
+        self._inner = inner
+        self._app = app
+        self._start_epoch = int(start_epoch)
+
+    def _check_stop(self) -> None:
+        if get_stop_epoch(self._app) != self._start_epoch:
+            raise _StopAbortedError("aborted by E-Stop")
+
+    def move(self, *args, **kwargs):
+        self._check_stop()
+        return self._inner.move(*args, **kwargs)
+
+    def move_sequence(self, *args, **kwargs):
+        self._check_stop()
+        return self._inner.move_sequence(*args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
 
 
 def click_for(app, capture_id, u, v):
@@ -97,6 +126,8 @@ def run_sweep(app, camera_url, calibration_path, body):
     OpenCV work, and holding the event loop would freeze the phone page's
     WebRTC relay for the whole sweep.
     """
+    start_epoch = get_stop_epoch(app)
+
     def note(pose, phase):
         app["progress"] = {"pose": int(pose), "of": len(sweep.POSES), "phase": phase,
                            "started": app["calibration_started"]}
@@ -132,7 +163,11 @@ def run_sweep(app, camera_url, calibration_path, body):
             click=click,
             marker=marker,
         )
-        arm = auto_calibrate.ArmGateway(app["planner"], app["planner_token"])
+        arm = _StopGuardedArm(
+            auto_calibrate.ArmGateway(app["planner"], app["planner_token"]),
+            app,
+            start_epoch,
+        )
         # The sweep is recorded by MediaMTX, so the camera must be its stream:
         # a USB device or a snapshot URL has no path to record.
         path = mediamtx.path_from_camera(camera_url)
@@ -142,6 +177,8 @@ def run_sweep(app, camera_url, calibration_path, body):
                 "(rtsp://mediamtx:8554/phone); %r cannot be recorded" % camera_url)
         recorder = mediamtx.Recorder(app["mediamtx_api"], path=path,
                                      recordings=app["recordings"])
+        if get_stop_epoch(app) != start_epoch:
+            raise _StopAbortedError("aborted by E-Stop")
         result = auto_calibrate.run(arm, eye, calibration, options, app["captures"],
                                     recorder=recorder, mount="fixed", progress=note,
                                     turn=turn)
@@ -202,6 +239,10 @@ async def handle_calibrate(request: web.Request) -> web.Response:
     app["last_calibration"] = {"state": "running", "started": utc_now(), "camera": camera_url}
     try:
         payload = await asyncio.to_thread(run_sweep, app, camera_url, calibration_path, body)
+    except _StopAbortedError as error:
+        logging.warning("calibration aborted by E-Stop: %s", error)
+        app["last_calibration"] = {"state": "stopped", "error": str(error), "at": utc_now()}
+        return web.json_response({"ok": False, "stopped": True, "error": str(error)}, status=409)
     except (auto_calibrate.AutoError, camera_mod.CameraError,
             extrinsics.ExtrinsicsError) as error:
         logging.warning("calibration refused: %s", error)
@@ -310,6 +351,7 @@ async def run_coverage(app, body, sid):
     A run whose oracle cannot prepare is refused: motion without measurement
     teaches nothing, and the point of coverage is the measurements.
     """
+    start_epoch = get_stop_epoch(app)
     rig = app["rig"]
     if rig is None:
         raise identify_mod.IdentifyError("coverage measures against a rig: capture the base "
@@ -340,6 +382,8 @@ async def run_coverage(app, body, sid):
         raise identify_mod.IdentifyError(
             "the oracle could not prepare for this coverage run (no hold windows, or no "
             "camera): the arm would move and nothing would be measured")
+    if get_stop_epoch(app) != start_epoch:
+        raise _StopAbortedError("aborted by E-Stop")
     recorded = app.get("pg_store") is not None and bool(app.get("workflow_url"))
     recorder, record_wall = (await asyncio.to_thread(_start_coverage_recording, app)
                              if recorded else (None, None))
@@ -347,6 +391,8 @@ async def run_coverage(app, body, sid):
     started = time.time()
     play_wall = time.time()
     try:
+        if get_stop_epoch(app) != start_epoch:
+            raise _StopAbortedError("aborted by E-Stop")
         answer = await asyncio.to_thread(arm.move_sequence, plan["targets"], plan["seconds"],
                                          plan["hold"], plan["gripper"], plan_id)
     finally:
@@ -388,6 +434,7 @@ async def run_cartesian_coverage(app, body, sid):
     Writes no rig, ever. A run whose oracle cannot prepare is refused before
     any motion: coverage exists for the measurements.
     """
+    start_epoch = get_stop_epoch(app)
     rig = app["rig"]
     if rig is None:
         raise identify_mod.IdentifyError("coverage measures against a rig: capture the base "
@@ -416,6 +463,8 @@ async def run_cartesian_coverage(app, body, sid):
     accepted, refused = [], []
     plan_payload = None
     for entry in candidates:
+        if get_stop_epoch(app) != start_epoch:
+            raise _StopAbortedError("aborted by E-Stop")
         if len(accepted) >= wanted:
             break
         trial = accepted + [entry]
@@ -447,6 +496,8 @@ async def run_cartesian_coverage(app, body, sid):
         raise identify_mod.IdentifyError(
             "the oracle could not prepare for this coverage run (no hold windows, or no "
             "camera): the arm would move and nothing would be measured")
+    if get_stop_epoch(app) != start_epoch:
+        raise _StopAbortedError("aborted by E-Stop")
     recorded = app.get("pg_store") is not None and bool(app.get("workflow_url"))
     recorder, record_wall = (await asyncio.to_thread(_start_coverage_recording, app)
                              if recorded else (None, None))
@@ -455,6 +506,8 @@ async def run_cartesian_coverage(app, body, sid):
     play_wall = time.time()
     answer = {}
     try:
+        if get_stop_epoch(app) != start_epoch:
+            raise _StopAbortedError("aborted by E-Stop")
         status, answer = await _hook("planner_call", planner_call)(app, "/execute", {"id": plan_id},
                                             timeout=360, sid=sid)
         await trace_event(app, sid, "execute", plan_id=plan_id, mode="cartesian-coverage",
@@ -562,6 +615,11 @@ async def handle_identify_run(request: web.Request) -> web.Response:
             payload = await run_cartesian_coverage(app, body, sid)
         else:
             payload = await asyncio.to_thread(run_refit, app, camera_url, calibration_path, body)
+    except _StopAbortedError as error:
+        logging.warning("identification (%s) aborted by E-Stop: %s", mode, error)
+        app["identify_last"] = {"state": "stopped", "mode": mode,
+                                "error": str(error), "at": utc_now()}
+        return web.json_response({"ok": False, "mode": mode, "stopped": True, "error": str(error)}, status=409)
     except (identify_mod.IdentifyError, auto_calibrate.AutoError, camera_mod.CameraError,
             base_marker.MarkerError, extrinsics.ExtrinsicsError) as error:
         logging.warning("identification (%s) refused: %s", mode, error)

@@ -136,61 +136,183 @@ FOLDED_J4_MIN_RAD = -0.10
 
 
 DESCENT_NOISE_M = 1e-6
+MAX_FLAT_BELOW_DRAG_M = 0.005
+MAX_BELOW_CLEARANCE_DRAG_M = 0.025
+MIN_RECOVERY_LIFT_M = 0.002
+
+# Non-adjacent link segment pairs checked for capsule self-collision in pure Python:
+# (segment i runs points[i-1] -> points[i] with radius RADII[i]).
+# Proximal-vs-distal pairs (wrist/gripper against base, shoulder, upper arm, forearm)
+# must remain strictly separated (gap >= 0.0); mid-arm folded pairs (1,4)/(2,4) allow
+# the physical park-fold clearance (-0.020 m) while blocking deep self-intersection.
+_STRICT_SELF_PAIRS = ((1, 5), (1, 6), (2, 5), (2, 6), (3, 5), (3, 6))
+_FOLD_SELF_PAIRS = ((1, 4), (2, 4))
+_FOLD_SELF_PENETRATION_TOL_M = 0.020
 
 
-def _pose_min_clearance_z(q):
-    """Return lowest link-surface Z (m) if reach cylinder and wrist-bind pass, else None."""
+def _seg_seg_distance(p1, q1, p2, q2):
+    """Closest Euclidean distance between 3D segments p1-q1 and p2-q2."""
+    d1 = q1 - p1
+    d2 = q2 - p2
+    r = p1 - p2
+    a = float(np.dot(d1, d1))
+    e = float(np.dot(d2, d2))
+    f = float(np.dot(d2, r))
+    eps = 1e-12
+    if a <= eps and e <= eps:
+        return float(np.linalg.norm(r))
+    if a <= eps:
+        s = 0.0
+        t = max(0.0, min(1.0, f / e))
+    else:
+        c = float(np.dot(d1, r))
+        if e <= eps:
+            t = 0.0
+            s = max(0.0, min(1.0, -c / a))
+        else:
+            b = float(np.dot(d1, d2))
+            denom = a * e - b * b
+            s = max(0.0, min(1.0, (b * f - c * e) / denom)) if abs(denom) > eps else 0.0
+            t = (b * s + f) / e
+            if t < 0.0:
+                t = 0.0
+                s = max(0.0, min(1.0, -c / a))
+            elif t > 1.0:
+                t = 1.0
+                s = max(0.0, min(1.0, (b - c) / a))
+    c1 = p1 + d1 * s
+    c2 = p2 + d2 * t
+    return float(np.linalg.norm(c1 - c2))
+
+
+def _self_collision_free_points(points):
+    """Check non-adjacent link capsules on precomputed joint_points(q6)."""
+    n = len(points)
+    for i, j in _STRICT_SELF_PAIRS:
+        if j >= n:
+            continue
+        ri = float(RADII[min(i, len(RADII) - 1)])
+        rj = float(RADII[min(j, len(RADII) - 1)])
+        dist = _seg_seg_distance(points[i - 1], points[i], points[j - 1], points[j])
+        if not math.isfinite(dist) or (dist - ri - rj) < 0.0:
+            return False
+    for i, j in _FOLD_SELF_PAIRS:
+        if j >= n:
+            continue
+        ri = float(RADII[min(i, len(RADII) - 1)])
+        rj = float(RADII[min(j, len(RADII) - 1)])
+        dist = _seg_seg_distance(points[i - 1], points[i], points[j - 1], points[j])
+        if not math.isfinite(dist) or (dist - ri - rj) < -_FOLD_SELF_PENETRATION_TOL_M:
+            return False
+    return True
+
+
+def self_collision_free(q):
+    """True if no checked non-adjacent link capsules self-intersect at `q`."""
+    q6 = np.asarray(q, dtype=float).reshape(6)
+    if not np.all(np.isfinite(q6)):
+        return False
+    return _self_collision_free_points(joint_points(q6))
+
+
+def _pose_margins(q):
+    """Return `(cap_min_z, link_z, link_xy)` if reach, wrist-bind, and self-collision pass, else None."""
     q6 = np.asarray(q, dtype=float).reshape(6)
     if not np.all(np.isfinite(q6)):
         return None
     if float(q6[2]) < FOLDED_J3_RAD and float(q6[3]) < FOLDED_J4_MIN_RAD:
         return None
     points = joint_points(q6)
-    min_z = float("inf")
+    if not np.all(np.isfinite(points)):
+        return None
+    cap_min_z = float("inf")
+    link_z = []
+    link_xy = []
     for index in range(1, len(points)):
         start, end = points[index - 1], points[index]
-        radius = RADII[min(index, len(RADII) - 1)]
-        for fraction in (0.0, 0.5):
+        radius = float(RADII[min(index, len(RADII) - 1)])
+        seg_min = float("inf")
+        for fraction in (0.0, 0.5, 1.0):
             centre = start + (end - start) * fraction
             z = float(centre[2] - radius)
-            if z < min_z:
-                min_z = z
-        if math.hypot(end[0], end[1]) > LINK_RADIUS_MAX:
+            if not math.isfinite(z):
+                return None
+            if z < seg_min:
+                seg_min = z
+        link_z.append(seg_min)
+        link_xy.append((float(end[0]), float(end[1])))
+        if seg_min < cap_min_z:
+            cap_min_z = seg_min
+        if math.hypot(float(end[0]), float(end[1])) > LINK_RADIUS_MAX:
             return None
-    return min_z
+    if not _self_collision_free_points(points):
+        return None
+    if not math.isfinite(cap_min_z):
+        return None
+    return cap_min_z, link_z, link_xy
+
+
+def _pose_min_clearance_z(q):
+    """Return lowest link-surface Z (m) if reach cylinder, wrist-bind, and self-collision pass, else None."""
+    margins = _pose_margins(q)
+    return None if margins is None else margins[0]
 
 
 def pose_safe(q):
-    """Single-pose safety gate: table clearance, reach cylinder, and folded-wrist bind."""
+    """Single-pose safety gate: table clearance, reach cylinder, wrist-bind, and capsule self-collision."""
     min_z = _pose_min_clearance_z(q)
-    return min_z is not None and min_z >= CLEARANCE
+    return min_z is not None and math.isfinite(min_z) and min_z >= CLEARANCE
 
 
 def samples_safe(samples):
     """Recovery-safe capsule gate on a dense joint-space sample series.
 
     Matches `rebot_kinematics::ArmModel::samples_safe`: descending below the
-    worktop clearance plane is always refused, while climbing upward out of a
-    start pose that sits slightly below clearance is allowed.
+    worktop clearance plane is always refused (per link and overall), while
+    climbing upward out of a start pose below clearance is permitted only
+    without flat horizontal dragging and with meaningful upward progress
+    within a tight horizontal-drag budget.
     """
     pts = list(samples)
     if not pts:
         return True
     if len(pts) == 1:
         return pose_safe(pts[0])
-    start_z = _pose_min_clearance_z(pts[0])
-    if start_z is None:
+    prev = _pose_margins(pts[0])
+    if prev is None:
         return False
-    prev_z = start_z
+    start_cap = prev[0]
+    below_xy_drag = 0.0
+    flat_below_xy_drag = 0.0
     for q in pts[1:]:
-        cur_z = _pose_min_clearance_z(q)
-        if cur_z is None:
+        cur = _pose_margins(q)
+        if cur is None:
             return False
-        if cur_z < CLEARANCE and cur_z < prev_z - DESCENT_NOISE_M:
+        cur_cap, cur_lz, cur_xy = cur
+        prev_cap, prev_lz, prev_xy = prev
+        if cur_cap < CLEARANCE and cur_cap < prev_cap - DESCENT_NOISE_M:
             return False
-        prev_z = cur_z
-    if prev_z < CLEARANCE and prev_z <= start_z + DESCENT_NOISE_M:
-        return False
+        step_below_xy = 0.0
+        for k in range(len(cur_lz)):
+            low = cur_lz[k] < CLEARANCE or prev_lz[k] < CLEARANCE
+            if cur_lz[k] < CLEARANCE and cur_lz[k] < prev_lz[k] - DESCENT_NOISE_M:
+                return False
+            if low:
+                dx = cur_xy[k][0] - prev_xy[k][0]
+                dy = cur_xy[k][1] - prev_xy[k][1]
+                dxy = math.hypot(dx, dy)
+                if dxy > step_below_xy:
+                    step_below_xy = dxy
+        if cur_cap < CLEARANCE:
+            below_xy_drag += step_below_xy
+            if cur_cap <= prev_cap + DESCENT_NOISE_M:
+                flat_below_xy_drag += step_below_xy
+                if flat_below_xy_drag > MAX_FLAT_BELOW_DRAG_M:
+                    return False
+        prev = cur
+    if prev[0] < CLEARANCE:
+        if prev[0] < start_cap + MIN_RECOVERY_LIFT_M or below_xy_drag > MAX_BELOW_CLEARANCE_DRAG_M:
+            return False
     return True
 
 
@@ -411,7 +533,7 @@ def gravity_sag(q, kp, limit=None):
     kp = np.asarray(kp, dtype=float).reshape(6)
     if np.any(kp <= 0.0):
         raise ValueError("kp must be positive")
-    sag = b601_ik.gravity_torques(q) / kp
+    sag = b601_ik.motor_gravity_torques(q) / kp
     return np.clip(sag, -limit, limit)
 
 
@@ -650,7 +772,7 @@ def sag_correction_weights(q, sag_map, kp_key=None, rig_fingerprint=None,
     if expected_dyn and sag_map.get("dynamics_key") != expected_dyn:
         return zeros, zeros
     q = np.asarray(q, dtype=float).reshape(6)
-    tau = b601_ik.gravity_torques(q)
+    tau = b601_ik.motor_gravity_torques(q)
     envelope = sag_map.get("envelope") or {}
     tau_min = envelope.get("tau_min")
     tau_max = envelope.get("tau_max")

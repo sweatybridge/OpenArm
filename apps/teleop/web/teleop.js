@@ -626,14 +626,41 @@
             ? { emergency: true }
             : { peer_id: peerId, ...(sessionId ? { session_id: sessionId } : {}) };
           try {
-            await fetch("/teleop/stop", {
+            const resp = await fetch("/teleop/stop", {
               method: "POST",
               headers: authHeaders(),
               body: JSON.stringify(payload),
               keepalive: true,
             });
-          } catch {
-            // ignore network error during teardown
+            let doc = null;
+            try {
+              doc = await resp.json();
+            } catch {
+              doc = null;
+            }
+            const edgeErrors =
+              doc && doc.edge_errors && Object.keys(doc.edge_errors).length > 0
+                ? doc.edge_errors
+                : null;
+            const ok = Boolean(
+              resp.ok &&
+              doc &&
+              doc.ok !== false &&
+              doc.edge_ok !== false &&
+              !edgeErrors
+            );
+            const error =
+              (doc && (doc.error || doc.edge_error)) ||
+              (edgeErrors ? JSON.stringify(edgeErrors) : "") ||
+              (!resp.ok ? `HTTP ${resp.status}` : (!doc ? "invalid JSON response" : ""));
+            return { ok, status: resp.status, error, body: doc };
+          } catch (err) {
+            return {
+              ok: false,
+              status: 0,
+              error: err && err.message ? err.message : String(err || "network error"),
+              body: null,
+            };
           }
         },
         sendPose(q, clutch = false, sessionId = "") {
@@ -674,27 +701,45 @@
     hz = 50,
     baudRate = 1000000,
     getClutch = () => false,
+    isCancelled = () => false,
     onError = () => {},
     onStop = () => {},
   } = {}) {
     if (!peer || !peer.isOpen()) {
       throw new Error("WebRTC peer is not connected");
     }
+    if (isCancelled()) {
+      throw new Error("leader connect canceled");
+    }
     const bus = await WebSerialFeetechBus.requestAndOpen({ baudRate });
+    if (!peer.isOpen() || isCancelled()) {
+      await bus.close();
+      throw new Error(
+        !peer.isOpen()
+          ? "WebRTC peer disconnected during serial setup"
+          : "leader connect canceled"
+      );
+    }
     let running = true;
     let sessionId = "";
     let claimed = null;
 
     async function stop({ emergency = false, notifyServer = true } = {}) {
-      if (!running) return;
+      if (!running) {
+        if (emergency && notifyServer) {
+          return await peer.releaseControl({ sessionId, emergency: true });
+        }
+        return { ok: true };
+      }
       running = false;
       bus.setDisconnectListener(null);
       const releasePromise = notifyServer
         ? peer.releaseControl({ sessionId, emergency })
-        : Promise.resolve();
+        : Promise.resolve({ ok: true });
       await bus.close();
-      await releasePromise;
+      const releaseResult = await releasePromise;
       onStop();
+      return releaseResult;
     }
 
     bus.setDisconnectListener(() => {
@@ -714,12 +759,27 @@
       throw err;
     }
 
-    // If the leader USB cable was unplugged while POST /teleop/start was in flight,
-    // immediately release the newly created server lease instead of leaking it.
-    if (!running) {
-      await peer.releaseControl({ sessionId, emergency: false });
+    // If the leader USB cable was unplugged, the peer closed, or connect was canceled
+    // while POST /teleop/start was in flight, immediately release the newly created lease.
+    if (!running || !peer.isOpen() || isCancelled()) {
+      const wasCanceled = Boolean(isCancelled());
+      const peerClosed = !peer.isOpen();
+      running = false;
+      bus.setDisconnectListener(null);
+      const releaseRes = await peer.releaseControl({ sessionId, emergency: wasCanceled });
       await bus.close();
-      throw new Error("SO-101 leader USB cable disconnected during connect");
+      const err = new Error(
+        wasCanceled
+          ? "leader connect canceled during start"
+          : (peerClosed
+              ? "WebRTC peer disconnected during start"
+              : "SO-101 leader USB cable disconnected during connect")
+      );
+      if (wasCanceled && (!releaseRes || !releaseRes.ok)) {
+        err.estopFailed = true;
+        err.estopError = (releaseRes && releaseRes.error) || "unknown error";
+      }
+      throw err;
     }
 
     const periodMs = Math.max(10, Math.round(1000 / Math.max(10, Math.min(100, hz))));

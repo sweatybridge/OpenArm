@@ -913,7 +913,25 @@ def run(arm, eye, calibration, options: Options, captures_dir, recorder, mount="
 
     start = arm.pose()
     q_start = np.asarray(start["q"][:6], dtype=float)
-    problems = sweep.check(start=q_start)
+    if not np.all(np.isfinite(q_start)):
+        raise AutoError("the sweep cannot start: current arm pose contains non-finite values")
+    problems = []
+    if not sweep.within_limits(q_start):
+        problems.append("start pose is outside joint limits")
+    actual_chain = [q_start] + [np.asarray(p, dtype=float) for p in pose_list] + [q_start]
+    for idx, pose in enumerate(actual_chain[1:-1], 1):
+        if pose.shape != (6,) or not np.all(np.isfinite(pose)):
+            problems.append("pose %d is not a finite 6-joint vector" % idx)
+            continue
+        if not sweep.within_limits(pose):
+            problems.append("pose %d is outside joint limits" % idx)
+        if not sweep.pose_safe(pose):
+            problems.append("pose %d violates worktop or self-collision clearance" % idx)
+    if not problems:
+        for leg_idx in range(len(actual_chain) - 1):
+            if not sweep.path_safe(actual_chain[leg_idx], actual_chain[leg_idx + 1]):
+                problems.append("sweep leg %d->%d violates worktop or self-collision clearance"
+                                % (leg_idx, leg_idx + 1))
     if problems:
         raise AutoError("the sweep cannot start: " + "; ".join(problems))
 
@@ -1189,26 +1207,30 @@ def verify_marker(evidence, camera_at=None):
     side = float(evidence.get("side_px", 0.0))
     grazing = float(evidence.get("grazing_deg", 180.0))
     reasons = []
-    if rms > MARKER_MAX_RMS_PX:
-        reasons.append("the tag's corners reproject %.1f px off the solve (limit %.0f)"
-                       % (rms, MARKER_MAX_RMS_PX))
-    if side < MARKER_MIN_SIDE_PX:
-        reasons.append("the tag is only %.0f px across in this still (limit %.0f): move the "
-                       "camera closer or print a larger tag" % (side, MARKER_MIN_SIDE_PX))
-    if camera_at is not None and float(np.asarray(camera_at, dtype=float).reshape(3)[2]) \
-            < MARKER_MIN_CAMERA_Z_M:
-        reasons.append("the tag solve put the camera %.3f m BELOW the base plane: that is the "
-                       "planar PnP's mirror branch, which reprojects the tag identically to the "
-                       "real one. Re-shoot with the tag larger or more face-on"
-                       % float(np.asarray(camera_at, dtype=float).reshape(3)[2]))
-    if grazing > MARKER_MAX_GRAZING_DEG:
-        reasons.append("the tag is seen at %.0f deg (limit %.0f): it is nearly edge-on"
-                       % (grazing, MARKER_MAX_GRAZING_DEG))
+    if not math.isfinite(rms) or rms > MARKER_MAX_RMS_PX:
+        reasons.append("the tag's corners reproject %s px off the solve (limit %.0f)"
+                       % ("non-finite" if not math.isfinite(rms) else "%.1f" % rms, MARKER_MAX_RMS_PX))
+    if not math.isfinite(side) or side < MARKER_MIN_SIDE_PX:
+        reasons.append("the tag is only %s px across in this still (limit %.0f): move the "
+                       "camera closer or print a larger tag"
+                       % ("non-finite" if not math.isfinite(side) else "%.0f" % side, MARKER_MIN_SIDE_PX))
+    if camera_at is not None:
+        cam_vec = np.asarray(camera_at, dtype=float).reshape(3)
+        cam_z = float(cam_vec[2])
+        if not np.all(np.isfinite(cam_vec)):
+            reasons.append("the tag solve produced a non-finite camera position")
+        elif cam_z < MARKER_MIN_CAMERA_Z_M:
+            reasons.append("the tag solve put the camera %.3f m BELOW the base plane: that is the "
+                           "planar PnP's mirror branch, which reprojects the tag identically to the "
+                           "real one. Re-shoot with the tag larger or more face-on" % cam_z)
+    if not math.isfinite(grazing) or grazing > MARKER_MAX_GRAZING_DEG:
+        reasons.append("the tag is seen at %s deg (limit %.0f): it is nearly edge-on"
+                       % ("non-finite" if not math.isfinite(grazing) else "%.0f" % grazing, MARKER_MAX_GRAZING_DEG))
     return {
         "ok": not reasons,
         "reasons": reasons,
         "method": "base-marker",
-        "rms_px": round(rms, 2),
+        "rms_px": round(rms, 2) if math.isfinite(rms) else None,
         "worst_px": None,
         "leave_one_out_px": None,
         "predicted_mm": {},
@@ -1330,23 +1352,37 @@ def verify(rig, observations, calibration, options: Options, converged=True):
     reasons = []
     if not converged:
         reasons.append("the fit did not converge")
-    if float(rig.rms_px) > 2.5:
-        reasons.append("the clicks scatter by %.1f px around the fit" % rig.rms_px)
+    rms_px = float(rig.rms_px)
+    if not math.isfinite(rms_px) or rms_px > 2.5:
+        reasons.append("the clicks scatter by %s px around the fit"
+                       % ("non-finite" if not math.isfinite(rms_px) else "%.1f" % rms_px))
     if predicted.get("corner_mm") is None:
         reasons.append("no predicted error could be computed")
-    elif float(predicted["corner_mm"]) > 8.0:
-        reasons.append("the predicted error at the corner is %.1f mm" % predicted["corner_mm"])
+    else:
+        corner_mm = float(predicted["corner_mm"])
+        if not math.isfinite(corner_mm) or corner_mm > 8.0:
+            reasons.append("the predicted error at the corner is %s mm"
+                           % ("non-finite" if not math.isfinite(corner_mm) else "%.1f" % corner_mm))
     # Leaving a pose out of a thin design can leave a direction free; that is
     # what `weakest` is for, so an unavailable hold-out is not a failure. A
     # large one, when it can be computed, still is.
-    if loo is not None and float(np.max(loo)) > 6.0:
-        reasons.append("the worst held-out click is %.1f px" % float(np.max(loo)))
+    if loo is not None:
+        loo_arr = np.asarray(loo, dtype=float)
+        if not np.all(np.isfinite(loo_arr)):
+            reasons.append("held-out reprojection error is non-finite")
+        elif float(np.max(loo_arr)) > 6.0:
+            reasons.append("the worst held-out click is %.1f px" % float(np.max(loo_arr)))
     return {
         "ok": not reasons,
         "reasons": reasons,
-        "leave_one_out_px": None if loo is None else [round(float(v), 2) for v in loo],
-        "rms_px": round(float(rig.rms_px), 2),
-        "worst_px": None if loo is None else round(float(np.max(loo)), 2),
+        "leave_one_out_px": None if loo is None else [
+            (round(float(v), 2) if math.isfinite(float(v)) else None) for v in loo
+        ],
+        "rms_px": round(rms_px, 2) if math.isfinite(rms_px) else None,
+        "worst_px": (
+            None if loo is None or not np.all(np.isfinite(np.asarray(loo, dtype=float)))
+            else round(float(np.max(loo)), 2)
+        ),
         "predicted_mm": predicted,
         "weakest": rig.weakest,
     }

@@ -68,20 +68,37 @@ BEGIN
   RETURN execution_get(p_exec_id) || jsonb_build_object('windows', windows);
 END $$ LANGUAGE plpgsql;
 
+-- Single-writer per-arm exclusion: at most one execution row per arm_id may be
+-- in status = 'playing' at any time across all workflow workers.
+CREATE UNIQUE INDEX IF NOT EXISTS evidence_execution_one_playing_per_arm
+  ON evidence.execution (arm_id)
+  WHERE status = 'playing';
+
 -- AT-MOST-ONCE motion guard: claim pending -> playing before moving the arm.
--- Also stamps play_started_at and pushes record_deadline out by record_timeout_s.
+-- Also stamps play_started_at and pushes record_deadline out by record_timeout_s,
+-- and refuses to claim if another execution for the same arm_id is already playing.
 CREATE OR REPLACE FUNCTION execution_claim_play(p_exec_id text) RETURNS boolean AS $$
 DECLARE claimed boolean;
 BEGIN
-  UPDATE evidence.execution
+  UPDATE evidence.execution e
      SET status = 'playing',
          attempts = attempts + 1,
          play_started_at = COALESCE(play_started_at, now()),
          record_deadline = COALESCE(record_deadline, now() + make_interval(secs => greatest(1, record_timeout_s))),
          updated_at = now()
-   WHERE exec_id = p_exec_id AND status = 'pending' AND attempts = 0;
+   WHERE e.exec_id = p_exec_id
+     AND e.status = 'pending'
+     AND e.attempts = 0
+     AND NOT EXISTS (
+       SELECT 1 FROM evidence.execution other
+        WHERE other.arm_id = e.arm_id
+          AND other.status = 'playing'
+          AND other.exec_id <> p_exec_id
+     );
   GET DIAGNOSTICS claimed = ROW_COUNT;
   RETURN claimed;
+EXCEPTION WHEN unique_violation THEN
+  RETURN false;
 END $$ LANGUAGE plpgsql;
 
 CREATE OR REPLACE FUNCTION execution_mark_played(p_exec_id text, p_telemetry_sha text)

@@ -1547,6 +1547,432 @@ const T = require({json.dumps(str(js_path))});
         ])
         self.assertEqual(rc, 2)
 
+    def test_p1_estop_during_partner_pose_lookup_prevents_edge_start(self):
+        in_dump = threading.Event()
+        release_dump = threading.Event()
+        edge_calls: list[tuple[str, str]] = []
+
+        def fake_edge(spec, method, path, body=None, timeout=5.0):
+            edge_calls.append((spec.arm_id, path))
+            if path == "/teleop/stop":
+                return 200, {"ok": True}
+            if path == "/teleop/start":
+                return 200, {"ok": True, "initial_q": [0.0] * 6}
+            return 200, {"ok": True}
+
+        def slow_dump(spec):
+            in_dump.set()
+            release_dump.wait(timeout=3.0)
+            return {"q": [0.0] * 7}
+
+        arms = {
+            "b601": multi_arm.ArmSpec("b601", "b601", "http://127.0.0.1:8081"),
+            "so101": multi_arm.ArmSpec("so101", "so101", "http://127.0.0.1:8082"),
+        }
+        mgr = teleop.TeleopManager(
+            lambda: arms, lambda: True, edge_request_fn=fake_edge, dump_pose_fn=slow_dump
+        )
+        start_err: list[Exception] = []
+
+        def run_start():
+            try:
+                mgr.start({"arm": "so101", "watchdog_ms": 250})
+            except Exception as exc:
+                start_err.append(exc)
+
+        t = threading.Thread(target=run_start)
+        t.start()
+        self.assertTrue(in_dump.wait(timeout=2.0))
+        estop = mgr.stop(emergency=True)
+        self.assertTrue(estop["stopped"])
+        release_dump.set()
+        t.join(timeout=3.0)
+
+        self.assertEqual(len(start_err), 1)
+        self.assertIn("aborted", str(start_err[0]).lower())
+        # Must NEVER have called /teleop/start on edge after E-Stop.
+        self.assertFalse(any(p == "/teleop/start" for _, p in edge_calls))
+
+    def test_p1_emergency_stop_always_fans_out_even_after_session_error_clear(self):
+        stop_calls: list[str] = []
+
+        def fake_edge(spec, method, path, body=None, timeout=5.0):
+            if path == "/teleop/start":
+                return 200, {"ok": True, "initial_q": [0.0] * 6}
+            if path == "/teleop/stop":
+                stop_calls.append(spec.arm_id)
+                return 200, {"ok": True}
+            return 200, {"ok": True}
+
+        arms = {
+            "b601": multi_arm.ArmSpec("b601", "b601", "http://127.0.0.1:8081"),
+            "so101": multi_arm.ArmSpec("so101", "so101", "http://127.0.0.1:8082"),
+        }
+        mgr = teleop.TeleopManager(lambda: arms, lambda: True, edge_request_fn=fake_edge)
+        mgr.start({"arm": "so101", "allow_unverified_partner": True})
+        res = mgr.stop(emergency=True)
+        self.assertTrue(res["stopped"])
+        self.assertTrue(res["emergency_fanout"])
+        self.assertEqual(set(stop_calls), {"b601", "so101"})
+
+    def test_p1_start_abort_cleanup_holds_lock_until_edge_stop_completes(self):
+        in_start = threading.Event()
+        release_start = threading.Event()
+        in_abort_stop = threading.Event()
+        release_abort_stop = threading.Event()
+        second_start_err: list[Exception] = []
+
+        def fake_edge(spec, method, path, body=None, timeout=5.0):
+            if path == "/teleop/start":
+                in_start.set()
+                release_start.wait(timeout=3.0)
+                return 200, {"ok": True, "initial_q": [0.0] * 6}
+            if path == "/teleop/stop":
+                if not in_abort_stop.is_set() and release_start.is_set():
+                    in_abort_stop.set()
+                    release_abort_stop.wait(timeout=3.0)
+                return 200, {"ok": True}
+            return 200, {"ok": True}
+
+        arms = {"so101": multi_arm.ArmSpec("so101", "so101", "http://127.0.0.1:8082")}
+        mgr = teleop.TeleopManager(lambda: arms, lambda: True, edge_request_fn=fake_edge)
+        first_err: list[Exception] = []
+
+        def run_first():
+            try:
+                mgr.start({"arm": "so101"}, owner_peer_id="peer-a")
+            except Exception as exc:
+                first_err.append(exc)
+
+        t1 = threading.Thread(target=run_first)
+        t1.start()
+        self.assertTrue(in_start.wait(timeout=2.0))
+        # Abort start while /teleop/start is in flight.
+        mgr.stop(emergency=False, owner_peer_id="peer-a")
+        release_start.set()
+        self.assertTrue(in_abort_stop.wait(timeout=2.0))
+        # While Peer A's abort /teleop/stop is still running, Peer B must be refused.
+        try:
+            mgr.start({"arm": "so101"}, owner_peer_id="peer-b")
+        except Exception as exc:
+            second_start_err.append(exc)
+        release_abort_stop.set()
+        t1.join(timeout=3.0)
+
+        self.assertEqual(len(first_err), 1)
+        self.assertEqual(len(second_start_err), 1)
+        self.assertIn("starting", str(second_start_err[0]).lower())
+
+    def test_p1_frame_edge_errors_and_connection_error_send_best_effort_stop(self):
+        stop_calls: list[str] = []
+        mode = {"behavior": "503"}
+
+        def fake_edge(spec, method, path, body=None, timeout=5.0):
+            if path == "/teleop/start":
+                return 200, {"ok": True, "initial_q": [0.0] * 6}
+            if path == "/teleop/setpoint":
+                if mode["behavior"] == "503":
+                    return 503, {"ok": False, "error": "edge overloaded"}
+                raise ConnectionError("edge unreachable")
+            if path == "/teleop/stop":
+                stop_calls.append(spec.arm_id)
+                return 200, {"ok": True}
+            return 200, {"ok": True}
+
+        arms = {"so101": multi_arm.ArmSpec("so101", "so101", "http://127.0.0.1:8082")}
+        mgr = teleop.TeleopManager(lambda: arms, lambda: True, edge_request_fn=fake_edge)
+        sid = mgr.start({"arm": "so101"})["session_id"]
+        for seq in range(1, teleop.MAX_CONSECUTIVE_EDGE_ERRORS + 1):
+            r = mgr.frame({"session_id": sid, "seq": seq, "q": [0.02, 0.0, 0.0, 0.0, 0.0, 0.0], "clutch": True})
+        self.assertTrue(r.get("session_released"))
+        self.assertEqual(stop_calls, ["so101"])
+
+        stop_calls.clear()
+        mode["behavior"] = "conn"
+        sid2 = mgr.start({"arm": "so101"})["session_id"]
+        with self.assertRaises(ConnectionError):
+            mgr.frame({"session_id": sid2, "seq": 1, "q": [0.02, 0.0, 0.0, 0.0, 0.0, 0.0], "clutch": True})
+        self.assertIsNone(mgr._session)
+        self.assertEqual(stop_calls, ["so101"])
+
+    def test_p1_strict_bool_clutch_and_allow_unverified_partner(self):
+        cfg = teleop.TeleopConfig(arm_id="so101", arm_kind="so101")
+        sess = teleop.TeleopSession("s-bool", cfg, initial_follower_q=np.zeros(6))
+        for seq, bad_clutch in enumerate(["false", "0", 1, [False], {"on": False}, None], start=1):
+            r = sess.process_frame({"seq": seq, "q": [0.05, 0.0, 0.0, 0.0, 0.0, 0.0], "clutch": bad_clutch}, now_s=float(seq))
+            self.assertEqual(r["state"], "disengaged", f"bad clutch {bad_clutch!r} must fail closed")
+            self.assertEqual(r["q_cmd"], [0.0] * 6)
+
+        arms = {
+            "b601": multi_arm.ArmSpec("b601", "b601", "http://127.0.0.1:8081"),
+            "so101": multi_arm.ArmSpec("so101", "so101", "http://127.0.0.1:8082"),
+        }
+        mgr = teleop.TeleopManager(
+            lambda: arms,
+            lambda: True,
+            edge_request_fn=lambda *a, **kw: (200, {"ok": True}),
+            dump_pose_fn=lambda spec: (_ for _ in ()).throw(RuntimeError("partner down")),
+        )
+        with self.assertRaises(ConnectionError):
+            mgr.start({"arm": "so101", "allow_unverified_partner": "false"})
+
+    def test_p1_leader_q_bounds_and_nan_overflow_fail_closed(self):
+        cfg = teleop.TeleopConfig(arm_id="so101", arm_kind="so101")
+        with self.assertRaises(ValueError):
+            teleop.TeleopSession("s-nan0", cfg, initial_follower_q=np.array([float("nan")] + [0.0] * 5))
+        sess = teleop.TeleopSession("s-bounds", cfg, initial_follower_q=np.zeros(6))
+        # Extreme finite angles (which previously overflowed OneEuroFilter to NaN) and bools must be rejected.
+        for bad_q in (
+            [1e308, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [-10.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [True, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [float("nan"), 0.0, 0.0, 0.0, 0.0, 0.0],
+        ):
+            with self.assertRaises(ValueError):
+                sess.process_frame({"seq": 1, "q": bad_q, "clutch": True}, now_s=1.0)
+        # Non-finite partner_q must fail closed in inter-arm collision check.
+        safe, clr = sess._check_inter_arm(np.zeros(6), [float("nan")] * 6)
+        self.assertFalse(safe)
+        self.assertEqual(clr, float("-inf"))
+        # Non-finite points in capsule self-clearance must fail closed.
+        self.assertEqual(
+            teleop.TeleopSession._capsule_self_clearance([np.array([float("nan"), 0.0, 0.0]), np.zeros(3)], (0.03,)),
+            float("-inf"),
+        )
+
+    def test_p1_frame_burst_edge_q_cmd_anchor_dropped_and_full_filter_rollback(self):
+        cfg = teleop.TeleopConfig(arm_id="so101", arm_kind="so101", hz=50, max_step_rad=0.08)
+        sess = teleop.TeleopSession("s-dt", cfg, initial_follower_q=np.array([0.0, 0.3, -0.3, 0.2, 0.0, 0.5]))
+        # Engage at t=1.0
+        r1 = sess.process_frame({"seq": 1, "q": [0.05, 0.3, -0.3, 0.2, 0.0, 0.5], "clutch": True}, now_s=1.0)
+        self.assertEqual(r1["state"], "tracking")
+        # Rapid 2 ms burst (1/10th of nominal 20 ms tick): step must be scaled by dt (~0.008 rad), not full 0.08 rad!
+        r2 = sess.process_frame({"seq": 2, "q": [0.5, 0.3, -0.3, 0.2, 0.0, 0.5], "clutch": True}, now_s=1.002)
+        self.assertLessEqual(abs(r2["q_cmd"][0] - r1["q_cmd"][0]), 0.012)
+
+        # Full rollback on edge 503 during clutch True->False must NOT restore matched=True,
+        # and edge_resp["dropped"]=True must roll back q_cmd and filter state completely.
+        edge_mode = {"status": 200, "dropped": False, "edge_q_cmd": None}
+
+        def fake_edge(spec, method, path, body=None, timeout=5.0):
+            if path == "/teleop/start":
+                return 200, {"ok": True, "initial_q": [0.0, 0.3, -0.3, 0.2, 0.0, 0.5]}
+            if path == "/teleop/setpoint":
+                if edge_mode["status"] != 200:
+                    return edge_mode["status"], {"ok": False, "error": "busy"}
+                if edge_mode["dropped"]:
+                    return 200, {"ok": True, "dropped": True}
+                q_echo = edge_mode["edge_q_cmd"] or list((body or {}).get("q", [0.0] * 6))
+                return 200, {"ok": True, "q_cmd": q_echo, "q_meas": q_echo}
+            return 200, {"ok": True}
+
+        arms = {"so101": multi_arm.ArmSpec("so101", "so101", "http://127.0.0.1:8082")}
+        mgr = teleop.TeleopManager(lambda: arms, lambda: True, edge_request_fn=fake_edge)
+        sid = mgr.start({"arm": "so101", "hz": 50})["session_id"]
+        # Match and track with edge lagging behind at q[0] = 0.02
+        edge_mode["edge_q_cmd"] = [0.02, 0.3, -0.3, 0.2, 0.0, 0.5]
+        mgr.frame({"session_id": sid, "seq": 1, "q": [0.05, 0.3, -0.3, 0.2, 0.0, 0.5], "clutch": True})
+        # Dropped frame must roll back q_cmd & filter state
+        q_before_drop = list(mgr._session.q_cmd)
+        filt_before_drop = mgr._session.filter.snapshot()
+        edge_mode["dropped"] = True
+        r_drop = mgr.frame({"session_id": sid, "seq": 2, "q": [0.15, 0.3, -0.3, 0.2, 0.0, 0.5], "clutch": True})
+        self.assertTrue(r_drop.get("dropped"))
+        self.assertEqual(list(mgr._session.q_cmd), q_before_drop)
+        self.assertTrue(np.allclose(mgr._session.filter._x_prev, filt_before_drop[0]))
+
+        # Clutch release with transient 503 must anchor to edge_q_cmd and NOT leave matched=True
+        edge_mode["dropped"] = False
+        edge_mode["status"] = 503
+        r_rel_fail = mgr.frame({"session_id": sid, "seq": 3, "q": [0.8, 0.3, -0.3, 0.2, 0.0, 0.5], "clutch": False})
+        self.assertFalse(r_rel_fail["edge_ok"])
+        self.assertFalse(mgr._session.matched)
+        self.assertTrue(mgr._session._hold_resend_pending)
+        # Re-engaging with moved leader (0.8 rad away) must enter aligning, not jump straight to tracking!
+        edge_mode["status"] = 200
+        edge_mode["edge_q_cmd"] = None
+        r_re = mgr.frame({"session_id": sid, "seq": 4, "q": [0.8, 0.3, -0.3, 0.2, 0.0, 0.5], "clutch": True})
+        self.assertEqual(r_re["state"], "aligning")
+        mgr.stop(session_id=sid)
+
+    def test_p1_so101_teleop_worktop_min_z_guard_blocks_dip_and_allows_lift(self):
+        # Start near low pose where dipping q[1] further pushes tip below worktop min_z=0.05.
+        q_low = np.array([0.0, 1.30, 0.0, 0.0, 0.0, 0.5])
+        tip_z_low, _ = teleop.TeleopSession._so101_z_margins(q_low[:5])
+        self.assertLess(tip_z_low, 0.05)
+
+        cfg = teleop.TeleopConfig(arm_id="so101", arm_kind="so101", min_z=0.05, max_step_rad=0.08)
+        sess_dip = teleop.TeleopSession("s-floor-dip", cfg, initial_follower_q=q_low)
+        # Moving further downward (q[1] -> 1.40) must trigger collision_hold.
+        r_dip = sess_dip.process_frame({"seq": 1, "q": [0.0, 1.40, 0.0, 0.0, 0.0, 0.5], "clutch": True}, now_s=1.0)
+        self.assertEqual(r_dip["state"], "collision_hold")
+        self.assertIn("tip_z_m", r_dip)
+
+        # Moving upward (q[1] -> 1.22) must be allowed to recover above the worktop.
+        sess_lift = teleop.TeleopSession("s-floor-lift", cfg, initial_follower_q=q_low)
+        r_lift = sess_lift.process_frame({"seq": 1, "q": [0.0, 1.22, 0.0, 0.0, 0.0, 0.5], "clutch": True}, now_s=1.0)
+        self.assertEqual(r_lift["state"], "tracking")
+
+    def test_p1_browser_estop_and_connect_gates(self):
+        import subprocess
+
+        repo_root = Path(__file__).resolve().parents[3]
+        idx_path = repo_root / "apps" / "teleop" / "web" / "index.html"
+        idx_src = idx_path.read_text(encoding="utf-8")
+        self.assertIn('ev.code === "Escape" || ev.key === "Escape"', idx_src)
+        self.assertIn("{ capture: true }", idx_src)
+        self.assertIn('window.addEventListener("contextmenu", disengageTracking)', idx_src)
+        self.assertIn('document.visibilityState === "visible" && document.hasFocus()', idx_src)
+        self.assertIn("const gen = controlGen;", idx_src)
+
+        node_script = r"""
+const { startLeaderControl, WebSerialFeetechBus } = require('./apps/teleop/web/teleop.js');
+
+(async () => {
+  let released = [];
+  let closed = 0;
+  let claimCalls = 0;
+
+  // 1. E-Stop during in-flight stop() teardown must STILL invoke releaseControl({ emergency: true }).
+  WebSerialFeetechBus.requestAndOpen = async () => ({
+    setDisconnectListener() {},
+    readPositionsRad: async () => [0, 0, 0, 0, 0, 0],
+    close: async () => {
+      closed += 1;
+      await new Promise((r) => setTimeout(r, 40));
+    },
+  });
+
+  const peer1 = {
+    peerId: 'p1',
+    isOpen: () => true,
+    claimControl: async () => ({ ok: true, session_id: 's1', arm: 'so101', mode: 'joint' }),
+    releaseControl: async (opts) => { released.push(opts); return { ok: true, status: 200 }; },
+    sendPose: () => true,
+  };
+  const ctrl = await startLeaderControl({ peer: peer1, arm: 'so101' });
+  const pNorm = ctrl.stop({ emergency: false, notifyServer: false });
+  const pEstop = ctrl.stop({ emergency: true, notifyServer: true });
+  await Promise.all([pNorm, pEstop]);
+  if (!released.some((r) => r.emergency === true)) {
+    throw new Error('E-Stop during teardown was swallowed');
+  }
+
+  // 2. Peer disconnect / cancel during requestAndOpen must NEVER call claimControl.
+  let canceled = false;
+  WebSerialFeetechBus.requestAndOpen = async () => {
+    canceled = true;
+    return {
+      setDisconnectListener() {},
+      readPositionsRad: async () => [0, 0, 0, 0, 0, 0],
+      close: async () => { closed += 1; },
+    };
+  };
+  const peer2 = {
+    peerId: 'p2',
+    isOpen: () => true,
+    claimControl: async () => { claimCalls += 1; return { ok: true, session_id: 's2' }; },
+    releaseControl: async () => ({ ok: true }),
+    sendPose: () => true,
+  };
+  let failed = false;
+  try {
+    await startLeaderControl({ peer: peer2, arm: 'so101', isCancelled: () => canceled });
+  } catch {
+    failed = true;
+  }
+  if (!failed || claimCalls !== 0) {
+    throw new Error('requestAndOpen cancel did not prevent claimControl');
+  }
+  console.log('OK');
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+        proc = subprocess.run(
+            ["node", "-e", node_script],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("OK", proc.stdout)
+
+    def test_r2_p1_protocol_error_rollback_and_estop_failure_surfacing(self):
+        import http.client
+        import subprocess
+
+        # 1. Non-ConnectionError transport/protocol failures (IncompleteRead, JSONDecodeError, non-dict)
+        #    in frame() must roll back session state, clear active session, send /teleop/stop, and raise ConnectionError.
+        for label, err_fn in (
+            ("incomplete_read", lambda: (_ for _ in ()).throw(http.client.IncompleteRead(b""))),
+            ("json_decode", lambda: (_ for _ in ()).throw(json.JSONDecodeError("bad", "", 0))),
+            ("non_dict", lambda: (200, ["not-a-dict"])),
+        ):
+            stops: list[str] = []
+
+            def fake_edge(spec, method, path, body=None, timeout=5.0, _fn=err_fn, _stops=stops):
+                if path == "/teleop/start":
+                    return 200, {"ok": True, "initial_q": [0.0] * 6}
+                if path == "/teleop/setpoint":
+                    return _fn()
+                if path == "/teleop/stop":
+                    _stops.append(spec.arm_id)
+                    return 200, {"ok": True}
+                return 200, {"ok": True}
+
+            arms = {"so101": multi_arm.ArmSpec("so101", "so101", "http://127.0.0.1:8082")}
+            mgr = teleop.TeleopManager(lambda: arms, lambda: True, edge_request_fn=fake_edge)
+            sid = mgr.start({"arm": "so101"})["session_id"]
+            sess = mgr._session
+            with self.assertRaises(ConnectionError, msg=f"{label} must normalize to ConnectionError"):
+                mgr.frame({"session_id": sid, "seq": 1, "q": [0.05, 0.0, 0.0, 0.0, 0.0, 0.0], "clutch": True})
+            self.assertIsNone(mgr._session, f"{label} must release active session")
+            self.assertEqual(list(sess.q_cmd), [0.0] * 6, f"{label} must roll back speculative q_cmd")
+            self.assertEqual(stops, ["so101"], f"{label} must issue best-effort /teleop/stop")
+
+        # 2. Verify teleop_server.py and index.html surface emergency_stop_failed and guard autoEngagePending.
+        repo_root = Path(__file__).resolve().parents[3]
+        srv_src = (repo_root / "apps" / "teleop" / "app" / "teleop_server.py").read_text(encoding="utf-8")
+        self.assertIn('reason="emergency_stop_failed"', srv_src)
+        idx_src = (repo_root / "apps" / "teleop" / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('msg.reason === "emergency_stop_failed"', idx_src)
+        self.assertIn("!hasEstopFailedBanner()", idx_src)
+        self.assertIn("!videoStalled && isVideoBlocked() && document.visibilityState === \"visible\" && document.hasFocus()", idx_src)
+        self.assertIn("err && err.estopFailed", idx_src)
+
+        # 3. Verify teleop.js attaches err.estopFailed when cancel-during-start emergency stop fails.
+        node_script = r"""
+const { startLeaderControl, WebSerialFeetechBus } = require('./apps/teleop/web/teleop.js');
+(async () => {
+  let canceled = false;
+  WebSerialFeetechBus.requestAndOpen = async () => ({
+    setDisconnectListener() {},
+    readPositionsRad: async () => [0, 0, 0, 0, 0, 0],
+    close: async () => {},
+  });
+  const peer = {
+    peerId: 'p-cancel',
+    isOpen: () => true,
+    claimControl: async () => { canceled = true; return { ok: true, session_id: 's-cancel', arm: 'so101' }; },
+    releaseControl: async () => ({ ok: false, status: 401, error: 'HTTP 401' }),
+    sendPose: () => true,
+  };
+  let caught = null;
+  try {
+    await startLeaderControl({ peer, arm: 'so101', isCancelled: () => canceled });
+  } catch (e) {
+    caught = e;
+  }
+  if (!caught || !caught.estopFailed || !String(caught.estopError).includes('401')) {
+    throw new Error('expected estopFailed=true with 401 error');
+  }
+  console.log('OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run(["node", "-e", node_script], cwd=str(repo_root), capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

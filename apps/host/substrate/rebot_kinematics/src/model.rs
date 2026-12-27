@@ -37,13 +37,26 @@ pub(crate) struct ArmModel {
     chain: k::Chain<f64>,
     axes: [V3; 6],
     urdf_bodies: Vec<UrdfBody>,
+    has_b601_meshes: bool,
 }
+
+struct PoseMargins {
+    cap_min_z: f64,
+    link_z: [f64; 6],
+    link_xy: [[f64; 2]; 6],
+    mesh_z: Option<f64>,
+}
+
+const MAX_FLAT_BELOW_DRAG_M: f64 = 0.005;
+const MAX_BELOW_CLEARANCE_DRAG_M: f64 = 0.025;
+const MIN_RECOVERY_LIFT_M: f64 = 0.002;
 
 impl ArmModel {
     pub fn new(urdf: &str) -> Self {
         let robot = urdf_rs::read_from_string(urdf)
             .unwrap_or_else(|e| panic!("URDF parse failed: {e}"));
         let chain = k::Chain::<f64>::from(&robot);
+        let has_b601_meshes = crate::mesh_collision::has_b601_links(&chain);
 
         let mut axes = [V3::zeros(); 6];
         for (idx, name) in ARM_JOINTS.iter().enumerate() {
@@ -102,6 +115,7 @@ impl ArmModel {
             chain,
             axes,
             urdf_bodies,
+            has_b601_meshes,
         }
     }
 
@@ -222,9 +236,15 @@ impl ArmModel {
         tau
     }
 
-    /// Generalized gravity torques from ALL URDF link inertials (matches Pinocchio RNEA).
-    pub fn gravity_urdf(&self, q6: &[f64], gravity_g: f64) -> [f64; 6] {
-        self.set_arm_joints(q6);
+    /// Generalized gravity torques from ALL URDF link inertials (matches Pinocchio RNEA),
+    /// applying work-preserving per-joint direction `s` and torque scale `alpha`:
+    /// `q_model = s * q_motor`, `tau_ff = s * alpha * g_urdf(q_model)`.
+    pub fn gravity_urdf(&self, q6: &[f64], cfg: &Config) -> [f64; 6] {
+        let mut q_model = [0.0; 6];
+        for j in 0..6 {
+            q_model[j] = f64::from(cfg.joint_direction[j]) * q6[j];
+        }
+        self.set_arm_joints(&q_model);
         let mut world_bodies: Vec<(f64, V3, u8)> = Vec::with_capacity(self.urdf_bodies.len());
         for b in &self.urdf_bodies {
             let node = self.chain.find_link(&b.link_name).unwrap();
@@ -244,10 +264,10 @@ impl ArmModel {
                 if mask & bit == 0 {
                     continue;
                 }
-                let force = V3::new(0.0, 0.0, -mass * gravity_g);
+                let force = V3::new(0.0, 0.0, -mass * cfg.gravity);
                 total += z_j.dot(&(com - p_j).cross(&force));
             }
-            tau[j] = -total;
+            tau[j] = f64::from(cfg.joint_direction[j]) * cfg.tau_scale[j] * (-total);
         }
         tau
     }
@@ -274,9 +294,9 @@ impl ArmModel {
     }
 
     /// Evaluate kinematic/collision margins for a single pose `q6`:
-    /// returns `Some((capsule_min_z, mesh_min_z))` if reach cylinder, folded-wrist
-    /// bind, and exact mesh self-collision all pass; `None` if hard-violated.
-    fn pose_floor_margins(&self, q6: &[f64], cfg: &Config) -> Option<(f64, Option<f64>)> {
+    /// returns `Some(PoseMargins)` if reach cylinder, folded-wrist bind, and exact
+    /// mesh self-collision all pass; `None` if hard-violated or mesh evaluation failed.
+    fn pose_floor_margins(&self, q6: &[f64], cfg: &Config) -> Option<PoseMargins> {
         if q6.len() < 6 || !q6[..6].iter().all(|v| v.is_finite()) {
             return None;
         }
@@ -288,6 +308,8 @@ impl ArmModel {
         }
         let points = self.joint_points(q6);
         let mut cap_min_z = f64::INFINITY;
+        let mut link_z = [f64::INFINITY; 6];
+        let mut link_xy = [[0.0; 2]; 6];
         for index in 1..points.len() {
             let start = points[index - 1];
             let end = points[index];
@@ -295,35 +317,69 @@ impl ArmModel {
                 return None;
             }
             let radius = cfg.link_radii[index.min(cfg.link_radii.len() - 1)];
-            for fraction in [0.0, 0.5] {
+            let mut seg_min = f64::INFINITY;
+            for fraction in [0.0, 0.5, 1.0] {
                 let cz = start[2] + (end[2] - start[2]) * fraction;
-                cap_min_z = cap_min_z.min(cz - radius);
+                seg_min = seg_min.min(cz - radius);
             }
+            if !seg_min.is_finite() {
+                return None;
+            }
+            link_z[index - 1] = seg_min;
+            link_xy[index - 1] = [end[0], end[1]];
+            cap_min_z = cap_min_z.min(seg_min);
             if (end[0] * end[0] + end[1] * end[1]).sqrt() > cfg.link_radius_max {
                 return None;
             }
         }
         // Exact parry3d convex-hull self-collision check (reuse already-updated chain).
-        if let Some(gap) = crate::mesh_collision::mesh_self_clearance_current(self) {
-            if gap < -crate::mesh_collision::MESH_SELF_PENETRATION_TOL_M {
-                return None;
+        match crate::mesh_collision::mesh_self_clearance_current(self) {
+            Some(gap) => {
+                if !gap.is_finite() || gap < -crate::mesh_collision::MESH_SELF_PENETRATION_TOL_M {
+                    return None;
+                }
+            }
+            None => {
+                if self.has_b601_meshes {
+                    return None;
+                }
             }
         }
         let mesh_z = crate::mesh_collision::mesh_lowest_z_current(self);
-        Some((cap_min_z, mesh_z))
+        if self.has_b601_meshes {
+            match mesh_z {
+                Some(mz) if mz.is_finite() => {}
+                _ => return None,
+            }
+        } else if let Some(mz) = mesh_z {
+            if !mz.is_finite() {
+                return None;
+            }
+        }
+        Some(PoseMargins {
+            cap_min_z,
+            link_z,
+            link_xy,
+            mesh_z,
+        })
     }
 
     /// Worktop clearance + reach cylinder + folded-wrist bind + mesh self-collision gate
     /// for a single pose `q6`.
     pub fn pose_safe(&self, q6: &[f64], cfg: &Config) -> bool {
-        let Some((cap_z, mesh_z)) = self.pose_floor_margins(q6, cfg) else {
+        let Some(m) = self.pose_floor_margins(q6, cfg) else {
             return false;
         };
-        if cap_z < cfg.clearance {
+        if !m.cap_min_z.is_finite() || m.cap_min_z < cfg.clearance {
             return false;
         }
-        if let Some(mz) = mesh_z {
-            if mz < 0.0 {
+        if self.has_b601_meshes {
+            match m.mesh_z {
+                Some(mz) if mz.is_finite() && mz >= 0.0 => {}
+                _ => return false,
+            }
+        } else if let Some(mz) = m.mesh_z {
+            if !mz.is_finite() || mz < 0.0 {
                 return false;
             }
         }
@@ -359,9 +415,10 @@ impl ArmModel {
     /// Recovery-safe table clearance + mesh self-collision gate on a dense sample series.
     ///
     /// Mirrors RUA's `surface_guard`: descending below the worktop floor is always
-    /// refused, while climbing upward out of a pose that started below the floor is
-    /// permitted (provided the path actually rises and does not drag horizontally
-    /// below clearance).
+    /// refused (per link and overall), while climbing upward out of a pose that
+    /// started below the floor is permitted provided the path does not drag
+    /// horizontally while flat below clearance and either exits clearance or makes
+    /// meaningful upward progress within a tight horizontal-drag budget.
     pub fn samples_safe(&self, samples: &[[f64; 6]], cfg: &Config) -> bool {
         if samples.is_empty() {
             return true;
@@ -370,34 +427,67 @@ impl ArmModel {
             return self.pose_safe(&samples[0], cfg);
         }
         let noise = crate::mesh_collision::DESCENT_NOISE_M;
-        let Some((mut prev_cap, mut prev_mesh)) = self.pose_floor_margins(&samples[0], cfg) else {
+        let Some(mut prev) = self.pose_floor_margins(&samples[0], cfg) else {
             return false;
         };
-        let start_cap = prev_cap;
-        let start_mesh = prev_mesh;
+        let start_cap = prev.cap_min_z;
+        let start_mesh = prev.mesh_z;
+        let mut below_xy_drag = 0.0_f64;
+        let mut flat_below_xy_drag = 0.0_f64;
         for q6 in &samples[1..] {
-            let Some((cur_cap, cur_mesh)) = self.pose_floor_margins(q6, cfg) else {
+            let Some(cur) = self.pose_floor_margins(q6, cfg) else {
                 return false;
             };
-            if cur_cap < cfg.clearance && cur_cap < prev_cap - noise {
+            if cur.cap_min_z < cfg.clearance && cur.cap_min_z < prev.cap_min_z - noise {
                 return false;
             }
-            if let (Some(pm), Some(cm)) = (prev_mesh, cur_mesh) {
+            let mut step_below_xy = 0.0_f64;
+            for k in 0..6 {
+                let low = cur.link_z[k] < cfg.clearance || prev.link_z[k] < cfg.clearance;
+                if cur.link_z[k] < cfg.clearance && cur.link_z[k] < prev.link_z[k] - noise {
+                    return false;
+                }
+                if low {
+                    let dx = cur.link_xy[k][0] - prev.link_xy[k][0];
+                    let dy = cur.link_xy[k][1] - prev.link_xy[k][1];
+                    step_below_xy = step_below_xy.max(dx.hypot(dy));
+                }
+            }
+            let cur_mesh_low = matches!(cur.mesh_z, Some(cm) if cm < 0.0);
+            if let (Some(pm), Some(cm)) = (prev.mesh_z, cur.mesh_z) {
                 if cm < 0.0 && cm < pm - noise {
                     return false;
                 }
             }
-            prev_cap = cur_cap;
-            prev_mesh = cur_mesh;
+            if cur.cap_min_z < cfg.clearance || cur_mesh_low {
+                below_xy_drag += step_below_xy;
+                let flat_cap = cur.cap_min_z < cfg.clearance
+                    && cur.cap_min_z <= prev.cap_min_z + noise;
+                let flat_mesh = matches!((prev.mesh_z, cur.mesh_z), (Some(pm), Some(cm)) if cm < 0.0 && cm <= pm + noise);
+                if flat_cap || flat_mesh {
+                    flat_below_xy_drag += step_below_xy;
+                    if flat_below_xy_drag > MAX_FLAT_BELOW_DRAG_M {
+                        return false;
+                    }
+                }
+            }
+            prev = cur;
         }
-        // If we started below clearance and never climbed at all (e.g. stationary or
-        // purely horizontal drag below the floor), refuse.
-        if prev_cap < cfg.clearance && prev_cap <= start_cap + noise {
-            return false;
-        }
-        if let (Some(sm), Some(em)) = (start_mesh, prev_mesh) {
-            if em < 0.0 && em <= sm + noise {
+        // If we ended still below clearance, require meaningful upward progress
+        // within the horizontal-drag budget (rejects stationary, horizontal drag,
+        // and tiny noise-floor terminal lifts).
+        if prev.cap_min_z < cfg.clearance {
+            if prev.cap_min_z < start_cap + MIN_RECOVERY_LIFT_M
+                || below_xy_drag > MAX_BELOW_CLEARANCE_DRAG_M
+            {
                 return false;
+            }
+        }
+        if let (Some(sm), Some(em)) = (start_mesh, prev.mesh_z) {
+            if em < 0.0 {
+                if em < sm + MIN_RECOVERY_LIFT_M || below_xy_drag > MAX_BELOW_CLEARANCE_DRAG_M {
+                    return false;
+                }
             }
         }
         true

@@ -140,6 +140,8 @@
     border: 1px solid #262c34; background: #1b2027; color: #e8eaed; cursor: pointer; }
   footer button.primary { background: #4ea1ff; border-color: #4ea1ff; color: #04121f; }
   footer button.danger { background: #451218; border-color: #ff6b6b; color: #fca5a5; }
+  #stopAll { position: relative; z-index: 120; background: #7a141c; border-color: #ff6b6b; color: #fff; font-weight: 700; }
+  #stopAll.stop-failed { background: #dc2626; border-color: #fecaca; box-shadow: 0 0 0 3px rgba(239, 68, 68, .55); }
   footer button:disabled { opacity: .45; cursor: default; }
   .clearance-badge { font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 8px;
     border: 1px solid #262c34; background: #1b2027; color: #cbd5e1; }
@@ -486,7 +488,7 @@
   <button id="viaMode" type="button" hidden>Via: off</button>
   <button id="clear" type="button" hidden disabled>Clear</button>
   <span id="clearanceBadge" class="clearance-badge" hidden></span>
-  <button id="stopAll" class="danger" type="button" hidden title="Emergency stop all connected arms">Stop all</button>
+  <button id="stopAll" class="danger" type="button" title="Emergency stop all connected arms (Esc while active)">Stop all</button>
 </footer>
 </div>
 <div id="chatResizer" role="separator" aria-orientation="vertical"
@@ -1321,7 +1323,9 @@ function renderAction() {
   viaModeButton.hidden = !markers;
   clearButton.hidden = !markers;
   if (stopAllButton) {
-    stopAllButton.hidden = !anyPlaying;
+    stopAllButton.hidden = false;
+    stopAllButton.disabled = false;
+    stopAllButton.classList.toggle("active", Boolean(anyPlaying));
   }
   let moveLabel = "Move arm";
   if (isGroup) {
@@ -1443,10 +1447,56 @@ function applySequenceAdvice(advice) {
   return null;
 }
 
+let stopGen = 0;
+
+window.addEventListener("rebot:estop", () => {
+  stopGen += 1;
+});
+
+async function triggerEmergencyStop(reason) {
+  stopGen += 1;
+  if (typeof CHAT !== "undefined" && CHAT.busy && CHAT.abort) {
+    stopAgent({ skipRemoteStop: true });
+  }
+  if (typeof LIB !== "undefined" && LIB.runningAbort) {
+    try { LIB.runningAbort.abort(); } catch (_err) {}
+  }
+  status("sending emergency /stop to all arms…", "bad");
+  try {
+    const resp = await api("/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ arm: "all" }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data.ok === false) {
+      const errMsg = data.error || ("HTTP " + resp.status);
+      if (stopAllButton) stopAllButton.classList.add("stop-failed");
+      const loud = "E-STOP FAILED (" + errMsg + ") — CUT POWER / USE PHYSICAL E-STOP!";
+      status(loud, "bad");
+      if (typeof pushChat === "function") pushChat("error", loud);
+      console.error("E-Stop failed:", reason, resp.status, data);
+      return false;
+    }
+    if (stopAllButton) stopAllButton.classList.remove("stop-failed");
+    status("emergency stop acknowledged (all arms)", "warn");
+    return true;
+  } catch (err) {
+    const errMsg = (err && err.message) || String(err);
+    if (stopAllButton) stopAllButton.classList.add("stop-failed");
+    const loud = "E-STOP FAILED (" + errMsg + ") — CUT POWER / USE PHYSICAL E-STOP!";
+    status(loud, "bad");
+    if (typeof pushChat === "function") pushChat("error", loud);
+    console.error("E-Stop request threw:", reason, err);
+    return false;
+  }
+}
+
 // agent checks its own trajectory before committing to it. Returns a result
 // object rather than only logging, so both the button and the chat can read it.
 async function runSequence(execute, options) {
-  const willExecute = execute !== false;
+  const willExecute = execute === true;
+  const myStopGen = stopGen;
   const reverse = Boolean(options && options.reverse);
   const requestedArm = options && options.arm ? normalizeArmId(options.arm) : "";
   const activeArms = markersOverlay.activeArms || [];
@@ -1501,6 +1551,8 @@ async function runSequence(execute, options) {
     result.plan = plan;
     result.planId = plan.id;
     result.summary = summary;
+    result.canExecute = Boolean(data.execute);
+    result.probe = targets.some((t) => t && Number(t.twist_probe_lift_mm) > 0);
     status(prefix + "planned " + (summary.markers || targets.length)
       + (reverse ? " markers in reverse · " : " markers · ")
       + (summary.waypoints || 0) + " waypoints · "
@@ -1518,6 +1570,14 @@ async function runSequence(execute, options) {
       result.note = "execution is off on the host (REBOT_EXECUTE=0); the trajectory was written to out/";
       return result;
     }
+    if (myStopGen !== stopGen) {
+      status("aborted before /execute: emergency stop was triggered during planning", "bad");
+      result.ok = false;
+      result.executed = false;
+      result.stopped = true;
+      result.error = "aborted by emergency stop during planning";
+      return result;
+    }
     state.busyText = "Moving...";
     renderAction();
     status(prefix + "starting " + plan.id + " on " + armId, "warn");
@@ -1525,7 +1585,7 @@ async function runSequence(execute, options) {
     if (armId && armId !== "b601") execBody.arm = armId;
     if (options && options.gripper_force_profile) execBody.gripper_force_profile = options.gripper_force_profile;
     if (options && Number.isFinite(Number(options.gripper_max_torque))) execBody.gripper_max_torque = Number(options.gripper_max_torque);
-    if (targets.some((t) => t && Number(t.twist_probe_lift_mm) > 0)) execBody.probe = true;
+    if (result.probe) execBody.probe = true;
     const answer = await api("/execute", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1578,7 +1638,8 @@ async function runSequence(execute, options) {
 }
 
 async function runSequenceGroup(execute, options) {
-  const willExecute = execute !== false;
+  const willExecute = execute === true;
+  const myStopGen = stopGen;
   const opts = options || {};
   const syncMode = (opts.sync === "rendezvous" || opts.sync === "simultaneous")
     ? opts.sync : state.syncMode;
@@ -1653,6 +1714,7 @@ async function runSequenceGroup(execute, options) {
     result.summaries = data.summaries || {};
     result.inter_arm = data.inter_arm || null;
     result.rendezvousId = data.rendezvous_id || null;
+    result.canExecute = Boolean(data.execute);
 
     const clrMm = result.inter_arm && Number.isFinite(Number(result.inter_arm.min_clearance_m))
       ? (" · clearance " + (Number(result.inter_arm.min_clearance_m) * 1000).toFixed(1) + " mm")
@@ -1672,6 +1734,14 @@ async function runSequenceGroup(execute, options) {
       result.ok = true;
       result.executed = false;
       result.note = "execution is off on the host (REBOT_EXECUTE=0)";
+      return result;
+    }
+    if (myStopGen !== stopGen) {
+      status("aborted before /execute_group: emergency stop was triggered during planning", "bad");
+      result.ok = false;
+      result.executed = false;
+      result.stopped = true;
+      result.error = "aborted by emergency stop during planning";
       return result;
     }
 
@@ -1720,6 +1790,171 @@ async function runSequenceGroup(execute, options) {
       executed: Boolean(result.executed),
       error: result.error || null,
     });
+    state.busy = false;
+    state.busyAction = "";
+    state.busyText = "";
+    markersOverlay.setEnabled(state.tapMode === "markers");
+    heightControl.setEnabled(true);
+    renderAction();
+  }
+}
+
+async function executeApprovedPlan(planId, options) {
+  const opts = options || {};
+  const myStopGen = Number.isInteger(opts.stopGen) ? opts.stopGen : stopGen;
+  const armId = opts.arm ? normalizeArmId(opts.arm) : "b601";
+  const reverse = Boolean(opts.reverse);
+  const prefix = (reverse ? "undo: " : "") + (state.multiArm ? (armId + ": ") : "");
+  const out = {
+    ok: false,
+    arm: armId,
+    executed: false,
+    plan_id: planId || null,
+    markers: opts.markers || 0,
+    summary: opts.summary || {},
+  };
+  if (!planId) {
+    out.error = "missing approved plan_id";
+    return out;
+  }
+  if (myStopGen !== stopGen) {
+    out.stopped = true;
+    out.error = "aborted before /execute: emergency stop was triggered";
+    status(out.error, "bad");
+    return out;
+  }
+  if (state.busy) {
+    out.error = "the arm is busy";
+    return out;
+  }
+  state.busy = true;
+  state.busyAction = reverse ? "undo" : "move";
+  state.busyText = "Moving...";
+  markersOverlay.setEnabled(false);
+  heightControl.setEnabled(false);
+  renderAction();
+  try {
+    status(prefix + "starting approved plan " + planId + " on " + armId, "warn");
+    const execBody = { id: planId };
+    if (armId && armId !== "b601") execBody.arm = armId;
+    if (opts.gripper_force_profile) execBody.gripper_force_profile = opts.gripper_force_profile;
+    if (Number.isFinite(Number(opts.gripper_max_torque))) execBody.gripper_max_torque = Number(opts.gripper_max_torque);
+    if (opts.probe) execBody.probe = true;
+    const answer = await api("/execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(execBody),
+    });
+    const body = await answer.json().catch(() => ({}));
+    if (!answer.ok || body.ok === false) {
+      throw new Error(body.error || ("execute failed: " + answer.status));
+    }
+    const effect = body.effect || null;
+    if (effect && effect.status === "contradicted") {
+      status((reverse ? "undo finished: " : (armId + " finished: ")) + planId
+        + " · visual check contradicted (" + (effect.reason || "miss") + ")", "warn");
+    } else {
+      status((reverse ? "undo finished: " : (armId + " finished: ")) + planId, "good");
+    }
+    out.ok = true;
+    out.executed = Boolean(body.executed !== false);
+    out.effect = effect;
+    out.grasp_verification = body.grasp_verification || null;
+    if (body.grasp_summary) out.grasp_summary = body.grasp_summary;
+    if (body.probe_result) out.probe_result = body.probe_result;
+    state.lastExecId = planId;
+    const saveBtn = $("#saveSkillFooter");
+    if (saveBtn) saveBtn.hidden = false;
+    return out;
+  } catch (error) {
+    status((reverse ? "undo failed: " : "execute failed: ") + error.message, "bad");
+    out.error = error.message;
+    return out;
+  } finally {
+    state.busy = false;
+    state.busyAction = "";
+    state.busyText = "";
+    markersOverlay.setEnabled(state.tapMode === "markers");
+    heightControl.setEnabled(true);
+    renderAction();
+  }
+}
+
+async function executeApprovedGroup(groupId, options) {
+  const opts = options || {};
+  const myStopGen = Number.isInteger(opts.stopGen) ? opts.stopGen : stopGen;
+  const syncMode = (opts.sync === "rendezvous" || opts.sync === "simultaneous")
+    ? opts.sync : state.syncMode;
+  const startLeadMs = Number.isFinite(Number(opts.start_lead_ms))
+    ? Math.max(0, Math.min(15000, Math.round(Number(opts.start_lead_ms)))) : 350;
+  const out = {
+    ok: false,
+    executed: false,
+    group_id: groupId || null,
+    sync: syncMode,
+    arms: opts.arms || [],
+    counts: opts.counts || {},
+    plans: opts.plans || {},
+    summaries: opts.summaries || {},
+    inter_arm: opts.inter_arm || null,
+  };
+  if (!groupId) {
+    out.error = "missing approved group_id";
+    return out;
+  }
+  if (myStopGen !== stopGen) {
+    out.stopped = true;
+    out.error = "aborted before /execute_group: emergency stop was triggered";
+    status(out.error, "bad");
+    return out;
+  }
+  if (state.busy) {
+    out.error = "an arm sequence is already running";
+    return out;
+  }
+  state.busy = true;
+  state.busyAction = "group";
+  state.busyText = syncMode === "rendezvous" ? "Rendezvous..." : "Moving both...";
+  markersOverlay.setEnabled(false);
+  heightControl.setEnabled(false);
+  renderAction();
+  try {
+    status("executing approved group " + groupId + " (" + syncMode + ")", "warn");
+    const execGroupBody = {
+      group_id: groupId,
+      start_lead_ms: startLeadMs,
+    };
+    if (opts.gripper_force_profile) execGroupBody.gripper_force_profile = opts.gripper_force_profile;
+    if (Number.isFinite(Number(opts.gripper_max_torque))) execGroupBody.gripper_max_torque = Number(opts.gripper_max_torque);
+    const execResp = await api("/execute_group", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(execGroupBody),
+    });
+    const execData = await execResp.json().catch(() => ({}));
+    if (!execResp.ok || execData.ok === false) {
+      out.arm_results = execData.arms || null;
+      out.rendezvous_states = execData.rendezvous_states || null;
+      throw new Error(execData.error || ("group execute failed: " + execResp.status));
+    }
+    out.ok = true;
+    out.executed = Boolean(execData.executed);
+    out.arm_results = execData.arms || null;
+    out.rendezvous_states = execData.rendezvous_states || null;
+    out.start_at_ms = execData.start_at_ms || null;
+    out.effect = execData.effect || null;
+    if (out.arm_results && out.arm_results.b601 && out.arm_results.b601.grasp_summary) {
+      out.grasp_summary = out.arm_results.b601.grasp_summary;
+    }
+    const rvNote = Array.isArray(out.rendezvous_states) && out.rendezvous_states.length
+      ? (" · " + out.rendezvous_states.join("→")) : "";
+    status("group finished: " + groupId + rvNote, "good");
+    return out;
+  } catch (error) {
+    status("group execute failed: " + error.message, "bad");
+    out.error = error.message;
+    return out;
+  } finally {
     state.busy = false;
     state.busyAction = "";
     state.busyText = "";
@@ -2045,6 +2280,7 @@ const CHAT = {
   execMode: "auto",   // "auto" | "confirm" | "dry"
   thinkingEnabled: true,
   busy: false,
+  toolInFlight: false,
   ready: false,       // the host has a model configured
   abort: null,        // the controller behind the stop square
   maxFrames: 6,       // older frames dropped between turns so idle history stays light
@@ -4291,6 +4527,7 @@ async function runTool(name, args) {
   const started = performance.now();
   RebotTrace.trace("tool_call", { name: name, args: args });
   let result;
+  CHAT.toolInFlight = true;
   try {
     const argWarning = checkAllowedArgs(name, args);
     result = argWarning
@@ -4303,6 +4540,8 @@ async function runTool(name, args) {
       ms: Math.round(performance.now() - started),
     });
     throw error;
+  } finally {
+    CHAT.toolInFlight = false;
   }
   RebotTrace.trace("tool_result", {
     name: name, args: args, result: result,
@@ -4311,10 +4550,27 @@ async function runTool(name, args) {
   return result;
 }
 
+function evaluatePolicyFailClosed(name, args) {
+  if (window.RebotChatContext && typeof window.RebotChatContext.evaluateExecutionPolicy === "function") {
+    return window.RebotChatContext.evaluateExecutionPolicy(name, args, CHAT.execMode);
+  }
+  // Fail closed when RebotChatContext is missing: never silently auto-execute physical motion.
+  const wantsExec = Boolean(args && args.execute === true);
+  if (!wantsExec) return { action: "allow", isPhysical: false };
+  if (CHAT.execMode === "dry") return { action: "dry_block", isPhysical: true };
+  return { action: "confirm", isPhysical: true };
+}
+
+function ensureAgentTabVisible() {
+  const tabAgent = $("#tabAgent");
+  const libPanel = $("#libraryPanel");
+  if (tabAgent && libPanel && !libPanel.hidden) {
+    tabAgent.click();
+  }
+}
+
 async function runToolWithPolicy(name, args) {
-  const policy = window.RebotChatContext
-    ? window.RebotChatContext.evaluateExecutionPolicy(name, args, CHAT.execMode)
-    : { action: "allow", isPhysical: false };
+  const policy = evaluatePolicyFailClosed(name, args);
   const execFn = name === "move_arm" ? toolMoveArm
     : (name === "move_group" ? toolMoveGroup : toolRunLibraryItem);
   if (policy.action === "dry_block") {
@@ -4327,6 +4583,7 @@ async function runToolWithPolicy(name, args) {
     });
   }
   if (policy.action === "confirm") {
+    const myStopGen = stopGen;
     if (activePhaseSetter) activePhaseSetter("Dry-run previewing " + name + " for approval…");
     const dryRes = await execFn(Object.assign({}, args, { execute: false }));
     if (!dryRes || dryRes.ok === false || dryRes.adjusted) {
@@ -4353,8 +4610,11 @@ async function runToolWithPolicy(name, args) {
       if (dryRes.group_id) summaryParts.push("group " + dryRes.group_id);
     } else {
       summaryParts.push((args.kind || "item") + " '" + (args.id_or_name || "") + "'");
+      if (dryRes.plan_id) summaryParts.push("plan " + dryRes.plan_id);
+      if (dryRes.group_id) summaryParts.push("group " + dryRes.group_id);
       if (dryRes.note) summaryParts.push(String(dryRes.note));
     }
+    ensureAgentTabVisible();
     if (activePhaseSetter) activePhaseSetter("Awaiting operator approval for " + name + "…");
     const decision = await requestOperatorApproval(
       name,
@@ -4373,7 +4633,70 @@ async function runToolWithPolicy(name, args) {
           : "Operator declined physical execution",
       };
     }
+    if (myStopGen !== stopGen) {
+      return {
+        ok: false,
+        executed: false,
+        stopped: true,
+        error: "aborted before execution: emergency stop was triggered",
+      };
+    }
     if (activePhaseSetter) activePhaseSetter("Approved — executing " + name + "…");
+    // Execute the exact approved plan_id / group_id from dryRes instead of re-planning from scratch.
+    if (name === "move_arm") {
+      if (!dryRes.plan_id) {
+        return { ok: false, executed: false, error: "approved dry-run did not return a plan_id" };
+      }
+      const probeActive = (markersOverlay.targets || []).some((t) => t && Number(t.twist_probe_lift_mm) > 0);
+      return executeApprovedPlan(dryRes.plan_id, {
+        arm: dryRes.arm || (args && args.arm) || "b601",
+        markers: dryRes.markers,
+        summary: dryRes.summary,
+        gripper_force_profile: args && args.gripper_force_profile,
+        gripper_max_torque: args && args.gripper_max_torque,
+        probe: probeActive,
+        stopGen: myStopGen,
+      });
+    }
+    if (name === "move_group") {
+      if (!dryRes.group_id) {
+        return { ok: false, executed: false, error: "approved dry-run did not return a group_id" };
+      }
+      return executeApprovedGroup(dryRes.group_id, {
+        sync: dryRes.sync || (args && args.sync) || state.syncMode,
+        arms: dryRes.arms,
+        counts: dryRes.counts,
+        plans: dryRes.plans,
+        summaries: dryRes.summaries,
+        inter_arm: dryRes.inter_arm,
+        start_lead_ms: args && args.start_lead_ms,
+        gripper_force_profile: args && args.gripper_force_profile,
+        gripper_max_torque: args && args.gripper_max_torque,
+        stopGen: myStopGen,
+      });
+    }
+    if (name === "run_library_item") {
+      if (dryRes.plan_id) {
+        const res = await executeApprovedPlan(dryRes.plan_id, {
+          arm: dryRes.arm_id || "b601",
+          stopGen: myStopGen,
+        });
+        await fetchLibrary();
+        return res;
+      }
+      if (dryRes.group_id) {
+        const res = await executeApprovedGroup(dryRes.group_id, {
+          sync: dryRes.mode || state.syncMode,
+          arms: dryRes.arms,
+          plans: dryRes.plans,
+          summaries: dryRes.summaries,
+          inter_arm: dryRes.inter_arm,
+          stopGen: myStopGen,
+        });
+        await fetchLibrary();
+        return res;
+      }
+    }
   }
   return execFn(args);
 }
@@ -4547,14 +4870,19 @@ function isAbort(error) {
     || /abort/i.test(String(error.message || "")));
 }
 
-// The stop square: cut the request the model is answering, and let the loop
-// notice on its next step. A tool call already in flight finishes; nothing
-// queued behind it starts.
-function stopAgent() {
-  if (!CHAT.busy || !CHAT.abort) return;
-  RebotTrace.trace("abort", {});
-  CHAT.abort.abort();
-  pushChat("meta", "stopping the agent…");
+// The stop square: cut the request the model is answering, and when motion or a
+// tool call is in flight also send POST /stop {arm: "all"} immediately.
+function stopAgent(opts) {
+  const skipRemote = Boolean(opts && opts.skipRemoteStop);
+  if (CHAT.busy && CHAT.abort) {
+    RebotTrace.trace("abort", {});
+    CHAT.abort.abort();
+    pushChat("meta", "stopping the agent…");
+  }
+  const anyPlaying = state.busy || Object.values(state.arms || {}).some((a) => a && a.playing);
+  if (!skipRemote && (state.busy || anyPlaying || CHAT.toolInFlight)) {
+    triggerEmergencyStop("agent_stop");
+  }
 }
 
 function retryPlanFor(reason) {
@@ -5075,13 +5403,13 @@ async function runSlashCommand(cmd) {
       await retryLastTurn();
       return true;
     case "stop":
-      if (CHAT.busy) stopAgent();
-      await api("/stop", { method: "POST" }).catch(() => {});
+      await triggerEmergencyStop("slash_stop");
       return true;
     case "mode":
       CHAT.execMode = cmd.mode;
       saveHarnessPrefs();
       renderHarnessControls();
+      renderAction();
       pushChat("meta", "execution mode set to: " + cmd.mode);
       return true;
     case "think":
@@ -5193,6 +5521,7 @@ if (execModeSelect) {
     CHAT.execMode = execModeSelect.value;
     saveHarnessPrefs();
     renderHarnessControls();
+    renderAction();
     pushChat("meta", "execution mode: " + CHAT.execMode);
   });
 }
@@ -5727,17 +6056,80 @@ if (connect2InlineButton) {
 if (fitCam1Button) fitCam1Button.addEventListener("click", () => fitCamRig("cam1"));
 fitCam2Button.addEventListener("click", () => fitCamRig("cam2"));
 initSidebarResizer();
-moveButton.addEventListener("click", () => {
+async function runManualMoveWithPolicy(options) {
+  const opts = options || {};
+  const reverse = Boolean(opts.reverse);
   const activeArms = markersOverlay.activeArms || [];
-  if (activeArms.length >= 2) {
-    runSequenceGroup(true, { sync: state.syncMode });
-  } else {
-    runSequence(true, activeArms.length === 1 ? { arm: activeArms[0] } : undefined);
+  const isGroup = !reverse && activeArms.length >= 2;
+  const singleArm = activeArms.length === 1 ? activeArms[0] : undefined;
+  const label = isGroup ? "move_group" : (reverse ? "undo" : "move_arm");
+  const mode = CHAT.execMode;
+  if (mode === "dry") {
+    if (isGroup) {
+      await runSequenceGroup(false, { sync: state.syncMode });
+    } else {
+      await runSequence(false, Object.assign({ reverse: reverse }, singleArm ? { arm: singleArm } : {}));
+    }
+    status("dry-run lock active: planned only; nothing moved", "warn");
+    return;
   }
+  if (mode === "confirm") {
+    const myStopGen = stopGen;
+    const dryRes = isGroup
+      ? await runSequenceGroup(false, { sync: state.syncMode })
+      : await runSequence(false, Object.assign({ reverse: reverse }, singleArm ? { arm: singleArm } : {}));
+    if (!dryRes || !dryRes.ok || dryRes.adjusted) return;
+    if (!dryRes.canExecute) {
+      status("execution is off on the host; planned only", "warn");
+      return;
+    }
+    const summaryText = isGroup
+      ? ("Dry-run OK: " + (dryRes.arms || []).join(" + ") + " · sync=" + (dryRes.sync || state.syncMode) + " · group " + (dryRes.groupId || ""))
+      : ("Dry-run OK: " + (dryRes.arm || "b601") + " · " + (dryRes.markers || 0) + " marker(s) · plan " + (dryRes.planId || ""));
+    ensureAgentTabVisible();
+    const decision = await requestOperatorApproval(label, { execute: true, reverse: reverse }, summaryText, null);
+    if (!decision.approved) {
+      status("move declined by operator", "warn");
+      return;
+    }
+    if (myStopGen !== stopGen) {
+      status("aborted before launch: emergency stop was triggered", "bad");
+      return;
+    }
+    if (isGroup) {
+      await executeApprovedGroup(dryRes.groupId, {
+        sync: dryRes.sync,
+        arms: dryRes.arms,
+        counts: dryRes.counts,
+        plans: dryRes.plans,
+        summaries: dryRes.summaries,
+        inter_arm: dryRes.inter_arm,
+        stopGen: myStopGen,
+      });
+    } else {
+      await executeApprovedPlan(dryRes.planId, {
+        arm: dryRes.arm,
+        reverse: reverse,
+        markers: dryRes.markers,
+        summary: dryRes.summary,
+        probe: dryRes.probe,
+        stopGen: myStopGen,
+      });
+    }
+    return;
+  }
+  if (isGroup) {
+    await runSequenceGroup(true, { sync: state.syncMode });
+  } else {
+    await runSequence(true, Object.assign({ reverse: reverse }, singleArm ? { arm: singleArm } : {}));
+  }
+}
+
+moveButton.addEventListener("click", () => {
+  runManualMoveWithPolicy({ reverse: false });
 });
 undoButton.addEventListener("click", () => {
-  const activeArms = markersOverlay.activeArms || [];
-  runSequence(true, Object.assign({ reverse: true }, activeArms.length === 1 ? { arm: activeArms[0] } : {}));
+  runManualMoveWithPolicy({ reverse: true });
 });
 if (armSeg) {
   armSeg.addEventListener("click", (e) => {
@@ -5759,22 +6151,23 @@ if (syncModeButton) {
   });
 }
 if (stopAllButton) {
-  stopAllButton.addEventListener("click", async () => {
-    status("sending emergency /stop to all arms…", "bad");
-    try {
-      const resp = await api("/stop", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ arm: "all" }),
-      });
-      const data = await resp.json().catch(() => ({}));
-      status(resp.ok && data.ok !== false ? "emergency stop acknowledged" : ("stop error: " + (data.error || resp.status)),
-        resp.ok && data.ok !== false ? "warn" : "bad");
-    } catch (err) {
-      status("stop request failed: " + err.message, "bad");
-    }
+  stopAllButton.addEventListener("click", () => {
+    triggerEmergencyStop("stop_all_button");
   });
 }
+window.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Escape") return;
+  const anyArmPlaying = Object.values(state.arms || {}).some((a) => a && a.playing);
+  const activeRun = Boolean(
+    state.busy || anyArmPlaying || CHAT.busy || CHAT.toolInFlight
+    || (typeof LIB !== "undefined" && LIB.runningAbort)
+  );
+  if (activeRun) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    triggerEmergencyStop("escape_hotkey");
+  }
+}, true);
 layoutSeg.addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-layout]");
   if (!btn) return;
@@ -6517,7 +6910,7 @@ function renderLibrary() {
         bRun.type = "button";
         bRun.className = "primary";
         bRun.textContent = "Run";
-        bRun.addEventListener("click", () => replaySkill(sk, true).catch(() => {}));
+        bRun.addEventListener("click", () => runLibraryWithPolicy("skill", sk).catch(() => {}));
         const bAdd = document.createElement("button");
         bAdd.type = "button";
         bAdd.textContent = "+ Task";
@@ -6581,7 +6974,7 @@ function renderLibrary() {
         bRun.type = "button";
         bRun.className = "primary";
         bRun.textContent = "Run task";
-        bRun.addEventListener("click", () => runSavedTask(tk, true).catch(() => {}));
+        bRun.addEventListener("click", () => runLibraryWithPolicy("task", tk).catch(() => {}));
         const bDel = document.createElement("button");
         bDel.type = "button";
         bDel.className = "danger";
@@ -6597,6 +6990,66 @@ function renderLibrary() {
       }
     }
   }
+}
+
+async function runLibraryWithPolicy(kind, item) {
+  const mode = CHAT.execMode;
+  const label = kind === "skill" ? ("skill '" + item.name + "'") : ("task '" + item.name + "'");
+  if (mode === "dry") {
+    const res = kind === "skill"
+      ? await replaySkill(item, false)
+      : await runSavedTask(item, false);
+    setLibRunStatus("Dry-run lock active: previewed " + label + " only", "", false);
+    status("dry-run lock blocked physical execution of " + label, "warn");
+    return res;
+  }
+  if (mode === "confirm") {
+    const myStopGen = stopGen;
+    const dryRes = kind === "skill"
+      ? await replaySkill(item, false)
+      : await runSavedTask(item, false);
+    if (!dryRes || dryRes.ok === false) return dryRes;
+    const summaryBits = [label];
+    if (dryRes.plan_id) summaryBits.push("plan " + dryRes.plan_id);
+    if (dryRes.group_id) summaryBits.push("group " + dryRes.group_id);
+    ensureAgentTabVisible();
+    const decision = await requestOperatorApproval(
+      "run_library_item",
+      { kind: kind, id_or_name: item.name, execute: true },
+      "Dry-run OK: " + summaryBits.join(" · "),
+      null
+    );
+    if (!decision.approved) {
+      setLibRunStatus("Declined " + label, "bad", false);
+      return { ok: false, executed: false, rejected_by_operator: true };
+    }
+    if (myStopGen !== stopGen) {
+      setLibRunStatus("Aborted " + label + " (E-Stop)", "bad", false);
+      return { ok: false, executed: false, stopped: true };
+    }
+    if (dryRes.plan_id) {
+      const execRes = await executeApprovedPlan(dryRes.plan_id, {
+        arm: dryRes.arm_id || item.arm_id || "b601",
+        stopGen: myStopGen,
+      });
+      await fetchLibrary();
+      return execRes;
+    }
+    if (dryRes.group_id) {
+      const execRes = await executeApprovedGroup(dryRes.group_id, {
+        sync: dryRes.mode || item.mode || state.syncMode,
+        arms: dryRes.arms,
+        plans: dryRes.plans,
+        summaries: dryRes.summaries,
+        inter_arm: dryRes.inter_arm,
+        stopGen: myStopGen,
+      });
+      await fetchLibrary();
+      return execRes;
+    }
+    return kind === "skill" ? replaySkill(item, true) : runSavedTask(item, true);
+  }
+  return kind === "skill" ? replaySkill(item, true) : runSavedTask(item, true);
 }
 
 function initLibraryUI() {
@@ -6624,9 +7077,8 @@ function initLibraryUI() {
   if ($("#taskStopOnErr")) $("#taskStopOnErr").addEventListener("change", saveLibraryDraft);
   if ($("#libRefreshBtn")) $("#libRefreshBtn").addEventListener("click", () => fetchLibrary());
   if ($("#libStopBtn")) {
-    $("#libStopBtn").addEventListener("click", async () => {
-      if (LIB.runningAbort) LIB.runningAbort.abort();
-      await api("/stop", { method: "POST" }).catch(() => {});
+    $("#libStopBtn").addEventListener("click", () => {
+      triggerEmergencyStop("lib_stop_btn");
     });
   }
   if ($("#taskPreviewBtn")) $("#taskPreviewBtn").addEventListener("click", () => previewSteps(LIB.draftSteps));

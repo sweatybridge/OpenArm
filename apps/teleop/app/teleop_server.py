@@ -268,11 +268,20 @@ async def handle_teleop_stop(request: web.Request) -> web.Response:
     except PermissionError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=403)
 
-    if result.get("stopped"):
-        _broadcast_control_status(
-            request.app,
-            reason="emergency_stop" if is_estop else "stopped",
-        )
+    edge_failed = (result.get("edge_ok") is False) or bool(result.get("edge_errors"))
+    if result.get("stopped") or (is_estop and edge_failed):
+        if edge_failed:
+            detail = str(result.get("edge_error") or result.get("edge_errors") or "edge stop failed")
+            _broadcast_control_status(
+                request.app,
+                reason="emergency_stop_failed" if is_estop else "stop_failed",
+                detail=detail,
+            )
+        else:
+            _broadcast_control_status(
+                request.app,
+                reason="emergency_stop" if is_estop else "stopped",
+            )
     return web.json_response(result)
 
 
@@ -348,11 +357,20 @@ async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
             owner_peer_id=None if is_estop else pid,
             emergency=is_estop,
         )
-        if res.get("stopped"):
-            _broadcast_control_status(
-                request.app,
-                reason="emergency_stop" if is_estop else "stopped",
-            )
+        edge_failed = (res.get("edge_ok") is False) or bool(res.get("edge_errors"))
+        if res.get("stopped") or (is_estop and edge_failed):
+            if edge_failed:
+                detail = str(res.get("edge_error") or res.get("edge_errors") or "edge stop failed")
+                _broadcast_control_status(
+                    request.app,
+                    reason="emergency_stop_failed" if is_estop else "stop_failed",
+                    detail=detail,
+                )
+            else:
+                _broadcast_control_status(
+                    request.app,
+                    reason="emergency_stop" if is_estop else "stopped",
+                )
 
     async def _on_peer_close(pid: str) -> None:
         peers.pop(pid, None)

@@ -12,6 +12,7 @@ import mimetypes
 import re
 import socket
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -1037,3 +1038,59 @@ def _remember_execution(app, exec_id: str, *, ok: bool, executed: bool,
     }
     while len(cache) > 64:
         cache.pop(next(iter(cache)))
+
+
+_CAPTURE_STOP_LOCK = threading.Lock()
+
+
+def get_stop_epoch(app) -> int:
+    """Return the monotonic E-Stop epoch counter on `app` (incremented on every /stop, never cleared)."""
+    with _CAPTURE_STOP_LOCK:
+        return int(app.get("stop_epoch", 0))
+
+
+def bump_stop_epoch(app) -> int:
+    """Atomically increment `app['stop_epoch']`, set legacy `task_stop_event`, and wake per-run waiters."""
+    with _CAPTURE_STOP_LOCK:
+        nxt = int(app.get("stop_epoch", 0)) + 1
+        app["stop_epoch"] = nxt
+        waiters = list(app.get("stop_waiters") or ())
+    stop_ev = app.get("task_stop_event")
+    if stop_ev is not None:
+        try:
+            stop_ev.set()
+        except Exception:  # noqa: BLE001
+            pass
+    for ev in waiters:
+        try:
+            ev.set()
+        except Exception:  # noqa: BLE001
+            pass
+    return nxt
+
+
+def register_stop_waiter(app, ev) -> None:
+    with _CAPTURE_STOP_LOCK:
+        waiters = app.get("stop_waiters")
+        if waiters is None:
+            waiters = set()
+            app["stop_waiters"] = waiters
+        waiters.add(ev)
+
+
+def unregister_stop_waiter(app, ev) -> None:
+    with _CAPTURE_STOP_LOCK:
+        waiters = app.get("stop_waiters")
+        if waiters is not None:
+            waiters.discard(ev)
+
+
+def parse_strict_bool(body, key: str, default: bool = False) -> bool:
+    """Strictly parse an optional JSON boolean (reject strings/ints with HTTP 400)."""
+    if not isinstance(body, dict) or key not in body or body[key] is None:
+        return default
+    val = body[key]
+    if not isinstance(val, bool):
+        raise web.HTTPBadRequest(text="'%s' must be a boolean (true or false)" % key)
+    return val is True
+

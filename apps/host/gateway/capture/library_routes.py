@@ -23,10 +23,24 @@ from .common import (
     _remember_execution,
     _remember_plan,
     _remember_plan_group,
+    get_stop_epoch,
+    parse_strict_bool,
     planner_call,
+    register_stop_waiter,
     safe_media_response_meta,
+    unregister_stop_waiter,
 )
 from .planning import _prepare_arm_sequence_body
+
+
+def _skill_rig_mismatch(skill: dict) -> bool:
+    """Return True if a rig-pinned skill does not match the active rig (or no rig is active)."""
+    spec = skill.get("spec") if isinstance(skill, dict) else None
+    prov = (spec.get("provenance") if isinstance(spec, dict) else None) or {}
+    saved_fp = prov.get("rig_fingerprint")
+    if not saved_fp:
+        return False
+    return skill.get("rig_match") is False
 
 
 def _load_execution_source(app, exec_id: str) -> dict | None:
@@ -123,9 +137,11 @@ async def _replay_sequence_spec(
     execute: bool,
     sid: str = "",
     arm_id: str = "b601",
+    stop_epoch: int | None = None,
 ) -> tuple[int, dict]:
     """Re-plan a world-frame target spec via `/plan` and optionally execute it."""
-    arm_id = str(arm_id or "b601").strip() or "b601"
+    expected_epoch = get_stop_epoch(app) if stop_epoch is None else int(stop_epoch)
+    arm_id = str(arm_id or "b601").strip().lower() or "b601"
     body = {"targets": targets, "options": dict(options or {}), "arm": arm_id}
     prepared, err_422 = _prepare_arm_sequence_body(app, body, arm_id=arm_id, frame="world")
     if err_422 is not None:
@@ -162,6 +178,16 @@ async def _replay_sequence_spec(
             "ok": False, "stage": "execute", "plan_id": plan_id, "executed": False,
             "error": "execution is disabled on this host (REBOT_EXECUTE=1 to allow it)",
         }
+    if get_stop_epoch(app) != expected_epoch:
+        return 409, {
+            "ok": False,
+            "stage": "execute",
+            "arm": arm_id,
+            "plan_id": plan_id,
+            "executed": False,
+            "stopped": True,
+            "error": "aborted replay: emergency /stop was triggered before launch",
+        }
 
     workflow_url = app.get("workflow_url")
     store = app.get("pg_store")
@@ -170,14 +196,20 @@ async def _replay_sequence_spec(
         or body.get("gripper_max_torque") is not None
         or bool(body.get("probe"))
     )
-    if store is not None and workflow_url and CAPTURE_ID.match(plan_id) and not has_custom_grip:
+    if (
+        arm_id == "b601"
+        and store is not None
+        and workflow_url
+        and CAPTURE_ID.match(plan_id)
+        and not has_custom_grip
+    ):
         pg_bridge.ensure_substrate_path()
         import execute_workflow
         episode = "exec-" + plan_id
         play_timeout_s = int(float(os.environ.get("REBOT_PLAY_TIMEOUT", "900")))
         receipt = await asyncio.to_thread(
             execute_workflow.start_execute_workflow,
-            store, plan_id, plan_id, app.get("arm_id", "b601"), episode,
+            store, plan_id, plan_id, arm_id, episode,
             workflow_url, app.get("pg_workspace", "default"),
             timeout_s=60, play_timeout_s=play_timeout_s,
             poll_s=2, await_s=max(600, play_timeout_s + 120),
@@ -199,7 +231,10 @@ async def _replay_sequence_spec(
             "error": None if executed_ok else (out.get("error") or "execution failed"),
         }
 
-    e_status, e_payload = await _hook("planner_call", planner_call)(app, "/execute", {"id": plan_id}, timeout=360, sid=sid)
+    exec_req = {"id": plan_id}
+    if arm_id != "b601":
+        exec_req["arm"] = arm_id
+    e_status, e_payload = await _hook("planner_call", planner_call)(app, "/execute", exec_req, timeout=360, sid=sid)
     executed_ok = bool(e_status == 200 and e_payload.get("ok") and e_payload.get("executed"))
     effect = e_payload.get("effect") or oracle_vision.summarize_effect(None)
     _remember_execution(app, plan_id, ok=executed_ok, executed=executed_ok, effect=effect)
@@ -222,8 +257,10 @@ async def _replay_group_spec(
     min_clearance_m: float = 0.015,
     execute: bool,
     sid: str = "",
+    stop_epoch: int | None = None,
 ) -> tuple[int, dict]:
     """Re-plan a multi-arm group spec via `/plan_group` and optionally execute it."""
+    expected_epoch = get_stop_epoch(app) if stop_epoch is None else int(stop_epoch)
     planner_arms = {}
     prepared_by_arm = {}
     for arm_id, arm_spec in arms_spec.items():
@@ -278,6 +315,15 @@ async def _replay_group_spec(
             "group_id": group_id,
             "executed": False,
             "error": "execution is disabled on this host (REBOT_EXECUTE=1 to allow it)",
+        }
+    if get_stop_epoch(app) != expected_epoch:
+        return 409, {
+            "ok": False,
+            "stage": "execute_group",
+            "group_id": group_id,
+            "executed": False,
+            "stopped": True,
+            "error": "aborted group replay: emergency /stop was triggered before launch",
         }
 
     e_status, e_payload = await _hook("planner_call", planner_call)(
@@ -462,13 +508,15 @@ async def handle_library_skill_thumb(request: web.Request) -> web.Response:
 
 async def handle_library_skill_replay(request: web.Request) -> web.Response:
     app = request.app
+    start_epoch = get_stop_epoch(app)
     try:
         body = await request.json()
     except json.JSONDecodeError:
         body = {}
     if not isinstance(body, dict):
         raise web.HTTPBadRequest(text="body must be a JSON object")
-    execute = bool(body.get("execute", False))
+    execute = parse_strict_bool(body, "execute", default=False)
+    allow_rig_mismatch = parse_strict_bool(body, "allow_rig_mismatch", default=False)
     override = body.get("override_options") if isinstance(body.get("override_options"), dict) else {}
     sid = request.headers.get("X-Rebot-Session", "")
     fp = _current_rig_fingerprint(app)
@@ -482,14 +530,36 @@ async def handle_library_skill_replay(request: web.Request) -> web.Response:
     except library_mod.LibraryError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
+    if execute and _skill_rig_mismatch(skill) and not allow_rig_mismatch:
+        return web.json_response(
+            {
+                "ok": False,
+                "executed": False,
+                "skill_id": skill["skill_id"],
+                "skill_name": skill["name"],
+                "rig_match": False,
+                "error": (
+                    "refusing live execution: skill %r was saved under a different rig calibration "
+                    "(pass allow_rig_mismatch=true to override)" % skill["name"]
+                ),
+            },
+            status=409,
+        )
+
     spec = skill.get("spec") or {}
     opts = dict(spec.get("options") or {})
     opts.update(override)
     skill_arm = str(skill.get("arm_id") or (spec.get("provenance") or {}).get("arm_id") or "b601")
     status, res = await _replay_sequence_spec(
-        app, list(spec.get("targets") or []), opts, execute=execute, sid=sid, arm_id=skill_arm
+        app,
+        list(spec.get("targets") or []),
+        opts,
+        execute=execute,
+        sid=sid,
+        arm_id=skill_arm,
+        stop_epoch=start_epoch,
     )
-    if execute:
+    if execute and not res.get("stopped"):
         eff = res.get("effect") or {}
         run_ok = bool(res.get("ok") and res.get("executed")
                       and not res.get("grasp_missed")
@@ -574,6 +644,7 @@ async def handle_library_task_delete(request: web.Request) -> web.Response:
 async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
     """Execute or dry-run a composed task in either `sequential` or `chained` mode."""
     app = request.app
+    start_epoch = get_stop_epoch(app)
     try:
         body = await request.json()
     except json.JSONDecodeError:
@@ -581,7 +652,8 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
     if not isinstance(body, dict):
         raise web.HTTPBadRequest(text="body must be a JSON object")
 
-    execute = bool(body.get("execute", False))
+    execute = parse_strict_bool(body, "execute", default=False)
+    allow_rig_mismatch = parse_strict_bool(body, "allow_rig_mismatch", default=False)
     stream = bool(body.get("stream", False))
     sid = request.headers.get("X-Rebot-Session", "")
     fp = _current_rig_fingerprint(app)
@@ -602,8 +674,28 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
     except library_mod.LibraryError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
-    stop_ev = app["task_stop_event"]
-    stop_ev.clear()
+    if execute and not allow_rig_mismatch:
+        mismatched = [
+            str(sk.get("name") or sk.get("skill_id"))
+            for sk in skills_map.values()
+            if _skill_rig_mismatch(sk)
+        ]
+        if mismatched:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "executed": False,
+                    "task_id": task["task_id"],
+                    "task_name": task["name"],
+                    "rig_match": False,
+                    "mismatched_skills": mismatched,
+                    "error": (
+                        "refusing live execution: skill(s) %s were saved under a different rig calibration "
+                        "(pass allow_rig_mismatch=true to override)" % ", ".join(mismatched)
+                    ),
+                },
+                status=409,
+            )
 
     # Multi-arm group mode (`simultaneous` or `rendezvous`): group step skills by arm_id
     # and run through `/plan_group` + `/execute_group` with parry3d inter-arm checking.
@@ -619,9 +711,10 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
             min_clearance_m=float(body.get("min_clearance_m", 0.015)),
             execute=execute,
             sid=sid,
+            stop_epoch=start_epoch,
         )
         overall_ok = bool(res.get("ok"))
-        if execute:
+        if execute and not res.get("stopped"):
             overall_ok = bool(overall_ok and res.get("executed"))
             await asyncio.to_thread(app["library"].record_task_run, task["task_id"], ok=overall_ok)
         payload = {
@@ -630,6 +723,7 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
             "task_name": task["name"],
             "mode": task["mode"],
             "executed": bool(res.get("executed")),
+            "stopped": bool(res.get("stopped")),
             "group_id": res.get("group_id"),
             "plans": res.get("plans"),
             "summaries": res.get("summaries"),
@@ -647,11 +741,18 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
             fused = library_mod.fuse_task_skills(skills_map, task["steps"])
         except (library_mod.LibraryError, library_mod.LibraryNotFound) as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=422)
+        fused_arm = str(fused.get("arm_id") or "b601").strip().lower() or "b601"
         status, res = await _replay_sequence_spec(
-            app, fused["targets"], fused["options"], execute=execute, sid=sid
+            app,
+            fused["targets"],
+            fused["options"],
+            execute=execute,
+            sid=sid,
+            arm_id=fused_arm,
+            stop_epoch=start_epoch,
         )
         overall_ok = bool(res.get("ok"))
-        if execute:
+        if execute and not res.get("stopped"):
             eff = res.get("effect") or {}
             overall_ok = bool(overall_ok and res.get("executed")
                               and not res.get("grasp_missed")
@@ -662,7 +763,9 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
             "task_id": task["task_id"],
             "task_name": task["name"],
             "mode": "chained",
+            "arm_id": fused_arm,
             "executed": bool(res.get("executed")),
+            "stopped": bool(res.get("stopped")),
             "plan": res.get("plan"),
             "plan_id": res.get("plan_id"),
             "effect": res.get("effect"),
@@ -692,96 +795,117 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
         if sse_resp is not None:
             await sse_resp.write(_sse(ev_name, data))
 
+    run_stop_ev = asyncio.Event()
+    register_stop_waiter(app, run_stop_ev)
+
+    def _is_stopped() -> bool:
+        return get_stop_epoch(app) != start_epoch or run_stop_ev.is_set()
+
     step_results: list[dict] = []
     overall_ok = True
     any_executed = False
     stopped = False
     total = len(expanded)
 
-    for run_idx, (s_idx, r_idx, rep, step) in enumerate(expanded, start=1):
-        if stop_ev.is_set():
-            stopped = True
-            overall_ok = False
-            await emit("stopped", {"at_step": run_idx, "total": total})
-            break
-        skill = skills_map[str(step["skill_id"])]
-        spec = skill.get("spec") or {}
-        skill_arm = str(skill.get("arm_id") or (spec.get("provenance") or {}).get("arm_id") or "b601")
-        opts = dict(spec.get("options") or {})
-        if isinstance(step.get("override_options"), dict):
-            opts.update(step["override_options"])
-        label = step.get("label") or skill["name"]
-        if rep > 1:
-            label = f"{label} ({r_idx}/{rep})"
-        await emit("step_start", {
-            "index": run_idx, "total": total, "skill_id": skill["skill_id"],
-            "arm_id": skill_arm, "label": label, "execute": execute,
-        })
-
-        on_fail = str(step.get("on_fail") or ("stop" if task.get("stop_on_error", True) else "skip"))
-        attempts = 2 if on_fail == "retry_once" else 1
-        last_status = 500
-        last_res: dict = {}
-        step_ok = False
-        for _attempt in range(attempts):
-            if stop_ev.is_set():
-                stopped = True
-                break
-            last_status, last_res = await _replay_sequence_spec(
-                app, list(spec.get("targets") or []), opts, execute=execute, sid=sid, arm_id=skill_arm
-            )
-            eff = last_res.get("effect") or {}
-            step_ok = bool(
-                last_status == 200 and last_res.get("ok")
-                and (not execute or (
-                    last_res.get("executed")
-                    and not last_res.get("grasp_missed")
-                    and eff.get("status") != "contradicted"
-                ))
-            )
-            if last_res.get("executed"):
-                any_executed = True
-            if step_ok:
-                break
-
-        if execute:
-            await asyncio.to_thread(app["library"].record_skill_run, skill["skill_id"], ok=step_ok)
-
-        entry = {
-            "index": run_idx,
-            "total": total,
-            "skill_id": skill["skill_id"],
-            "label": label,
-            "ok": step_ok,
-            "executed": bool(last_res.get("executed")),
-            "plan_id": last_res.get("plan_id"),
-            "effect": last_res.get("effect"),
-            "error": last_res.get("error"),
-        }
-        step_results.append(entry)
-        await emit("step_done", entry)
-
-        if stopped:
-            overall_ok = False
-            break
-        if not step_ok:
-            if on_fail == "skip":
-                continue
-            overall_ok = False
-            if task.get("stop_on_error", True) or on_fail == "stop":
-                break
-
-        delay_s = float(step.get("delay_s") or 0.0)
-        if delay_s > 0.0 and run_idx < total and not stop_ev.is_set():
-            try:
-                await asyncio.wait_for(stop_ev.wait(), timeout=delay_s)
+    try:
+        for run_idx, (s_idx, r_idx, rep, step) in enumerate(expanded, start=1):
+            if _is_stopped():
                 stopped = True
                 overall_ok = False
+                await emit("stopped", {"at_step": run_idx, "total": total})
                 break
-            except asyncio.TimeoutError:
-                pass
+            skill = skills_map[str(step["skill_id"])]
+            spec = skill.get("spec") or {}
+            skill_arm = str(skill.get("arm_id") or (spec.get("provenance") or {}).get("arm_id") or "b601")
+            opts = dict(spec.get("options") or {})
+            if isinstance(step.get("override_options"), dict):
+                opts.update(step["override_options"])
+            label = step.get("label") or skill["name"]
+            if rep > 1:
+                label = f"{label} ({r_idx}/{rep})"
+            await emit("step_start", {
+                "index": run_idx, "total": total, "skill_id": skill["skill_id"],
+                "arm_id": skill_arm, "label": label, "execute": execute,
+            })
 
-    if execute:
+            on_fail = str(step.get("on_fail") or ("stop" if task.get("stop_on_error", True) else "skip"))
+            attempts = 2 if on_fail == "retry_once" else 1
+            last_status = 500
+            last_res: dict = {}
+            step_ok = False
+            for _attempt in range(attempts):
+                if _is_stopped():
+                    stopped = True
+                    break
+                last_status, last_res = await _replay_sequence_spec(
+                    app,
+                    list(spec.get("targets") or []),
+                    opts,
+                    execute=execute,
+                    sid=sid,
+                    arm_id=skill_arm,
+                    stop_epoch=start_epoch,
+                )
+                if (last_status == 409 and last_res.get("stopped")) or _is_stopped():
+                    stopped = True
+                eff = last_res.get("effect") or {}
+                step_ok = bool(
+                    not stopped
+                    and last_status == 200 and last_res.get("ok")
+                    and (not execute or (
+                        last_res.get("executed")
+                        and not last_res.get("grasp_missed")
+                        and eff.get("status") != "contradicted"
+                    ))
+                )
+                if last_res.get("executed"):
+                    any_executed = True
+                if step_ok or stopped:
+                    break
+
+            if execute and not stopped:
+                await asyncio.to_thread(app["library"].record_skill_run, skill["skill_id"], ok=step_ok)
+
+            entry = {
+                "index": run_idx,
+                "total": total,
+                "skill_id": skill["skill_id"],
+                "label": label,
+                "ok": step_ok,
+                "executed": bool(last_res.get("executed")),
+                "stopped": bool(stopped or last_res.get("stopped")),
+                "plan_id": last_res.get("plan_id"),
+                "effect": last_res.get("effect"),
+                "error": last_res.get("error"),
+            }
+            step_results.append(entry)
+            await emit("step_done", entry)
+
+            if stopped:
+                overall_ok = False
+                await emit("stopped", {"at_step": run_idx, "total": total})
+                break
+            if not step_ok:
+                if on_fail == "skip":
+                    continue
+                overall_ok = False
+                if task.get("stop_on_error", True) or on_fail == "stop":
+                    break
+
+            delay_s = float(step.get("delay_s") or 0.0)
+            if delay_s > 0.0 and run_idx < total and not _is_stopped():
+                try:
+                    await asyncio.wait_for(run_stop_ev.wait(), timeout=delay_s)
+                    stopped = True
+                    overall_ok = False
+                    await emit("stopped", {"at_step": run_idx + 1, "total": total})
+                    break
+                except asyncio.TimeoutError:
+                    pass
+    finally:
+        unregister_stop_waiter(app, run_stop_ev)
+
+    if execute and not stopped:
         await asyncio.to_thread(app["library"].record_task_run, task["task_id"], ok=overall_ok)
 
     summary_payload = {
@@ -799,4 +923,4 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
         await emit("done", summary_payload)
         await sse_resp.write_eof()
         return sse_resp
-    return web.json_response(summary_payload, status=200 if overall_ok else 502)
+    return web.json_response(summary_payload, status=(409 if stopped else (200 if overall_ok else 502)))

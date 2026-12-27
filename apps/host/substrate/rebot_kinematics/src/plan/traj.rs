@@ -248,27 +248,28 @@ pub(super) fn validate_payload(p: &Value, cfg: &Config) -> Value {
     if wps.len() < 2 {
         panic!("need at least two waypoints, got {}", wps.len());
     }
-    let lim_pairs: Option<[[f64; 2]; 7]> = p.get("limits").and_then(|v| v.as_array()).map(|lim| {
-        if lim.len() != 7 {
-            panic!("trajectory limits must have 7 entries, got {}", lim.len());
+    let lim = p
+        .get("limits")
+        .and_then(|v| v.as_array())
+        .unwrap_or_else(|| panic!("trajectory missing limits"));
+    if lim.len() != 7 {
+        panic!("trajectory limits must have 7 entries, got {}", lim.len());
+    }
+    let mut lim_pairs = [[0.0; 2]; 7];
+    for j in 0..7 {
+        let pair = lim[j]
+            .as_array()
+            .unwrap_or_else(|| panic!("trajectory limits[{j}] must be [lo, hi]"));
+        if pair.len() != 2 {
+            panic!("trajectory limits[{j}] must be [lo, hi]");
         }
-        let mut out = [[0.0; 2]; 7];
-        for j in 0..7 {
-            let pair = lim[j]
-                .as_array()
-                .unwrap_or_else(|| panic!("trajectory limits[{j}] must be [lo, hi]"));
-            if pair.len() != 2 {
-                panic!("trajectory limits[{j}] must be [lo, hi]");
-            }
-            let lo = json_finite(&pair[0], "limits.lo");
-            let hi = json_finite(&pair[1], "limits.hi");
-            if lo > hi {
-                panic!("trajectory limits[{j}] has lo ({lo}) > hi ({hi})");
-            }
-            out[j] = [lo, hi];
+        let lo = json_finite(&pair[0], "limits.lo");
+        let hi = json_finite(&pair[1], "limits.hi");
+        if lo > hi {
+            panic!("trajectory limits[{j}] has lo ({lo}) > hi ({hi})");
         }
-        out
-    });
+        lim_pairs[j] = [lo, hi];
+    }
 
     let max_v_ceiling = cfg.max_joint_step * hz.clamp(5.0, 200.0) * 1.001 + 1e-6;
     let first_has_tau = wps[0].get("tau").and_then(|v| v.as_array()).is_some();
@@ -338,16 +339,14 @@ pub(super) fn validate_payload(p: &Value, cfg: &Config) -> Value {
             }
         }
 
-        if let Some(lim) = &lim_pairs {
-            for j in 0..7 {
-                let [lo, hi] = lim[j];
-                if q[j] < lo - cfg.limit_tol || q[j] > hi + cfg.limit_tol {
-                    panic!(
-                        "joint {} leaves its limit [{lo:.3}, {hi:.3}]: {:.3}",
-                        j + 1,
-                        q[j]
-                    );
-                }
+        for j in 0..7 {
+            let [lo, hi] = lim_pairs[j];
+            if q[j] < lo - cfg.limit_tol || q[j] > hi + cfg.limit_tol {
+                panic!(
+                    "joint {} leaves its limit [{lo:.3}, {hi:.3}]: {:.3}",
+                    j + 1,
+                    q[j]
+                );
             }
         }
         for j in 0..7 {

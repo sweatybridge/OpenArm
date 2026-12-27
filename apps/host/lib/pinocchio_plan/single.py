@@ -42,6 +42,7 @@ from .common import (
     stage_in_front,
     target_hover,
     target_tip_offset,
+    validate_ik_tolerances,
     validate_target_meta,
     work_orientation,
 )
@@ -49,6 +50,7 @@ from .common import (
 
 def plan(dump, target, options: Options, log: Callable[[str], None] = print):
     """Build the trajectory payload for one target. Returns (payload, summary)."""
+    validate_ik_tolerances(options)
     model = load_robot_model(options.urdf or None)
     frame = get_end_effector_frame_id(model)
     n_arm = get_arm_joint_count(model, frame)
@@ -92,15 +94,19 @@ def plan(dump, target, options: Options, log: Callable[[str], None] = print):
     tip_point = point + np.array([0.0, 0.0, lift_m])
     flange_point = tip_point + np.array([0.0, 0.0, tip_offset_m])
     radius = float(np.linalg.norm(point[:2]))
-    # Judge the tip: the min_z floor is a tip height. A pick plan has no hover,
-    # so it keeps the old table clearance rather than the tap floor.
+    # Honor the operator's min_z floor in both hover and pick modes (never clamp down to 2 mm).
     judged = tip_point if options.hover else point
-    floor = options.min_z if options.hover else min(options.min_z, 0.002)
+    floor = float(options.min_z)
     if judged[2] < floor - 1e-9:
         raise PlanError("target z %.4f is below the minimum %.4f: refusing to plan into "
                         "the table" % (judged[2], floor))
     if judged[2] > options.max_z:
         raise PlanError("target z %.3f is above --max-z %.3f" % (judged[2], options.max_z))
+    if not options.hover:
+        lift_z = float(point[2]) + float(options.lift)
+        if not math.isfinite(lift_z) or lift_z < floor - 1e-9 or lift_z > float(options.max_z) + 1e-9:
+            raise PlanError("lift target z %.4f is outside [%.4f, %.4f]"
+                            % (lift_z, floor, float(options.max_z)))
     if radius > options.max_reach:
         raise PlanError("target is %.3f m from the base axis, above --max-reach %.2f"
                         % (radius, options.max_reach))
@@ -216,10 +222,17 @@ def plan(dump, target, options: Options, log: Callable[[str], None] = print):
     unpark = {1: math.radians(options.unpark_j2), 2: math.radians(options.unpark_j3)}
     unparked = any(abs(value) > 1e-9 for value in unpark.values())
     if unparked:
+        q_unpark = q_start.copy()
+        for k, v in unpark.items():
+            q_unpark[k] += v
+        if not sweep.path_safe(q_start, q_unpark):
+            raise PlanError("the unpark leg dips within a link radius of the worktop or self-collides")
         seed = joint_leg(q.copy(), unpark, options.unpark_s, "unpark")
         _, R0, T_unparked = _fk_with_data(model, ik_data, frame, seed)
         p0 = T_unparked[:3, 3].copy()
         R_work = work_orientation(R0, options.tool_axis, options.yaw)
+    else:
+        append(q.copy(), gripper_start)
 
     if options.hover:
         # One leg out, a hold, and the way back. The tap meant "this place": the
@@ -325,33 +338,44 @@ def plan(dump, target, options: Options, log: Callable[[str], None] = print):
                       sweep.seconds_for(q_last, start_seed[:n_arm]), "return")
     else:
         report_axis, report_yaw, report_entry, report_pitch = options.tool_axis, options.yaw, "front", 0.0
-        # Both legs now run at the target's height, so both get the same
-        # worktop capsule gate the hover branch uses -- a low horizontal slide
-        # is a new way to dip a link into the table.
-        q_stage = seed.copy()
+        # Check the actual emitted Cartesian waypoints (not just endpoint chords)
+        # on approach, slide, lift, return, and park legs.
+        leg_start = max(0, len(waypoints) - 1)
         seed = cartesian(p0, pre, R0, R_work, options.approach_s, 0.4, seed, "approach")
-        if not sweep.path_safe(q_stage[:n_arm], seed[:n_arm]):
+        if not sweep.samples_safe(wp["q"][:n_arm] for wp in waypoints[leg_start:]):
             raise PlanError("the approach to the staging point dips within a link radius "
-                            "of the worktop; move the arm clear and retry")
-        q_pre = seed.copy()
+                            "of the worktop or self-collides; move the arm clear and retry")
+        leg_start = max(0, len(waypoints) - 1)
         seed = cartesian(pre, point, R_work, R_work, options.slide_s, 1.0, seed, "slide")
-        if not sweep.path_safe(q_pre[:n_arm], seed[:n_arm]):
+        if not sweep.samples_safe(wp["q"][:n_arm] for wp in waypoints[leg_start:]):
             raise PlanError("the slide-in to the target dips within a link radius of the "
-                            "worktop; raise the target or move the arm clear")
+                            "worktop or self-collides; raise the target or move the arm clear")
         grip_q = close_angle(options, options.grasp_q)
         gripper_leg(grip_q, options.grasp_s)
         hold_start = state["t"]
         hold(options.hold_s)
         hold_end = state["t"]
+        leg_start = max(0, len(waypoints) - 1)
         seed = cartesian(point, point + np.array([0.0, 0.0, options.lift]),
                          R_work, R_work, options.lift_s, 1.0, seed, "lift")
+        if not sweep.samples_safe(wp["q"][:n_arm] for wp in waypoints[leg_start:]):
+            raise PlanError("the vertical lift from the target dips within a link radius "
+                            "of the worktop or self-collides; adjust lift height or retry")
         if not options.no_return:
+            leg_start = max(0, len(waypoints) - 1)
             seed = cartesian(point + np.array([0.0, 0.0, options.lift]), p0,
                              R_work, R0, options.return_s, 0.4, seed, "return")
+            if not sweep.samples_safe(wp["q"][:n_arm] for wp in waypoints[leg_start:]):
+                raise PlanError("the return leg dips within a link radius of the worktop "
+                                "or self-collides; move the arm clear and retry")
             gripper_leg(options.open_q, options.grasp_s)
             if unparked:
+                leg_start = max(0, len(waypoints) - 1)
                 joint_leg(np.array(waypoints[-1]["q"][:n_arm], dtype=float),
                           {k: -v for k, v in unpark.items()}, options.unpark_s, "park")
+                if not sweep.samples_safe(wp["q"][:n_arm] for wp in waypoints[leg_start:]):
+                    raise PlanError("the park leg dips within a link radius of the worktop "
+                                    "or self-collides")
 
     provenance = {
         "capture": target.get("capture"),
@@ -397,6 +421,8 @@ def plan(dump, target, options: Options, log: Callable[[str], None] = print):
     waypoints = compensate_waypoints(waypoints, options, model, n_arm, lower, upper,
                                      dyn_data=dyn_data,
                                      vertical_entry=(report_entry == "vertical"))
+    if not sweep.samples_safe(wp["q"][:n_arm] for wp in waypoints):
+        raise PlanError("sag-compensated trajectory violates worktop or self-collision clearance")
     payload = traj.build(
         waypoints, options.hz,
         [[float(lo), float(hi)] for lo, hi in zip(lower, upper)] + [[-0.1, 5.0]],

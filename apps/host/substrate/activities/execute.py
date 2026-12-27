@@ -173,8 +173,26 @@ def _plan_grasp_check_spec(store, cfg: ActivityConfig, plan_id: str) -> dict | N
     }
 
 
+_ACTIVE_PLAY_LOCK = threading.Lock()
+_ACTIVE_PLAY_CFG: ActivityConfig | None = None
+
+
+def stop_active_execution() -> bool:
+    """Best-effort POST /stop to planner if a live execution is currently active."""
+    with _ACTIVE_PLAY_LOCK:
+        cfg = _ACTIVE_PLAY_CFG
+    if cfg is None or cfg.dry or not cfg.planner:
+        return False
+    try:
+        http_json(cfg.planner + "/stop", {}, timeout=5, token=cfg.planner_token)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _start_grasp_guard(cfg: ActivityConfig, spec: dict | None, pre_frame: np.ndarray | None,
                        play_wall: float, done_event: threading.Event,
+                       guard_lock: threading.Lock,
                        result_out: dict) -> threading.Thread | None:
     """Background post-retract visual grasp check: calls POST /stop on clear miss."""
     if spec is None or pre_frame is None:
@@ -202,12 +220,17 @@ def _start_grasp_guard(cfg: ActivityConfig, spec: dict | None, pre_frame: np.nda
                 pre_up, post_up, pick_uv, scale=scale,
                 post_q6=spec.get("q_check"), K=K_up, dist=spec["dist"], T_base_cam=spec["T_base_cam"])
             result_out.update(verdict)
-            if verdict.get("grasped") is False and verdict.get("confidence") == "high" and not done_event.is_set():
-                try:
-                    http_json(cfg.planner + "/stop", {}, timeout=10, token=cfg.planner_token)
-                    result_out["aborted_transit"] = True
-                except Exception as exc:  # noqa: BLE001
-                    result_out["stop_error"] = str(exc)
+            if verdict.get("grasped") is False and verdict.get("confidence") == "high":
+                # Synchronize with main thread's done_event.set() so a late /stop can
+                # never fire after the play has already returned.
+                with guard_lock:
+                    if done_event.is_set():
+                        return
+                    try:
+                        http_json(cfg.planner + "/stop", {}, timeout=10, token=cfg.planner_token)
+                        result_out["aborted_transit"] = True
+                    except Exception as exc:  # noqa: BLE001
+                        result_out["stop_error"] = str(exc)
         except Exception as exc:  # noqa: BLE001
             result_out["error"] = str(exc)
 
@@ -234,28 +257,41 @@ def _start_recorder(cfg: ActivityConfig):
 
 
 def execute(store, cfg: ActivityConfig, exec_id: str, recorder_lock: threading.Lock) -> dict:
-    if not store.execution_claim_play(exec_id):
-        ex = store.execution_get(exec_id)
-        if ex is None:
-            raise NotFoundError("unknown execution %s" % exec_id)
-        return {"ok": True, "claimed": False, "executed": False,
-                "status": ex.get("status"), "exec_id": exec_id}
-
-    ex = store.execution_get(exec_id)
-    plan_id = ex["plan_id"]
-    if cfg.dry:
-        if cfg.execute:
-            store.execution_fail(exec_id, "dry mode is refused when REBOT_EXECUTE=1")
-            return {"ok": False, "claimed": True, "executed": False,
-                    "error": "dry mode is refused when REBOT_EXECUTE=1"}
-        tel = store.execution_dry_telemetry(plan_id, cfg.kp)
-        return {"ok": True, "claimed": True, "executed": True, "dry": True,
-                "exec_id": exec_id, "telemetry": tel}
+    global _ACTIVE_PLAY_CFG
+    if not cfg.dry and not cfg.execute:
+        return {
+            "ok": False,
+            "claimed": False,
+            "executed": False,
+            "error": "live motion is disabled (set REBOT_EXECUTE=1 or REBOT_WORKFLOW_DRY=1)",
+        }
 
     with recorder_lock:
+        if not store.execution_claim_play(exec_id):
+            ex = store.execution_get(exec_id)
+            if ex is None:
+                raise NotFoundError("unknown execution %s" % exec_id)
+            return {"ok": True, "claimed": False, "executed": False,
+                    "status": ex.get("status"), "exec_id": exec_id}
+
+        ex = store.execution_get(exec_id)
+        plan_id = ex["plan_id"]
+        if cfg.dry:
+            if cfg.execute:
+                store.execution_fail(exec_id, "dry mode is refused when REBOT_EXECUTE=1")
+                return {"ok": False, "claimed": True, "executed": False,
+                        "error": "dry mode is refused when REBOT_EXECUTE=1"}
+            tel = store.execution_dry_telemetry(plan_id, cfg.kp)
+            return {"ok": True, "claimed": True, "executed": True, "dry": True,
+                    "exec_id": exec_id, "telemetry": tel}
+
         recorder = None
         guard_done = threading.Event()
+        guard_lock = threading.Lock()
         guard_result: dict = {}
+        guard_thread: threading.Thread | None = None
+        play_dispatched = False
+        play_returned = False
         try:
             plan_row = store.plan_fetch(plan_id, cfg.plan_max_age_s)
             if plan_row is None:
@@ -273,14 +309,21 @@ def execute(store, cfg: ActivityConfig, exec_id: str, recorder_lock: threading.L
             recorder, record_wall, recording_error = _start_recorder(cfg)
 
             play_wall = time.time()
-            guard_thread = _start_grasp_guard(cfg, grasp_spec, pre_frame, play_wall, guard_done, guard_result)
+            guard_thread = _start_grasp_guard(
+                cfg, grasp_spec, pre_frame, play_wall, guard_done, guard_lock, guard_result
+            )
             gateway_timeout = max(30, cfg.play_timeout - 30)
+            with _ACTIVE_PLAY_LOCK:
+                _ACTIVE_PLAY_CFG = cfg
+            play_dispatched = True
             status, payload = http_json(
                 cfg.planner + "/execute",
                 {"id": plan_id, "kp": cfg.kp, "kd": cfg.kd},
                 timeout=gateway_timeout, token=cfg.planner_token,
             )
-            guard_done.set()
+            play_returned = True
+            with guard_lock:
+                guard_done.set()
             if guard_thread is not None:
                 guard_thread.join(timeout=2.0)
 
@@ -313,11 +356,23 @@ def execute(store, cfg: ActivityConfig, exec_id: str, recorder_lock: threading.L
                     "grasp_check": guard_result or (edge_checks[-1] if edge_checks else None),
                     "recording": recording, "recording_error": recording_error,
                     "no_recording": not has_recording}
-        except Exception as exc:
-            store.execution_fail(exec_id, "%s: %s" % (type(exc).__name__, exc))
+        except BaseException as exc:
+            if play_dispatched and not play_returned:
+                try:
+                    http_json(cfg.planner + "/stop", {}, timeout=5, token=cfg.planner_token)
+                except Exception:  # noqa: BLE001
+                    pass
+            if isinstance(exc, Exception):
+                store.execution_fail(exec_id, "%s: %s" % (type(exc).__name__, exc))
             raise
         finally:
-            guard_done.set()
+            with _ACTIVE_PLAY_LOCK:
+                if _ACTIVE_PLAY_CFG is cfg:
+                    _ACTIVE_PLAY_CFG = None
+            with guard_lock:
+                guard_done.set()
+            if guard_thread is not None and guard_thread.is_alive():
+                guard_thread.join(timeout=2.0)
             if recorder is not None:
                 try:
                     recorder.disable()

@@ -57,7 +57,7 @@ fn rebot_plan(
     let max_z = opt_f(&options, "max_z", 0.95);
     let max_reach = opt_f(&options, "max_reach", 0.75);
     let judged = if hover { tip_point } else { point };
-    let floor = if hover { min_z } else { min_z.min(0.002) };
+    let floor = min_z;
     if judged.z < floor - 1e-9 {
         panic!(
             "target z {:.4} is below the minimum {floor:.4}: refusing to plan into the table",
@@ -83,8 +83,14 @@ fn rebot_plan(
     let unpark_j2 = opt_f(&options, "unpark_j2", 0.0);
     let unpark_j3 = opt_f(&options, "unpark_j3", 8.0);
     let unpark_s = validate_duration(opt_f(&options, "unpark_s", 2.0), "unpark_s");
-    let ik_pos_tol = opt_f(&options, "ik_pos_tol", 0.002).max(0.010);
+    let ik_pos_tol = opt_f(&options, "ik_pos_tol", 0.002);
     let ik_angle_tol = opt_f(&options, "ik_angle_tol", 0.5);
+    if !ik_pos_tol.is_finite() || ik_pos_tol <= 0.0 || ik_pos_tol > 0.015 {
+        panic!("ik_pos_tol must be finite in (0, 0.015] m, got {ik_pos_tol}");
+    }
+    if !ik_angle_tol.is_finite() || ik_angle_tol <= 0.0 || ik_angle_tol > 5.0 {
+        panic!("ik_angle_tol must be finite in (0, 5.0] deg, got {ik_angle_tol}");
+    }
     let kp_spec = opt_s(&options, "kp_spec", KP_DEFAULT).to_string();
     let kp = kp_vector(&kp_spec);
 
@@ -97,6 +103,13 @@ fn rebot_plan(
 
     let mut seed = q_start;
     if unparked {
+        let mut q_unpark = q_start;
+        for j in 0..6 {
+            q_unpark[j] += unpark[j];
+        }
+        if !ctx.path_safe(&q_start, &q_unpark) {
+            panic!("the unpark leg violates worktop or self-collision clearance");
+        }
         seed = pl.joint_leg(&q_start, &unpark, unpark_s, gripper_start);
         let ee = ctx.pose(&seed);
         p0 = ee.translation.vector;
@@ -267,6 +280,13 @@ fn rebot_plan(
         &kp,
         report_entry == "vertical",
     );
+    let comp_q6: Vec<[f64; 6]> = compensated
+        .iter()
+        .map(|w| [w.q[0], w.q[1], w.q[2], w.q[3], w.q[4], w.q[5]])
+        .collect();
+    if !ctx.samples_safe(&comp_q6) {
+        panic!("sag-compensated trajectory violates worktop or self-collision clearance");
+    }
     let steps = if is_tip {
         format!(
             "tap target: move tip to [{:.3} {:.3} {:.3}]{}",
@@ -406,8 +426,14 @@ fn rebot_plan_sequence(
     let unpark_j2 = opt_f(&options, "unpark_j2", 0.0);
     let unpark_j3 = opt_f(&options, "unpark_j3", 8.0);
     let unpark_s = validate_duration(opt_f(&options, "unpark_s", 2.0), "unpark_s");
-    let ik_pos_tol = opt_f(&options, "ik_pos_tol", 0.002).max(0.010);
+    let ik_pos_tol = opt_f(&options, "ik_pos_tol", 0.002);
     let ik_angle_tol = opt_f(&options, "ik_angle_tol", 0.5);
+    if !ik_pos_tol.is_finite() || ik_pos_tol <= 0.0 || ik_pos_tol > 0.015 {
+        panic!("ik_pos_tol must be finite in (0, 0.015] m, got {ik_pos_tol}");
+    }
+    if !ik_angle_tol.is_finite() || ik_angle_tol <= 0.0 || ik_angle_tol > 5.0 {
+        panic!("ik_angle_tol must be finite in (0, 5.0] deg, got {ik_angle_tol}");
+    }
     let min_z = opt_f(&options, "min_z", cfg.default_min_z);
     let max_z = opt_f(&options, "max_z", 0.95);
     let max_reach = opt_f(&options, "max_reach", 0.75);
@@ -538,6 +564,13 @@ fn rebot_plan_sequence(
     let unparked = unpark.iter().any(|v| v.abs() > 1e-9);
     let mut seed = q_start;
     if unparked {
+        let mut q_unpark = q_start;
+        for j in 0..6 {
+            q_unpark[j] += unpark[j];
+        }
+        if !ctx.path_safe(&q_start, &q_unpark) {
+            panic!("the unpark leg violates worktop or self-collision clearance");
+        }
         seed = pl.joint_leg(&q_start, &unpark, unpark_s, gripper);
         let ee = ctx.pose(&seed);
         r0 = *ee.rotation.to_rotation_matrix().matrix();
@@ -1096,7 +1129,11 @@ fn rebot_plan_sequence(
     let unpark_span = (0..6)
         .map(|j| (start_seed[j] - q_start[j]).abs())
         .fold(0.0_f64, f64::max);
-    if unparked && unpark_span > 1e-4 && ctx.path_safe(&q_last, &start_seed) {
+    if unparked
+        && unpark_span > 1e-4
+        && ctx.path_safe(&q_last, &start_seed)
+        && ctx.path_safe(&start_seed, &q_start)
+    {
         let mut d1 = [0.0; 6];
         let mut d2 = [0.0; 6];
         for j in 0..6 {
@@ -1128,6 +1165,13 @@ fn rebot_plan_sequence(
         &kp,
         vertical_entry,
     );
+    let comp_q6: Vec<[f64; 6]> = compensated
+        .iter()
+        .map(|w| [w.q[0], w.q[1], w.q[2], w.q[3], w.q[4], w.q[5]])
+        .collect();
+    if !ctx.samples_safe(&comp_q6) {
+        panic!("sag-compensated trajectory violates worktop or self-collision clearance");
+    }
     let close_text = match close_width_mm {
         None => format!("close to {odd_close:.2} rad"),
         Some(w) => format!("close to {w:.1} mm"),

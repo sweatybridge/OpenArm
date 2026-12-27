@@ -259,3 +259,58 @@ test("cad-renderer.js SO-101 URDF link transforms match so101-model.js (even in 
 
   delete globalThis.window;
 });
+
+test("live.html, phone.html, and viewer.js uphold P0-3, P1-6, P1-7, and P1-12 safety invariants", () => {
+  const liveHtml = fs.readFileSync(path.join(WEB_DIR, "live.html"), "utf8");
+  const phoneHtml = fs.readFileSync(path.join(WEB_DIR, "phone.html"), "utf8");
+  const viewerJs = fs.readFileSync(path.join(WEB_DIR, "viewer.js"), "utf8");
+
+  // P0-3: strict boolean execute check (never `execute !== false`)
+  assert.ok(!liveHtml.includes("execute !== false"), "live.html must not use `execute !== false`");
+  const strictExecMatches = liveHtml.match(/const willExecute = execute === true;/g) || [];
+  assert.equal(strictExecMatches.length, 2, "runSequence and runSequenceGroup must both use `execute === true`");
+
+  // P1-6: always-visible #stopAll above overlays, capture-phase Escape, unified stop, loud failure
+  const stopAllTag = liveHtml.match(/<button[^>]*id="stopAll"[^>]*>/);
+  assert.ok(stopAllTag, "live.html must include #stopAll button");
+  assert.ok(!/\bhidden\b/.test(stopAllTag[0]), "#stopAll must not have hidden attribute");
+  assert.ok(!liveHtml.includes("stopAllButton.hidden = !anyPlaying"), "#stopAll must never be hidden by stale state");
+  assert.match(liveHtml, /#stopAll\s*\{[^}]*z-index:\s*(?:[7-9]\d|\d{3,})/, "#stopAll z-index must exceed .rp-overlay (60)");
+  assert.ok(liveHtml.includes('triggerEmergencyStop("escape_hotkey")'));
+  assert.ok(liveHtml.includes('triggerEmergencyStop("agent_stop")'));
+  assert.ok(liveHtml.includes("LIB.runningAbort.abort()"));
+  assert.ok(liveHtml.includes("E-STOP FAILED"));
+
+  // P1-7: monotonic stopGen guard before /execute and /execute_group
+  assert.ok(liveHtml.includes("let stopGen = 0;"));
+  assert.ok(liveHtml.includes("myStopGen !== stopGen"));
+  assert.ok(phoneHtml.includes("let stopGen = 0;"));
+  assert.ok(phoneHtml.includes("myStopGen !== stopGen"));
+
+  // P1-6 on phone.html and viewer.js
+  const phoneStopTag = phoneHtml.match(/<button[^>]*id="stopAll"[^>]*>/);
+  assert.ok(phoneStopTag && !/\bhidden\b/.test(phoneStopTag[0]), "phone.html must have always-visible #stopAll");
+  assert.ok(phoneHtml.includes('body: JSON.stringify({ arm: "all" })'));
+  assert.ok(viewerJs.includes('RebotApi.postJson("/stop", { arm: "all" }'));
+  assert.ok(viewerJs.includes('data-action="estop"'));
+  assert.ok(viewerJs.includes("resultStopGen !== tapStopGen"));
+
+  // Validate inline JS syntax in phone.html and viewer.js
+  const phoneScripts = [...phoneHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  assert.ok(phoneScripts.length >= 1);
+  for (const m of phoneScripts) {
+    new Function(m[1]);
+  }
+  new Function(viewerJs);
+
+  // P1-12: fail closed without RebotChatContext, exact plan_id/group_id execution in confirm mode,
+  // and CHAT.execMode enforced on manual and library Run buttons
+  assert.ok(liveHtml.includes("function evaluatePolicyFailClosed("));
+  assert.ok(liveHtml.includes("executeApprovedPlan(dryRes.plan_id"));
+  assert.ok(liveHtml.includes("executeApprovedGroup(dryRes.group_id"));
+  assert.ok(liveHtml.includes("runManualMoveWithPolicy({ reverse: false })"));
+  assert.ok(liveHtml.includes("runManualMoveWithPolicy({ reverse: true })"));
+  assert.ok(liveHtml.includes('runLibraryWithPolicy("skill", sk)'));
+  assert.ok(liveHtml.includes('runLibraryWithPolicy("task", tk)'));
+});
+

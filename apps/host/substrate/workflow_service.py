@@ -163,15 +163,49 @@ class _ActivityServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower()
+    return h in ("127.0.0.1", "localhost", "::1")
+
+
+def _stop_planner_on_shutdown() -> None:
+    try:
+        from activities.execute import stop_active_execution
+        if stop_active_execution():
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    if CFG.dry or not CFG.planner:
+        return
+    try:
+        from activities.common import http_json
+        http_json(
+            CFG.planner.rstrip("/") + "/stop",
+            {"arm": "all"},
+            timeout=3.0,
+            token=CFG.planner_token,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8766)
     args = ap.parse_args()
+    if not _is_loopback_host(args.host) and not CFG.activity_token:
+        raise SystemExit(
+            f"Refusing to bind workflow_service on non-loopback host {args.host!r} without REBOT_ACTIVITY_TOKEN"
+        )
     srv = _ActivityServer((args.host, args.port), make_handler())
 
     def _shutdown(_sig, _frame):
-        threading.Thread(target=srv.shutdown, daemon=True).start()
+        def _stop_and_close():
+            _stop_planner_on_shutdown()
+            srv.shutdown()
+
+        threading.Thread(target=_stop_and_close, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)

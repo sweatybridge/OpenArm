@@ -13,6 +13,8 @@ import vlm_boundary
 from .common import (
     _hook,
     _remember_execution,
+    bump_stop_epoch,
+    get_stop_epoch,
     planner_call,
     trace_event,
 )
@@ -69,6 +71,8 @@ def _resolve_mcp_tip_offset(app: web.Application, raw_tip_off, *, arm: str = "b6
 
 async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: dict) -> tuple[bool, dict]:
     """Execute one runtime MCP tool against the planner while enforcing host execute gates."""
+    start_epoch = get_stop_epoch(app)
+
     if name == "bench_health":
         status, payload = await _hook("planner_call", planner_call)(app, "/health", None, timeout=15, method="GET", sid=sid)
         return (status == 200 and bool(payload.get("ok")), payload)
@@ -135,6 +139,15 @@ async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: di
             return False, p_pay
         if not execute:
             return True, {"ok": True, "executed": False, "plan": p_pay}
+        if get_stop_epoch(app) != start_epoch:
+            return False, {
+                "ok": False,
+                "status": 409,
+                "plan_id": p_pay["id"],
+                "executed": False,
+                "stopped": True,
+                "error": "aborted by E-Stop before /execute dispatch",
+            }
         exec_req = {"id": p_pay["id"]}
         if args.get("gripper_force_profile") is not None:
             exec_req["gripper_force_profile"] = args["gripper_force_profile"]
@@ -204,6 +217,15 @@ async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: di
             return False, p_pay
         if not execute:
             return True, {"ok": True, "executed": False, "plan": p_pay}
+        if get_stop_epoch(app) != start_epoch:
+            return False, {
+                "ok": False,
+                "status": 409,
+                "plan_id": p_pay["id"],
+                "executed": False,
+                "stopped": True,
+                "error": "aborted by E-Stop before /execute dispatch",
+            }
         exec_req = {"id": p_pay["id"]}
         if args.get("arm"):
             exec_req["arm"] = arm_name
@@ -231,6 +253,14 @@ async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: di
         home_arm = str(args.get("arm") or "so101").strip().lower()
         if home_arm != "so101":
             return False, {"ok": False, "error": f"home_arm only supports 'so101' (got {home_arm!r})"}
+        if execute and get_stop_epoch(app) != start_epoch:
+            return False, {
+                "ok": False,
+                "status": 409,
+                "executed": False,
+                "stopped": True,
+                "error": "aborted by E-Stop before /home dispatch",
+            }
         req_body = {"arm": home_arm, "dry_run": not execute}
         if args.get("partner_static_q") is not None:
             req_body["partner_static_q"] = args["partner_static_q"]
@@ -245,9 +275,7 @@ async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: di
         return (ok_exec, payload)
 
     if name == "stop_arms":
-        stop_ev = app.get("task_stop_event")
-        if stop_ev is not None:
-            stop_ev.set()
+        bump_stop_epoch(app)
         req_body = {"arm": str(args.get("arm") or "all")}
         status, payload = await _hook("planner_call", planner_call)(app, "/stop", req_body, timeout=20, sid=sid)
         return (status == 200 and bool(payload.get("ok")), payload)

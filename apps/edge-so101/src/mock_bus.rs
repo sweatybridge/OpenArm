@@ -38,6 +38,8 @@ struct MockMotor {
     /// Optional simulated mechanical stop (e.g., object caught in gripper jaws):
     /// position cannot move below `blocked_below` when closing.
     blocked_below: Option<i64>,
+    /// Optional simulated stall/obstruction: motor does not move when commanded.
+    frozen: bool,
 }
 
 impl MockMotor {
@@ -70,6 +72,7 @@ impl MockMotor {
             present_temperature: 32,
             status: 0,
             blocked_below: None,
+            frozen: false,
         }
     }
 }
@@ -80,6 +83,17 @@ pub struct MockServoBus {
     /// Fraction of gap closed per goal write (`1.0` = instant ideal tracking).
     pub tracking_alpha: f64,
     pub write_count: usize,
+    pub enable_count: usize,
+    pub release_count: usize,
+    /// Optional fault injection: fail `set_torque(..., true)` at the given motor ID
+    /// (after energizing any earlier IDs in the batch, simulating partial enable failure).
+    pub fail_enable_at: Option<u8>,
+    /// Optional fault injection: fail `set_torque(..., false)` (simulating torque-release failure).
+    pub fail_release: bool,
+    /// Optional fault injection: set `status` alarm bits on `motor_id` once `write_count >= after_writes`.
+    pub mid_playback_alarm: Option<(usize, u8, i64)>,
+    /// Optional artificial delay during `read` calls (for concurrency / E-Stop race tests).
+    pub read_delay: Option<std::time::Duration>,
 }
 
 impl MockServoBus {
@@ -109,6 +123,12 @@ impl MockServoBus {
             motors,
             tracking_alpha: 1.0,
             write_count: 0,
+            enable_count: 0,
+            release_count: 0,
+            fail_enable_at: None,
+            fail_release: false,
+            mid_playback_alarm: None,
+            read_delay: None,
         }
     }
 
@@ -120,10 +140,47 @@ impl MockServoBus {
     }
 
     #[cfg(test)]
+    pub fn freeze_motor(&mut self, motor_id: u8, frozen: bool) {
+        if let Some(m) = self.motors.get_mut(&motor_id) {
+            m.frozen = frozen;
+        }
+    }
+
+    #[cfg(test)]
     pub fn inject_alarm(&mut self, motor_id: u8, status_bits: i64) {
         if let Some(m) = self.motors.get_mut(&motor_id) {
             m.status = status_bits;
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_mid_playback_alarm(&mut self, after_writes: usize, motor_id: u8, status_bits: i64) {
+        self.mid_playback_alarm = Some((after_writes, motor_id, status_bits));
+    }
+
+    #[cfg(test)]
+    pub fn set_fail_enable_at(&mut self, motor_id: Option<u8>) {
+        self.fail_enable_at = motor_id;
+    }
+
+    #[cfg(test)]
+    pub fn set_fail_release(&mut self, fail: bool) {
+        self.fail_release = fail;
+    }
+
+    #[cfg(test)]
+    pub fn set_voltage_tenths(&mut self, motor_id: u8, tenths: i64) {
+        if let Some(m) = self.motors.get_mut(&motor_id) {
+            m.present_voltage = tenths;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn torque_states(&self) -> Vec<(u8, bool)> {
+        self.motors
+            .iter()
+            .map(|(&id, m)| (id, m.torque_enable != 0))
+            .collect()
     }
 
     fn motor(&self, id: u8) -> anyhow::Result<&MockMotor> {
@@ -157,6 +214,9 @@ impl ServoBus for MockServoBus {
     }
 
     fn read(&mut self, ids: &[u8], register: &str) -> anyhow::Result<Vec<i64>> {
+        if let Some(delay) = self.read_delay {
+            std::thread::sleep(delay);
+        }
         let mut out = Vec::with_capacity(ids.len());
         for &id in ids {
             let m = self.motor(id)?;
@@ -202,14 +262,16 @@ impl ServoBus for MockServoBus {
                 "goal_position" => {
                     m.goal_position = val.clamp(0, STS3215_RESOLUTION - 1);
                     if m.torque_enable != 0 {
-                        let target = if let Some(min_pos) = m.blocked_below {
-                            m.goal_position.max(min_pos)
-                        } else {
-                            m.goal_position
-                        };
-                        let delta = (target - m.present_position) as f64;
-                        m.present_position =
-                            (m.present_position as f64 + alpha * delta).round() as i64;
+                        if !m.frozen {
+                            let target = if let Some(min_pos) = m.blocked_below {
+                                m.goal_position.max(min_pos)
+                            } else {
+                                m.goal_position
+                            };
+                            let delta = (target - m.present_position) as f64;
+                            m.present_position =
+                                (m.present_position as f64 + alpha * delta).round() as i64;
+                        }
                         let err = m.goal_position - m.present_position;
                         // Rough STS3215 load model (~0.1% units proportional to remaining lead).
                         m.present_load = (err * 3).clamp(-800, 800);
@@ -228,12 +290,29 @@ impl ServoBus for MockServoBus {
             }
         }
         self.write_count += 1;
+        if let Some((after_writes, motor_id, status_bits)) = self.mid_playback_alarm
+            && self.write_count >= after_writes
+            && let Some(m) = self.motors.get_mut(&motor_id)
+        {
+            m.status = status_bits;
+        }
         Ok(())
     }
 
     fn set_torque(&mut self, ids: &[u8], enabled: bool) -> anyhow::Result<()> {
+        if enabled {
+            self.enable_count += 1;
+        } else {
+            self.release_count += 1;
+        }
+        if !enabled && self.fail_release {
+            bail!("mock bus injected torque-release failure");
+        }
         let v = if enabled { 1 } else { 0 };
         for &id in ids {
+            if enabled && self.fail_enable_at == Some(id) {
+                bail!("mock bus injected partial torque-enable failure at motor {id}");
+            }
             let m = self.motor_mut(id)?;
             m.torque_enable = v;
             if !enabled {

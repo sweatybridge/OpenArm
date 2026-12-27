@@ -8,7 +8,8 @@ use crate::config::{json_finite, Config};
 use super::clik::PlanCtx;
 use super::sag::{aim_with_ctx, gravity_sag, kp_vector, sag_correction, unpark_pose_impl};
 use super::traj::{
-    build_payload, ease_fraction, limits7, max_diff, opt_f, opt_s, read_posture, seconds_for, Wp,
+    build_payload, ease_fraction, gripper_seconds, limits7, max_diff, opt_f, opt_s, read_posture,
+    seconds_for, Wp,
 };
 use super::{validate_duration, validate_hz, KP_DEFAULT, MAX_WAYPOINTS};
 
@@ -349,9 +350,20 @@ fn rebot_move_build(
 
     let mut cmd_chain: Vec<[f64; 6]> = vec![q_from];
     cmd_chain.extend(commands.iter().copied());
-    let wanted: Vec<f64> = (0..cmd_chain.len() - 1)
+    for index in 0..cmd_chain.len() - 1 {
+        if !ctx.path_safe(&cmd_chain[index], &cmd_chain[index + 1]) {
+            panic!(
+                "sag-compensated leg {} of the move violates worktop or self-collision clearance; move the arm clear first",
+                index + 1
+            );
+        }
+    }
+    let mut wanted: Vec<f64> = (0..cmd_chain.len() - 1)
         .map(|i| seconds_for(&cmd_chain[i], &cmd_chain[i + 1], &cfg))
         .collect();
+    if let Some(first) = wanted.first_mut() {
+        *first = first.max(gripper_seconds(gripper - gripper_default, &cfg));
+    }
     let given = options.get("seconds");
     let seconds: Vec<f64> = match given.and_then(|v| v.as_array()) {
         Some(arr) => {
@@ -390,10 +402,10 @@ fn rebot_move_build(
         p[6] = gripper;
         points.push(p);
     }
-    let mut q_from7 = [0.0; 7];
-    q_from7[..6].copy_from_slice(&q_from);
-    // Start from the arm's actual current gripper angle so motor 7 ramps smoothly!
-    q_from7[6] = gripper_default;
+    // Start from the arm's actual current gripper angle so motor 7 ramps smoothly
+    // on both single-target moves and multi-pose sequences (no t=0 jump).
+    points[0][6] = gripper_default;
+    let q_from7 = points[0];
 
     let lim = limits7(&cfg);
     let (payload, stats) = if targets6.len() == 1 {

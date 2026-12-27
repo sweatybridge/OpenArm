@@ -16,8 +16,8 @@ import so101_ik
 import sweep
 import traj
 
-from .edge import _check_edge_can_up, dump_pose, edge_request, get_arm_spec
-from .execution import execute_one, summarize_grasp_telemetry
+from .edge import _call_edge_request, _check_edge_can_up, dump_pose, edge_request, get_arm_spec
+from .execution import _audit_plan_for_shadow, execute_one, summarize_grasp_telemetry
 from .groups import _check_partner_static_clearance
 from .state import (
     GatewayError,
@@ -30,13 +30,57 @@ from .state import (
     _options_json,
     _remember_plan_partner,
     _save_plan_payload,
+    acquire_arm_locks,
     cfg,
+    check_stop_epoch,
     current_pg_mirror,
     facade,
+    get_stop_epoch,
+    mark_plan_dry_run_only,
+    mark_plan_rejected,
     new_id,
     parse_ik_advice,
+    parse_optional_bool,
+    parse_shadow_flag,
+    remember_plan_partner_spec,
     save_telemetry,
 )
+
+# P1-10: Strict HTTP option allowlist and monotonic safety ceilings for B601 planning.
+DEFAULT_MAX_REACH = 0.75
+DEFAULT_MAX_Z = 0.95
+MAX_IK_POS_TOL = 0.015
+_ALLOWED_PLAN_OPTIONS = frozenset({
+    "hz",
+    "approach",
+    "approach_s",
+    "slide_s",
+    "grasp_q",
+    "close_width_mm",
+    "open_q",
+    "grasp_s",
+    "hold_s",
+    "lift",
+    "lift_s",
+    "return_s",
+    "tool_axis",
+    "entry",
+    "yaw",
+    "payload",
+    "min_z",
+    "max_z",
+    "max_reach",
+    "no_return",
+    "unpark_j2",
+    "unpark_j3",
+    "unpark_s",
+    "ik_pos_tol",
+    "ik_angle_tol",
+    "quiet",
+    "kp_spec",
+})
+_DISALLOWED_HOST_OPTIONS = frozenset({"urdf", "calib_dir", "extra"})
+_POSITIVE_DURATION_OPTIONS = ("approach_s", "slide_s", "grasp_s", "lift_s", "return_s", "unpark_s")
 
 
 def fk_one(body):
@@ -102,8 +146,12 @@ def request_tip_offset(body):
 
 
 def request_options(body):
-    """Parse the small, tip-only option set; hover is gone."""
-    raw = body.get("options") or {}
+    """Parse the small, tip-only option set with strict allowlist and monotonic safety clamps."""
+    raw = body.get("options")
+    if raw is None:
+        raw = {}
+    elif not isinstance(raw, dict):
+        raise GatewayError("'options' must be a JSON object")
     for name in ("hover", "hover_m", "tip_m"):
         if name in raw:
             raise GatewayError(
@@ -111,7 +159,9 @@ def request_options(body):
                 "'tip_offset_m' at the top level" % name)
     options = _GatewayOptions() if current_pg_mirror() is not None else _file_planner().Options()
     for name, value in raw.items():
-        if not hasattr(options, name):
+        if name in _DISALLOWED_HOST_OPTIONS:
+            raise GatewayError("option %r is not allowed from HTTP clients" % name)
+        if name not in _ALLOWED_PLAN_OPTIONS or not hasattr(options, name):
             raise GatewayError("unknown option %r" % name)
         # Validate against the field's own type so a wrong JSON type is a 4xx
         # here, not a TypeError deep in planning that surfaces as a 500.
@@ -140,6 +190,59 @@ def request_options(body):
             if value is not None and not math.isfinite(value):
                 raise GatewayError("option %r must be finite" % name)
         setattr(options, name, value)
+
+    # Monotonic safety clamps & duration validation (P1-10).
+    axis = str(getattr(options, "tool_axis", "current") or "current").strip()
+    entry = str(getattr(options, "entry", "") or "").strip().lower()
+    is_vertical = (axis == "x+") and (entry in ("", "auto", "vertical"))
+    host_floor = 0.0 if is_vertical else float(sweep.DEFAULT_MIN_Z)
+    if hasattr(options, "min_z"):
+        if not math.isfinite(float(options.min_z)):
+            raise GatewayError("option 'min_z' must be finite")
+        options.min_z = max(float(options.min_z), host_floor)
+
+    if hasattr(options, "max_reach"):
+        if not math.isfinite(float(options.max_reach)) or float(options.max_reach) <= 0.0:
+            raise GatewayError("option 'max_reach' must be finite and > 0")
+        options.max_reach = min(float(options.max_reach), DEFAULT_MAX_REACH)
+
+    if hasattr(options, "max_z"):
+        if not math.isfinite(float(options.max_z)) or float(options.max_z) <= 0.0:
+            raise GatewayError("option 'max_z' must be finite and > 0")
+        options.max_z = min(float(options.max_z), DEFAULT_MAX_Z)
+        if hasattr(options, "min_z") and options.max_z < options.min_z:
+            raise GatewayError("option 'max_z' must be >= 'min_z'")
+
+    if hasattr(options, "ik_pos_tol"):
+        if not math.isfinite(float(options.ik_pos_tol)) or float(options.ik_pos_tol) <= 0.0:
+            raise GatewayError("option 'ik_pos_tol' must be finite and > 0")
+        options.ik_pos_tol = min(float(options.ik_pos_tol), MAX_IK_POS_TOL)
+
+    if hasattr(options, "ik_angle_tol"):
+        if not math.isfinite(float(options.ik_angle_tol)) or float(options.ik_angle_tol) <= 0.0:
+            raise GatewayError("option 'ik_angle_tol' must be finite and > 0")
+        options.ik_angle_tol = min(float(options.ik_angle_tol), 5.0)
+
+    for dur_key in _POSITIVE_DURATION_OPTIONS:
+        if not hasattr(options, dur_key):
+            continue
+        dur_val = float(getattr(options, dur_key))
+        if not math.isfinite(dur_val) or dur_val <= 0.0 or dur_val > 60.0:
+            raise GatewayError("option %r must be finite and in (0, 60] seconds" % dur_key)
+
+    if hasattr(options, "hold_s"):
+        if not math.isfinite(float(options.hold_s)) or float(options.hold_s) < 0.0 or float(options.hold_s) > 300.0:
+            raise GatewayError("option 'hold_s' must be finite and in [0, 300] seconds")
+    if hasattr(options, "hz"):
+        if not math.isfinite(float(options.hz)) or float(options.hz) < 10.0 or float(options.hz) > 250.0:
+            raise GatewayError("option 'hz' must be finite and in [10, 250]")
+    if hasattr(options, "approach"):
+        if not math.isfinite(float(options.approach)) or float(options.approach) < 0.0 or float(options.approach) > 0.30:
+            raise GatewayError("option 'approach' must be finite and in [0, 0.30] m")
+    if hasattr(options, "lift"):
+        if not math.isfinite(float(options.lift)) or float(options.lift) < 0.0 or float(options.lift) > 0.40:
+            raise GatewayError("option 'lift' must be finite and in [0, 0.40] m")
+
     options.hover = True
     options.hover_m = 0.0
     options.quiet = True
@@ -271,7 +374,10 @@ def compact_targets(body):
 
 def plan_targets(body):
     """One planning route for one or many tip points (B601 or SO-101)."""
+    if not isinstance(body, dict):
+        raise GatewayError("body must be a JSON object", 400)
     execute_flag = cfg("EXECUTE")
+    has_pose_override = body.get("pose") is not None
     arm_id = str(body.get("arm") or "").strip()
     if arm_id:
         spec = get_arm_spec(arm_id)
@@ -305,7 +411,16 @@ def plan_targets(body):
                 payload = pg_plan_res["payload"]
                 summary = dict(pg_plan_res["summary"])
                 plan_id = pg_plan_res["plan_id"]
-                inter_arm = _check_partner_static_clearance(body, spec.arm_id, payload)
+                try:
+                    inter_arm = _check_partner_static_clearance(body, spec.arm_id, payload)
+                except GatewayError:
+                    mark_plan_rejected(plan_id)
+                    raise
+                if has_pose_override:
+                    payload["dry_run_only"] = True
+                    mark_plan_dry_run_only(plan_id)
+                if inter_arm is not None and isinstance(body.get("partner_static_q"), dict):
+                    remember_plan_partner_spec(plan_id, body["partner_static_q"])
                 summary["compute_s"] = round(time.time() - started, 3)
                 location, size = "pg:evidence.plan/%s" % plan_id, 0
             else:
@@ -315,6 +430,11 @@ def plan_targets(body):
                     raise GatewayError(str(error), 422) from error
                 inter_arm = _check_partner_static_clearance(body, spec.arm_id, payload)
                 plan_id = new_id()
+                if has_pose_override:
+                    payload["dry_run_only"] = True
+                    mark_plan_dry_run_only(plan_id)
+                if inter_arm is not None and isinstance(body.get("partner_static_q"), dict):
+                    remember_plan_partner_spec(plan_id, body["partner_static_q"])
                 summary["compute_s"] = round(time.time() - started, 3)
                 location, size = _save_plan_payload(plan_id, spec.arm_id, payload, summary)
             resp = {
@@ -326,6 +446,8 @@ def plan_targets(body):
                 "summary": summary,
                 "execute": execute_flag,
             }
+            if has_pose_override:
+                resp["dry_run_only"] = True
             if inter_arm is not None:
                 resp["inter_arm"] = inter_arm
             return resp
@@ -365,10 +487,16 @@ def plan_targets(body):
         plan_id = res["plan_id"]
         inter_arm = None
         if body.get("partner_static_q") is not None:
-            inter_arm = _check_partner_static_clearance(
-                body, "b601", _load_plan_payload(plan_id)
-            )
-            _remember_plan_partner(plan_id, body["partner_static_q"].get("arm"))
+            try:
+                inter_arm = _check_partner_static_clearance(
+                    body, "b601", _load_plan_payload(plan_id)
+                )
+            except GatewayError:
+                mark_plan_rejected(plan_id)
+                raise
+            remember_plan_partner_spec(plan_id, body["partner_static_q"])
+        if has_pose_override:
+            mark_plan_dry_run_only(plan_id)
         summary = res["summary"]
         summary["compute_s"] = round(time.time() - started, 2)
         if any(
@@ -386,6 +514,8 @@ def plan_targets(body):
                      time.time() - started)
         resp = {"ok": True, "id": plan_id, "path": "pg:evidence.plan/%s" % plan_id,
                 "bytes": 0, "summary": summary, "execute": execute_flag}
+        if has_pose_override:
+            resp["dry_run_only"] = True
         if inter_arm is not None:
             resp["inter_arm"] = inter_arm
         return resp
@@ -409,7 +539,10 @@ def plan_targets(body):
     inter_arm = _check_partner_static_clearance(body, "b601", payload)
     plan_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
     if inter_arm is not None and isinstance(body.get("partner_static_q"), dict):
-        _remember_plan_partner(plan_id, body["partner_static_q"].get("arm"))
+        remember_plan_partner_spec(plan_id, body["partner_static_q"])
+    if has_pose_override:
+        payload["dry_run_only"] = True
+        mark_plan_dry_run_only(plan_id)
     raw = json.dumps(payload, separators=(",", ":"))
     out_dir = cfg("OUT_DIR")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -449,9 +582,32 @@ def plan_targets(body):
         )
     resp = {"ok": True, "id": plan_id, "path": location, "bytes": size,
             "summary": summary, "execute": execute_flag}
+    if has_pose_override:
+        resp["dry_run_only"] = True
     if inter_arm is not None:
         resp["inter_arm"] = inter_arm
     return resp
+
+
+def _check_move_play_result(move_id: str, status: int, payload) -> dict:
+    """Validate edge `/play` result for `/move`, failing closed on HTTP error, ok=False, or stopped=True."""
+    pay_dict = payload if isinstance(payload, dict) else {}
+    stopped = bool(pay_dict.get("stopped"))
+    edge_failed = (pay_dict.get("ok") is False)
+    if status != 200 or stopped or edge_failed:
+        save_telemetry(move_id, pay_dict.get("telemetry"))
+        reason = str(
+            pay_dict.get("error")
+            or pay_dict.get("note")
+            or ("move aborted early via /stop" if stopped else "the edge refused the move")
+        )
+        logging.warning("edge aborted move %s (status=%s stopped=%s): %s", move_id, status, stopped, reason)
+        raise GatewayError(
+            reason,
+            409 if stopped else 502,
+            extra={"id": move_id, "stopped": stopped, "executed": False},
+        )
+    return pay_dict
 
 
 def move_one(body):
@@ -463,8 +619,19 @@ def move_one(body):
     no IK to fail, no singularity to cross, and no path that a collision check
     has not already approved against the capsule model.
     """
-    if not cfg("EXECUTE"):
+    if not isinstance(body, dict):
+        raise GatewayError("body must be a JSON object", 400)
+    shadow = parse_shadow_flag(body)
+    dry_run = parse_optional_bool(body, "dry_run", default=False)
+    if not shadow and not cfg("EXECUTE"):
         raise GatewayError("execution is disabled on this host (REBOT_EXECUTE=1 to allow it)", 403)
+    start_epoch = get_stop_epoch()
+    req_epoch = body.get("stop_epoch")
+    if req_epoch is not None:
+        if isinstance(req_epoch, bool) or not isinstance(req_epoch, int):
+            raise GatewayError("'stop_epoch' must be an integer", 400)
+        check_stop_epoch(req_epoch, context="move")
+
     requested_id = str(body.get("id") or "")
     if requested_id and not PLAN_ID.match(requested_id):
         raise GatewayError("'id' must look like %s, got %r" % (PLAN_ID.pattern, requested_id))
@@ -493,8 +660,19 @@ def move_one(body):
                          ", ".join("%+.3f" % v for v in pose))
         targets.append(pose)
 
+    # P1-13: Validate `hold` and `gripper` strictly before PG or file planning.
+    raw_hold = body.get("hold")
+    if raw_hold is None:
+        hold_val = 0.0
+    else:
+        if isinstance(raw_hold, bool) or not isinstance(raw_hold, (int, float)):
+            raise GatewayError("'hold' must be a finite number in [0, 30]", 400)
+        hold_val = float(raw_hold)
+        if not math.isfinite(hold_val) or hold_val < 0.0:
+            raise GatewayError("'hold' must be finite and >= 0", 400)
+    hold = max(0.0, min(30.0, hold_val))
+
     call_dump = getattr(facade(), "dump_pose", dump_pose)
-    call_edge = getattr(facade(), "edge_request", edge_request)
     current = call_dump()
     if not isinstance(current.get("q"), list) or len(current["q"]) < 6:
         raise GatewayError("the edge's pose has no q", 502)
@@ -507,15 +685,25 @@ def move_one(body):
         logging.info("start pose sagged %.1f mrad past a limit: clamped to the envelope",
                      1000.0 * excursion)
         q_from[:6] = np.clip(q_from[:6], lower, upper)
-    gripper = float(body["gripper"]) if "gripper" in body else float(q_from[6])
+
+    if "gripper" in body and body["gripper"] is not None:
+        raw_gripper = body["gripper"]
+        if isinstance(raw_gripper, bool) or not isinstance(raw_gripper, (int, float)):
+            raise GatewayError("'gripper' must be a finite number in [-0.1, 5.0]", 400)
+        gripper = float(raw_gripper)
+    else:
+        gripper = float(q_from[6])
+    if not math.isfinite(gripper) or not (-0.1 <= gripper <= 5.0):
+        raise GatewayError("'gripper' must be finite and in [-0.1, 5.0] (got %r)" % (gripper,), 400)
+
     kp_default = cfg("KP")
     kd_default = cfg("KD")
     play_timeout = cfg("PLAY_TIMEOUT")
+    arm_lock_id = str(cfg("PG_ARM") or "b601")
 
     mirror = current_pg_mirror()
     if mirror is not None:
-        opts = {"kp_spec": str(body.get("kp") or kp_default), "gripper": gripper,
-                "hold": max(0.0, min(30.0, float(body.get("hold") or 0.0)))}
+        opts = {"kp_spec": str(body.get("kp") or kp_default), "gripper": gripper, "hold": hold}
         if body.get("seconds") is not None:
             opts["seconds"] = body["seconds"]
         pose_arg = {"ids": current["ids"], "q": [float(v) for v in q_from]}
@@ -534,22 +722,38 @@ def move_one(body):
         hold = summary["hold"]
         applied = summary["sag_mrad"]
         location = "pg:evidence.plan/%s" % move_id
-        if body.get("dry_run"):
+        if dry_run:
             return {"ok": True, "id": move_id, "dry_run": True, "path": location,
                     "bytes": 0, "poses": summary["poses"],
                     "seconds": [round(float(v), 3) for v in seconds], "hold": hold,
                     "waypoints": len(trajectory["waypoints"]),
                     "duration_s": trajectory.get("duration_s")}
-        _check_edge_can_up()
+        if shadow:
+            audit = _audit_plan_for_shadow(trajectory)
+            return {
+                "ok": True,
+                "id": move_id,
+                "executed": False,
+                "shadow": True,
+                "stopped": False,
+                "path": location,
+                "poses": summary["poses"],
+                "waypoints": len(trajectory["waypoints"]),
+                "duration_s": trajectory.get("duration_s"),
+                "audit": audit,
+                "log": "shadow mode: move trajectory audited without commanding the arm",
+            }
         query = urllib.parse.urlencode({"kp": str(body.get("kp") or kp_default),
                                         "kd": str(body.get("kd") or kd_default)})
         total = sum(seconds) + hold * len(targets)
-        status, payload = call_edge("POST", "/play?" + query, body=trajectory,
-                                    timeout=max(play_timeout, 4.0 * total))
-        if status != 200:
-            save_telemetry(move_id, payload.get("telemetry"))
-            logging.warning("edge aborted move %s: %s", move_id, payload.get("error"))
-            raise GatewayError(payload.get("error", "the edge refused the move"), 502)
+        with acquire_arm_locks([arm_lock_id]):
+            check_stop_epoch(start_epoch, context="move %s" % move_id)
+            _check_edge_can_up(arm=arm_lock_id)
+            status, payload = _call_edge_request(
+                "POST", "/play?" + query, body=trajectory,
+                timeout=max(play_timeout, 4.0 * total), arm=arm_lock_id
+            )
+        payload = _check_move_play_result(move_id, status, payload)
         logging.info("moved (substrate) through %d pose(s), %.1f s, sag %s mrad",
                      len(targets), sum(seconds), applied)
         save_telemetry(move_id, payload.get("telemetry"))
@@ -572,8 +776,6 @@ def move_one(body):
                 "leg %d of the move dips within a link radius of the worktop; move the arm "
                 "clear first" % index, 422)
 
-    _check_edge_can_up()
-
     kp_spec = str(body.get("kp") or kp_default)
     kp = sweep.kp_vector(kp_spec)
     calib_dir = str(cfg("CALIB_DIR"))
@@ -591,6 +793,13 @@ def move_one(body):
         applied.append(round(1000.0 * float(np.max(np.abs(clipped - target))), 1))
 
     chain = [q_from[:6]] + commands
+    # P1-13: Re-verify path clearance on the final sag-compensated command chain too!
+    for index, (start, end) in enumerate(zip(chain, chain[1:]), start=1):
+        if not sweep.path_safe(start, end):
+            raise GatewayError(
+                "leg %d of the sag-compensated move dips within a link radius of the worktop; "
+                "move the arm clear first" % index, 422)
+
     wanted = [sweep.seconds_for(start, end) for start, end in zip(chain, chain[1:])]
     given = body.get("seconds")
     if unparked and isinstance(given, (list, tuple)):
@@ -601,11 +810,17 @@ def move_one(body):
         if len(given) != len(wanted):
             raise GatewayError("'seconds' must be one per leg (%d, got %d)"
                                % (len(wanted), len(given)))
-        seconds = [max(value, float(given[index])) for index, value in enumerate(wanted)]
+        parsed_given = []
+        for idx, gv in enumerate(given):
+            if isinstance(gv, bool) or not isinstance(gv, (int, float)) or not math.isfinite(float(gv)):
+                raise GatewayError("'seconds[%d]' must be a finite number" % idx, 400)
+            parsed_given.append(float(gv))
+        seconds = [max(value, parsed_given[index]) for index, value in enumerate(wanted)]
     else:
+        if isinstance(given, bool) or not isinstance(given, (int, float)) or not math.isfinite(float(given)):
+            raise GatewayError("'seconds' must be a finite number", 400)
         seconds = [max(value, float(given)) for value in wanted]
     seconds = [max(sweep.MIN_SECONDS, min(sweep.MAX_SECONDS, value)) for value in seconds]
-    hold = max(0.0, min(30.0, float(body.get("hold") or 0.0)))
     limits = [[float(lo), float(hi)] for lo, hi in b601_ik.LIMITS] + [[-0.1, 5.0]]
     points = [np.append(pose, gripper) for pose in chain]
     try:
@@ -626,24 +841,42 @@ def move_one(body):
     path = out_dir / ("%s.json" % move_id)
     path.write_text(raw, encoding="utf-8")
     location, size = str(path), path.stat().st_size
-    if body.get("dry_run"):
+    if dry_run:
         return {"ok": True, "id": move_id, "dry_run": True, "path": location,
                 "bytes": size, "poses": len(targets),
                 "seconds": [round(float(value), 3) for value in seconds], "hold": hold,
                 "waypoints": len(trajectory["waypoints"]),
                 "duration_s": trajectory.get("duration_s")}
+    if shadow:
+        audit = _audit_plan_for_shadow(trajectory)
+        return {
+            "ok": True,
+            "id": move_id,
+            "executed": False,
+            "shadow": True,
+            "stopped": False,
+            "path": location,
+            "bytes": size,
+            "poses": len(targets),
+            "waypoints": len(trajectory["waypoints"]),
+            "duration_s": trajectory.get("duration_s"),
+            "audit": audit,
+            "log": "shadow mode: move trajectory audited without commanding the arm",
+        }
 
     query = urllib.parse.urlencode({
         "kp": str(body.get("kp") or kp_default),
         "kd": str(body.get("kd") or kd_default),
     })
     total = sum(seconds) + hold * len(targets)
-    status, payload = call_edge("POST", "/play?" + query, body=trajectory,
-                                timeout=max(play_timeout, 4.0 * total))
-    if status != 200:
-        save_telemetry(move_id, payload.get("telemetry"))
-        logging.warning("edge aborted move %s: %s", move_id, payload.get("error"))
-        raise GatewayError(payload.get("error", "the edge refused the move"), 502)
+    with acquire_arm_locks([arm_lock_id]):
+        check_stop_epoch(start_epoch, context="move %s" % move_id)
+        _check_edge_can_up(arm=arm_lock_id)
+        status, payload = _call_edge_request(
+            "POST", "/play?" + query, body=trajectory,
+            timeout=max(play_timeout, 4.0 * total), arm=arm_lock_id
+        )
+    payload = _check_move_play_result(move_id, status, payload)
 
     logging.info("moved through %d pose(s), %.1f s of motion, held %.1f s each, "
                  "sag compensation %s mrad", len(targets), sum(seconds), hold, applied)
@@ -661,6 +894,26 @@ def move_one(body):
 
 def home_arm_request(body):
     """Plan (and optionally execute) a safe lift-then-fold return-home move for SO-101."""
+    if not isinstance(body, dict):
+        raise GatewayError("body must be a JSON object", 400)
+    dry_run = parse_optional_bool(body, "dry_run", default=False)
+    plan_only = parse_optional_bool(body, "plan_only", default=False)
+    shadow = parse_shadow_flag(body)
+    has_pose_override = body.get("pose") is not None
+    if has_pose_override and not (dry_run or plan_only or shadow):
+        raise GatewayError("'pose' override is only allowed for dry-run homing (dry_run=true)", 409)
+
+    execute_flag = cfg("EXECUTE")
+    if not (dry_run or plan_only or shadow) and not execute_flag:
+        raise GatewayError("execution is disabled on this host (REBOT_EXECUTE=1 to allow it)", 403)
+
+    start_epoch = get_stop_epoch()
+    req_epoch = body.get("stop_epoch")
+    if req_epoch is not None:
+        if isinstance(req_epoch, bool) or not isinstance(req_epoch, int):
+            raise GatewayError("'stop_epoch' must be an integer", 400)
+        check_stop_epoch(req_epoch, context="home")
+
     arm_id = str(body.get("arm") or "so101").strip().lower()
     spec = get_arm_spec(arm_id)
     if spec.kind != "so101":
@@ -690,7 +943,16 @@ def home_arm_request(body):
         payload = pg_home_res["payload"]
         summary = dict(pg_home_res["summary"])
         plan_id = pg_home_res["plan_id"]
-        inter_arm = _check_partner_static_clearance(body, spec.arm_id, payload)
+        try:
+            inter_arm = _check_partner_static_clearance(body, spec.arm_id, payload)
+        except GatewayError:
+            mark_plan_rejected(plan_id)
+            raise
+        if has_pose_override:
+            payload["dry_run_only"] = True
+            mark_plan_dry_run_only(plan_id)
+        if inter_arm is not None and isinstance(body.get("partner_static_q"), dict):
+            remember_plan_partner_spec(plan_id, body["partner_static_q"])
         summary["compute_s"] = round(time.time() - started, 3)
         location, size = "pg:evidence.plan/%s" % plan_id, 0
     else:
@@ -700,11 +962,15 @@ def home_arm_request(body):
             raise GatewayError(str(error), 422) from error
         inter_arm = _check_partner_static_clearance(body, spec.arm_id, payload)
         plan_id = new_id()
+        if has_pose_override:
+            payload["dry_run_only"] = True
+            mark_plan_dry_run_only(plan_id)
+        if inter_arm is not None and isinstance(body.get("partner_static_q"), dict):
+            remember_plan_partner_spec(plan_id, body["partner_static_q"])
         summary["compute_s"] = round(time.time() - started, 3)
         location, size = _save_plan_payload(plan_id, spec.arm_id, payload, summary)
 
-    execute_flag = cfg("EXECUTE")
-    if body.get("dry_run") or body.get("plan_only"):
+    if dry_run or plan_only:
         resp = {
             "ok": True,
             "id": plan_id,
@@ -715,19 +981,45 @@ def home_arm_request(body):
             "summary": summary,
             "execute": execute_flag,
         }
+        if has_pose_override:
+            resp["dry_run_only"] = True
         if inter_arm is not None:
             resp["inter_arm"] = inter_arm
         return resp
 
-    if not execute_flag:
-        raise GatewayError("execution is disabled on this host (REBOT_EXECUTE=1 to allow it)", 403)
-    exec_body = {"id": plan_id}
+    if shadow:
+        audit = _audit_plan_for_shadow(payload)
+        resp = {
+            "ok": True,
+            "id": plan_id,
+            "arm": spec.arm_id,
+            "executed": False,
+            "shadow": True,
+            "stopped": False,
+            "path": location,
+            "summary": summary,
+            "audit": audit,
+            "log": "shadow mode: home trajectory audited without commanding the arm",
+        }
+        if inter_arm is not None:
+            resp["inter_arm"] = inter_arm
+        return resp
+
+    arms_to_lock = [spec.arm_id]
+    if isinstance(body.get("partner_static_q"), dict) and body["partner_static_q"].get("arm"):
+        p_arm = str(body["partner_static_q"]["arm"]).strip()
+        if p_arm and p_arm != spec.arm_id:
+            arms_to_lock.append(p_arm)
+
+    exec_body = {"id": plan_id, "arm": spec.arm_id, "stop_epoch": start_epoch}
     if body.get("fast"):
         exec_body["fast"] = True
     if body.get("speed") is not None:
         exec_body["speed"] = body["speed"]
     call_exec = getattr(facade(), "execute_one", execute_one)
-    answer = call_exec(exec_body)
+    with acquire_arm_locks(arms_to_lock):
+        check_stop_epoch(start_epoch, context="home %s" % spec.arm_id)
+        answer = call_exec(exec_body)
     answer["arm"] = spec.arm_id
     answer["summary"] = summary
     if inter_arm is not None:

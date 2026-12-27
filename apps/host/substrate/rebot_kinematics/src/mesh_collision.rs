@@ -114,6 +114,13 @@ fn b601_hulls() -> &'static B601Hulls {
     })
 }
 
+/// True if `chain` contains all 10 standard B601 mesh link names.
+pub(crate) fn has_b601_links(chain: &k::Chain<f64>) -> bool {
+    B601_LINK_HULLS
+        .iter()
+        .all(|def| chain.find_link(def.name).is_some())
+}
+
 /// Collect world poses of all 10 B601 links from an already-updated `ArmModel`.
 /// Returns `None` if the URDF does not contain the standard B601 links (e.g. a
 /// synthetic test URDF).
@@ -148,7 +155,7 @@ pub(crate) fn mesh_self_clearance_current(arm: &ArmModel) -> Option<f64> {
         let signed = match query::contact(&poses[i], poly_a, &poses[j], poly_b, 0.25) {
             Ok(Some(contact)) => contact.dist,
             Ok(None) => query::distance(&poses[i], poly_a, &poses[j], poly_b)
-                .unwrap_or(f64::INFINITY),
+                .unwrap_or(f64::NEG_INFINITY),
             Err(_) => f64::NEG_INFINITY,
         };
         if !signed.is_finite() {
@@ -178,6 +185,9 @@ pub(crate) fn mesh_lowest_z_current(arm: &ArmModel) -> Option<f64> {
         let iso = &poses[idx];
         for pt in &hulls.links[idx].points {
             let z = (iso * pt).z;
+            if !z.is_finite() {
+                return Some(f64::NEG_INFINITY);
+            }
             if z < lowest {
                 lowest = z;
             }
@@ -346,10 +356,16 @@ pub(crate) fn so101_self_collision(
     for &(i, j) in SO101_CHECKED_PAIRS {
         let poly_a = &hulls.links[i].poly;
         let poly_b = &hulls.links[j].poly;
-        let signed = match query::contact(&poses[i], poly_a, &poses[j], poly_b, 0.25) {
+        let raw_signed = match query::contact(&poses[i], poly_a, &poses[j], poly_b, 0.25) {
             Ok(Some(c)) => c.dist,
-            Ok(None) => query::distance(&poses[i], poly_a, &poses[j], poly_b).unwrap_or(f64::INFINITY),
+            Ok(None) => query::distance(&poses[i], poly_a, &poses[j], poly_b)
+                .unwrap_or(f64::NEG_INFINITY),
             Err(_) => f64::NEG_INFINITY,
+        };
+        let signed = if raw_signed.is_finite() {
+            raw_signed
+        } else {
+            f64::NEG_INFINITY
         };
         if signed < min_signed {
             min_signed = signed;
@@ -361,13 +377,20 @@ pub(crate) fn so101_self_collision(
         let iso = &poses[idx];
         for pt in &hulls.links[idx].points {
             let z = (iso * pt).z;
+            if !z.is_finite() {
+                lowest_z = f64::NEG_INFINITY;
+                break;
+            }
             if z < lowest_z {
                 lowest_z = z;
             }
         }
+        if lowest_z == f64::NEG_INFINITY {
+            break;
+        }
     }
     So101SelfCheck {
-        collision: min_signed < -0.005,
+        collision: !min_signed.is_finite() || min_signed < -0.005,
         min_clearance_m: min_signed,
         pair: worst_pair,
         lowest_z_m: lowest_z,
@@ -421,11 +444,16 @@ pub(crate) fn inter_arm_clearance(
         let poly_b = &bh.links[i].poly;
         for j in 0..7 {
             let poly_s = &sh.links[j].poly;
-            let signed = match query::contact(&b_world[i], poly_b, &s_world[j], poly_s, 0.5) {
+            let raw_signed = match query::contact(&b_world[i], poly_b, &s_world[j], poly_s, 0.5) {
                 Ok(Some(c)) => c.dist,
                 Ok(None) => query::distance(&b_world[i], poly_b, &s_world[j], poly_s)
-                    .unwrap_or(f64::INFINITY),
+                    .unwrap_or(f64::NEG_INFINITY),
                 Err(_) => f64::NEG_INFINITY,
+            };
+            let signed = if raw_signed.is_finite() {
+                raw_signed
+            } else {
+                f64::NEG_INFINITY
             };
             if signed < min_signed {
                 min_signed = signed;
@@ -440,7 +468,7 @@ pub(crate) fn inter_arm_clearance(
     let tip_dist = (b_tip - s_tip).norm();
 
     InterArmCheck {
-        collision: min_signed <= 0.0,
+        collision: !min_signed.is_finite() || min_signed <= 0.0,
         min_clearance_m: min_signed,
         b601_link: best_b,
         so101_link: best_s,

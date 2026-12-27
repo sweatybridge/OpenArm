@@ -37,7 +37,7 @@ impl PlanCtx {
     }
 
     pub(super) fn gravity_urdf(&self, q6: &[f64]) -> [f64; 6] {
-        self.arm.gravity_urdf(q6, self.cfg.gravity)
+        self.arm.gravity_urdf(q6, &self.cfg)
     }
 
     pub(super) fn jacobian(&self, q6: &[f64], ee: &Isometry3<f64>) -> Matrix6<f64> {

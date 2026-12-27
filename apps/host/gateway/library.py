@@ -229,15 +229,16 @@ def fuse_task_skills(
 ) -> dict[str, Any]:
     """Fuse multiple skills into one chained `/sequence` payload.
 
-    Refuses incompatible `tool_axis` / `entry` combinations (those must run in
-    `sequential` mode so the arm can re-orient cleanly between skills), expands
-    per-step `repeat`, inserts a transit clearance arch between skills when
-    moving low over the tabletop, and enforces the 20-target sequence cap.
+    Refuses incompatible `arm_id` or `tool_axis` / `entry` combinations (those
+    must run in `sequential` or multi-arm `simultaneous`/`rendezvous` mode),
+    expands per-step `repeat`, inserts a transit clearance arch between skills
+    when moving low over the tabletop, and enforces the 20-target sequence cap.
     """
     fused_targets: list[dict[str, Any]] = []
     merged_options: dict[str, Any] = {}
     chosen_axis: str | None = None
     chosen_entry: str | None = None
+    chosen_arm: str | None = None
 
     for idx, step in enumerate(steps, start=1):
         sid = str(step["skill_id"])
@@ -245,6 +246,15 @@ def fuse_task_skills(
         if skill is None:
             raise LibraryNotFound(f"unknown skill_id {sid!r} in step {idx}")
         spec = skill.get("spec") or {}
+        prov = spec.get("provenance") if isinstance(spec.get("provenance"), Mapping) else {}
+        step_arm = str(skill.get("arm_id") or prov.get("arm_id") or "b601").strip().lower() or "b601"
+        if chosen_arm is None:
+            chosen_arm = step_arm
+        elif step_arm != chosen_arm:
+            raise LibraryError(
+                f"chained mode cannot fuse step {idx} ({sid!r}: arm={step_arm}) "
+                f"with earlier steps (arm={chosen_arm}); use mode='sequential' or 'simultaneous'/'rendezvous'"
+            )
         s_opts = dict(spec.get("options") or {})
         if isinstance(step.get("override_options"), Mapping):
             s_opts.update(step["override_options"])
@@ -292,6 +302,7 @@ def fuse_task_skills(
             f"chained task has {len(fused_targets)} targets (max {MAX_SKILL_TARGETS}); use mode='sequential'"
         )
     return {
+        "arm_id": chosen_arm or "b601",
         "targets": fused_targets,
         "options": merged_options,
     }
@@ -351,10 +362,12 @@ def enrich_skill(
     prov = spec.get("provenance") if isinstance(spec.get("provenance"), Mapping) else {}
     opts = spec.get("options") if isinstance(spec.get("options"), Mapping) else {}
     saved_fp = prov.get("rig_fingerprint")
-    out["rig_match"] = (
-        True if (not saved_fp or not current_rig_fingerprint)
-        else (str(saved_fp) == str(current_rig_fingerprint))
-    )
+    if not current_rig_fingerprint:
+        out["rig_match"] = False
+    elif not saved_fp:
+        out["rig_match"] = True
+    else:
+        out["rig_match"] = (str(saved_fp) == str(current_rig_fingerprint))
     out["target_count"] = len(spec.get("targets") or [])
     out["tool_axis"] = str(opts.get("tool_axis") or "z-")
     out["entry"] = str(opts.get("entry") or ("vertical" if out["tool_axis"] == "x+" else "front"))

@@ -242,14 +242,44 @@ def fit_eye_to_hand_tag(
         )
         val_rms = float(np.sqrt(np.mean(v_err ** 2)))
         val_max = float(np.max(v_err))
+        if not (math.isfinite(val_rms) and math.isfinite(val_max)):
+            raise ex.ExtrinsicsError("non-finite held-out reprojection error")
+        if val_rms > 6.0 or val_max > 12.0:
+            raise ex.ExtrinsicsError(
+                f"held-out eye-to-hand reprojection too large (val_rms={val_rms:.2f} px, val_max={val_max:.2f} px)"
+            )
+
+    T_base_cam = ex.invert(T_cb)
+    if not (np.all(np.isfinite(T_base_cam)) and np.all(np.isfinite(T_et))):
+        raise ex.ExtrinsicsError("solved eye-to-hand transform contains non-finite values")
+    cam_pos = T_base_cam[:3, 3]
+    if float(cam_pos[2]) < 0.0:
+        raise ex.ExtrinsicsError(
+            f"solved camera position is below the base plane (z={float(cam_pos[2]):.3f} m)"
+        )
+    cam_dist = float(np.linalg.norm(cam_pos))
+    if cam_dist > float(ex.MAX_CAMERA_M):
+        raise ex.ExtrinsicsError(
+            f"solved camera distance {cam_dist:.3f} m exceeds MAX_CAMERA_M ({ex.MAX_CAMERA_M} m)"
+        )
+    tip_dist = float(np.linalg.norm(T_et[:3, 3]))
+    if tip_dist > float(ex.MAX_TIP_M):
+        raise ex.ExtrinsicsError(
+            f"solved end-to-tag offset {tip_dist:.3f} m exceeds MAX_TIP_M ({ex.MAX_TIP_M} m)"
+        )
+
+    fit_rms = float(np.sqrt(np.mean(fit_err ** 2)))
+    fit_max = float(np.max(fit_err))
+    if not (math.isfinite(fit_rms) and math.isfinite(fit_max)):
+        raise ex.ExtrinsicsError("non-finite eye-to-hand fit reprojection error")
 
     return EyeToHandResult(
-        T_base_cam=ex.invert(T_cb),
+        T_base_cam=T_base_cam,
         T_cam_base=T_cb,
         T_end_tag=T_et,
         condition_number=round(cond, 3),
-        fit_rms_px=round(float(np.sqrt(np.mean(fit_err ** 2))), 4),
-        fit_max_px=round(float(np.max(fit_err)), 4),
+        fit_rms_px=round(fit_rms, 4),
+        fit_max_px=round(fit_max, 4),
         val_rms_px=None if val_rms is None else round(val_rms, 4),
         val_max_px=None if val_max is None else round(val_max, 4),
         rot_spread_deg=[round(float(v), 2) for v in rot_spread],

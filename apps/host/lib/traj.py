@@ -133,8 +133,46 @@ def waypoint(t, q, tau=None):
             "tau": [float(v) for v in tau] if tau is not None else None}
 
 
+def default_limits(n_joints: int = 7) -> list[list[float]]:
+    """Default joint limits from B601 URDF (+ motor-7 gripper [-0.1, 5.0] for 7-joint)."""
+    base = [[float(lo), float(hi)] for lo, hi in b601_ik.LIMITS]
+    if n_joints == len(base):
+        return base
+    if n_joints == len(base) + 1:
+        return base + [[-0.1, 5.0]]
+    raise ValueError("unsupported joint count for default limits: %d" % n_joints)
+
+
+def _validate_hz(control_hz) -> float:
+    if control_hz is None or isinstance(control_hz, bool):
+        raise ValueError("control_hz must be a finite number in [%.1f, %.1f]" % (MIN_HZ, MAX_HZ))
+    hz = float(control_hz)
+    if not math.isfinite(hz) or not (MIN_HZ <= hz <= MAX_HZ):
+        raise ValueError("control_hz %.4g is outside [%.1f, %.1f]" % (hz, MIN_HZ, MAX_HZ))
+    return hz
+
+
+def _validate_positive_seconds(seconds, label="seconds") -> float:
+    if isinstance(seconds, bool):
+        raise ValueError("%s must be a finite positive number" % label)
+    val = float(seconds)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError("%s must be finite and > 0, got %r" % (label, seconds))
+    return val
+
+
+def _validate_nonneg_seconds(seconds, label="hold_s") -> float:
+    if isinstance(seconds, bool):
+        raise ValueError("%s must be a finite non-negative number" % label)
+    val = float(seconds)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError("%s must be finite and >= 0, got %r" % (label, seconds))
+    return val
+
+
 def build(waypoints, control_hz, limits, steps, extra=None, hold_start=None, hold_end=None, friction_scale=None):
     """Assemble the JSON the edge player reads, with no NaNs and no None tau."""
+    hz = _validate_hz(control_hz)
     cleaned = []
     for point in waypoints:
         entry = {"t": float(point["t"]), "q": [float(v) for v in point["q"]]}
@@ -189,13 +227,18 @@ def build(waypoints, control_hz, limits, steps, extra=None, hold_start=None, hol
                 updated.append(round(val, 6))
             entry["tau"] = updated
 
+    if limits is None:
+        resolved_limits = default_limits(len(IDS))
+    else:
+        resolved_limits = [[float(lo), float(hi)] for lo, hi in limits]
+
     payload = {
         "format": FORMAT,
         "version": VERSION,
         "created": _now(),
-        "control_hz": float(control_hz),
+        "control_hz": hz,
         "ids": list(IDS),
-        "limits": [[float(lo), float(hi)] for lo, hi in limits] if (limits is not None and len(limits) > 0) else None,
+        "limits": resolved_limits,
         "steps": steps,
         "duration_s": float(cleaned[-1]["t"]) if cleaned else 0.0,
         "waypoints": cleaned,
@@ -236,11 +279,15 @@ def joint_move(q_from, q_to, seconds, control_hz=None, hold_s=0.4, limits=None, 
                          % (len(IDS), q_from.shape, q_to.shape))
     if not np.all(np.isfinite(q_from)) or not np.all(np.isfinite(q_to)):
         raise ValueError("joint angles must be finite")
+    sec = _validate_positive_seconds(seconds, "seconds")
+    hold_val = _validate_nonneg_seconds(hold_s, "hold_s")
+    hz = _validate_hz(DEFAULT_HZ if control_hz is None else control_hz)
+    if limits is None:
+        limits = default_limits(len(IDS))
     travel = float(np.max(np.abs(q_to - q_from)))
     if travel < 1e-6:
-        seconds = max(0.2, float(seconds))
-    hz = float(DEFAULT_HZ if control_hz is None else control_hz)
-    count = max(2, int(round(max(0.2, float(seconds)) * hz)))
+        sec = max(0.2, sec)
+    count = max(2, int(round(max(0.2, sec) * hz)))
     period = 1.0 / hz
 
     waypoints = [waypoint(0.0, q_from)]
@@ -249,17 +296,17 @@ def joint_move(q_from, q_to, seconds, control_hz=None, hold_s=0.4, limits=None, 
         time_now += period
         fraction = ease_fraction(index / count, count / hz)
         waypoints.append(waypoint(time_now, q_from + (q_to - q_from) * fraction))
-    for _ in range(max(1, int(round(float(hold_s) * hz)))):
+    for _ in range(max(1, int(round(hold_val * hz)))):
         time_now += period
         waypoints.append(waypoint(time_now, q_to))
 
     try:
         return build(waypoints, hz, limits,
-                     label or ("joint move %.2f rad over %.1f s" % (travel, seconds)))
+                     label or ("joint move %.2f rad over %.1f s" % (travel, sec)))
     except ValueError as error:
         raise ValueError("%s (slow the move down: %.2f rad over %.1f s is %.2f rad per "
                          "waypoint at cruise, the limit is %.2f)"
-                         % (error, travel, seconds,
+                         % (error, travel, sec,
                             travel / max(1.0, count - RAMP_S * hz),
                             MAX_JOINT_STEP)) from error
 
@@ -278,13 +325,23 @@ def joint_sequence(poses, seconds, hold_s=0.4, control_hz=None, limits=None, lab
     points = [np.asarray(pose, dtype=float).reshape(-1) for pose in poses]
     if len(points) < 2:
         raise ValueError("a sequence needs at least two poses, got %d" % len(points))
-    durations = [float(value) for value in seconds] if np.ndim(seconds) else \
-        [float(seconds)] * (len(points) - 1)
+    for idx, pt in enumerate(points):
+        if pt.size != len(IDS) or not np.all(np.isfinite(pt)):
+            raise ValueError("pose %d must have %d finite joint angles" % (idx, len(IDS)))
+    if np.ndim(seconds):
+        durations = [_validate_positive_seconds(value, "seconds[%d]" % i)
+                     for i, value in enumerate(seconds)]
+    else:
+        s_val = _validate_positive_seconds(seconds, "seconds")
+        durations = [s_val] * (len(points) - 1)
     if len(durations) != len(points) - 1:
         raise ValueError("%d durations for %d legs" % (len(durations), len(points) - 1))
-    hz = float(DEFAULT_HZ if control_hz is None else control_hz)
+    hold_val = _validate_nonneg_seconds(hold_s, "hold_s")
+    hz = _validate_hz(DEFAULT_HZ if control_hz is None else control_hz)
+    if limits is None:
+        limits = default_limits(len(IDS))
     period = 1.0 / hz
-    hold = max(1, int(round(max(0.0, float(hold_s)) * hz)))
+    hold = max(1, int(round(hold_val * hz)))
 
     waypoints = [waypoint(0.0, points[0])]
     now = 0.0
@@ -525,14 +582,20 @@ def validate(payload):
         raise ValueError("waypoint times are not monotonic")
 
     limits = payload.get("limits")
-    if limits and len(limits) == len(ids):
-        for joint, (lo, hi) in enumerate(limits):
-            if not (math.isfinite(lo) and math.isfinite(hi)) or lo > hi:
-                raise ValueError("limits[%d] is not a valid [lower, upper] pair" % joint)
-            column = [point["q"][joint] for point in waypoints]
-            if min(column) < lo - LIMIT_TOL or max(column) > hi + LIMIT_TOL:
-                raise ValueError("joint %d leaves its limit [%.3f, %.3f]: %.3f..%.3f"
-                                 % (ids[joint], lo, hi, min(column), max(column)))
+    if not isinstance(limits, (list, tuple)) or len(limits) != len(ids):
+        raise ValueError(
+            "limits must be provided with %d [lower, upper] pairs, got %r"
+            % (len(ids), None if limits is None else len(limits)))
+    for joint, pair in enumerate(limits):
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise ValueError("limits[%d] must be a [lower, upper] pair" % joint)
+        lo, hi = float(pair[0]), float(pair[1])
+        if not (math.isfinite(lo) and math.isfinite(hi)) or lo > hi:
+            raise ValueError("limits[%d] is not a valid [lower, upper] pair" % joint)
+        column = [point["q"][joint] for point in waypoints]
+        if min(column) < lo - LIMIT_TOL or max(column) > hi + LIMIT_TOL:
+            raise ValueError("joint %d leaves its limit [%.3f, %.3f]: %.3f..%.3f"
+                             % (ids[joint], lo, hi, min(column), max(column)))
 
     for index, (a, b) in enumerate(zip(waypoints, waypoints[1:])):
         step = max(abs(x - y) for x, y in zip(a["q"], b["q"]))
@@ -546,17 +609,14 @@ def validate(payload):
                 raise ValueError("joint %d at waypoint %d is %+.3f rad, outside the MIT range"
                                  % (ids[joint], index, q))
 
-    hz = float(payload.get("control_hz") or 20.0)
-    if not math.isfinite(hz):
-        raise ValueError("control_hz is not finite")
+    hz = _validate_hz(payload.get("control_hz"))
 
     # The velocity must agree with the step gate: the fastest motion 0.5 rad
-    # per waypoint permits at this rate is MAX_JOINT_STEP * hz (the player
-    # clamps hz to [MIN_HZ, MAX_HZ] first, so mirror that). A v that outruns
+    # per waypoint permits at this rate is MAX_JOINT_STEP * hz. A v that outruns
     # the q series is corrupt, and the MIT frame would silently clip it.
     # The 0.1% slack absorbs the six-decimal rounding of waypoint times.
     if any(has_v):
-        ceiling = MAX_JOINT_STEP * max(MIN_HZ, min(MAX_HZ, hz)) * 1.001 + 1e-6
+        ceiling = MAX_JOINT_STEP * hz * 1.001 + 1e-6
         for index, point in enumerate(waypoints):
             for joint, value in enumerate(point["v"]):
                 if abs(value) > ceiling:

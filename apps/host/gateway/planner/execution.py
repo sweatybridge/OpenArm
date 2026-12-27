@@ -14,17 +14,25 @@ import probe_telemetry
 import sweep
 import uncap_probe
 
-from .edge import dump_pose, edge_request, get_arm_registry, get_arm_spec
+from .edge import _call_edge_request, dump_pose, edge_request, get_arm_registry, get_arm_spec
 from .state import (
     GatewayError,
     PLAN_ID,
     ROOT,
     _get_plan_partner,
     _load_plan_payload,
+    acquire_arm_locks,
     cfg,
+    check_stop_epoch,
     current_pg_mirror,
     facade,
+    get_plan_partner_spec,
+    get_stop_epoch,
+    is_plan_dry_run_only,
+    is_plan_rejected,
+    parse_shadow_flag,
     save_telemetry,
+    try_consume_plan,
 )
 
 GRIPPER_FORCE_PROFILES = {
@@ -32,6 +40,8 @@ GRIPPER_FORCE_PROFILES = {
     "standard": 2.2,  # plastic bottles, boxes, everyday bench objects
     "firm": 3.5,      # heavy/dense rigid tools and full containers
 }
+
+PARTNER_DRIFT_TOL_RAD = 0.05
 
 
 def _audit_plan_for_shadow(trajectory):
@@ -141,14 +151,91 @@ def _b601_play_query(body) -> str:
     return urllib.parse.urlencode(params)
 
 
+def _verify_live_partner_pose(partner_spec: dict, call_dump) -> None:
+    """Re-verify that a stationary partner arm has not drifted since planning."""
+    partner_arm = str(partner_spec.get("arm") or "").strip()
+    planned_q = partner_spec.get("q")
+    if not partner_arm or not isinstance(planned_q, list) or not planned_q:
+        return
+    reg = get_arm_registry()
+    if partner_arm not in reg:
+        raise GatewayError("partner arm '%s' is not configured; cannot verify clearance" % partner_arm, 503)
+    p_spec = reg[partner_arm]
+    try:
+        live = call_dump(arm=partner_arm, timeout=3.0)
+    except Exception as exc:  # noqa: BLE001
+        raise GatewayError(
+            "cannot verify live partner pose for '%s' before execution: %s" % (partner_arm, exc),
+            503,
+        ) from exc
+    live_q = live.get("q") if isinstance(live, dict) else None
+    n_arm = 5 if p_spec.kind == "so101" else 6
+    if not isinstance(live_q, list) or len(live_q) < n_arm or len(planned_q) < n_arm:
+        raise GatewayError("partner arm '%s' returned malformed pose; refusing execution" % partner_arm, 502)
+    diffs = []
+    for idx in range(n_arm):
+        lv = float(live_q[idx])
+        pv = float(planned_q[idx])
+        if not (math.isfinite(lv) and math.isfinite(pv)):
+            raise GatewayError("partner arm '%s' returned non-finite joint angle" % partner_arm, 502)
+        diffs.append(abs(lv - pv))
+    max_diff = max(diffs) if diffs else 0.0
+    if max_diff > PARTNER_DRIFT_TOL_RAD:
+        raise GatewayError(
+            "partner arm '%s' moved %.3f rad since planning (limit %.3f rad): re-plan before executing"
+            % (partner_arm, max_diff, PARTNER_DRIFT_TOL_RAD),
+            409,
+        )
+
+
 def execute_one(body):
-    shadow = bool(body.get("shadow")) or cfg("SHADOW")
+    if not isinstance(body, dict):
+        raise GatewayError("body must be a JSON object", 400)
+    shadow = parse_shadow_flag(body)
     if not shadow and not cfg("EXECUTE"):
         raise GatewayError("execution is disabled on this host (REBOT_EXECUTE=1 to allow it)", 403)
     plan_id = str(body.get("id") or "")
     if not PLAN_ID.match(plan_id):
         raise GatewayError("'id' must be a plan id")
+    if is_plan_rejected(plan_id):
+        raise GatewayError("plan %s was rejected by safety checks and cannot be executed" % plan_id, 409)
     trajectory = _load_plan_payload(plan_id)
+
+    # P0-4: Strict arm identity check — never misroute a trajectory to a different arm or kind.
+    req_arm = str(body.get("arm") or "").strip()
+    traj_arm_id = str(trajectory.get("arm_id") or "").strip()
+    traj_arm_kind = str(trajectory.get("arm_kind") or "").strip().lower()
+    if req_arm:
+        req_spec = get_arm_spec(req_arm)
+        if traj_arm_id and req_arm != traj_arm_id:
+            raise GatewayError(
+                "requested arm '%s' disagrees with plan %s arm_id '%s'" % (req_arm, plan_id, traj_arm_id),
+                409,
+            )
+        if traj_arm_kind and req_spec.kind != traj_arm_kind:
+            raise GatewayError(
+                "requested arm '%s' (kind=%s) disagrees with plan %s arm_kind '%s'"
+                % (req_arm, req_spec.kind, plan_id, traj_arm_kind),
+                409,
+            )
+        if not traj_arm_id and not traj_arm_kind:
+            n_ids = len(trajectory.get("ids") or [])
+            if (n_ids == 7 and req_spec.kind == "so101") or (n_ids == 6 and req_spec.kind == "b601"):
+                raise GatewayError(
+                    "requested arm '%s' (kind=%s) disagrees with plan %s joint count (%d)"
+                    % (req_arm, req_spec.kind, plan_id, n_ids),
+                    409,
+                )
+
+    arm_id = req_arm or traj_arm_id or ("so101" if traj_arm_kind == "so101" else "b601")
+    spec = get_arm_spec(arm_id)
+    if traj_arm_kind and spec.kind != traj_arm_kind:
+        raise GatewayError(
+            "resolved arm '%s' (kind=%s) disagrees with plan %s arm_kind '%s'"
+            % (spec.arm_id, spec.kind, plan_id, traj_arm_kind),
+            409,
+        )
+
     if shadow:
         audit = _audit_plan_for_shadow(trajectory)
         logging.info("shadow mode plan %s: audit_ok=%s warnings=%d",
@@ -156,6 +243,7 @@ def execute_one(body):
         return {
             "ok": True,
             "id": plan_id,
+            "arm": spec.arm_id,
             "executed": False,
             "shadow": True,
             "stopped": False,
@@ -163,12 +251,27 @@ def execute_one(body):
             "audit": audit,
             "log": "shadow mode: trajectory audited without commanding the arm",
         }
-    arm_id = str(
-        body.get("arm")
-        or trajectory.get("arm_id")
-        or ("so101" if trajectory.get("arm_kind") == "so101" else "b601")
-    ).strip()
-    spec = get_arm_spec(arm_id)
+
+    # P1-8: Refuse to execute plans generated from synthetic caller-supplied start poses.
+    if is_plan_dry_run_only(plan_id, trajectory):
+        raise GatewayError(
+            "plan %s was created with a synthetic 'pose' override and is dry-run only" % plan_id,
+            409,
+        )
+
+    start_epoch = get_stop_epoch()
+    req_epoch = body.get("stop_epoch")
+    if req_epoch is not None:
+        if isinstance(req_epoch, bool) or not isinstance(req_epoch, int):
+            raise GatewayError("'stop_epoch' must be an integer", 400)
+        check_stop_epoch(req_epoch, context="plan %s" % plan_id)
+
+    partner_spec = get_plan_partner_spec(plan_id)
+    partner_arm = (partner_spec or {}).get("arm") or _get_plan_partner(plan_id)
+    arms_to_lock = [spec.arm_id]
+    if partner_arm and partner_arm != spec.arm_id:
+        arms_to_lock.append(str(partner_arm))
+
     probe_plan = None
     so101_baseline_loads = None
     so101_probe_samples: list[dict] = []
@@ -176,61 +279,71 @@ def execute_one(body):
     poll_stop = threading.Event()
     poll_thread = None
     play_timeout = cfg("PLAY_TIMEOUT")
-    call_edge = getattr(facade(), "edge_request", edge_request)
     call_dump = getattr(facade(), "dump_pose", dump_pose)
-    if spec.kind == "so101":
-        qparams = {}
-        if body.get("fast"):
-            qparams["fast"] = "1"
-        if body.get("speed") is not None:
-            qparams["speed"] = str(body["speed"])
-        path = "/play" + (("?" + urllib.parse.urlencode(qparams)) if qparams else "")
-        status, payload = call_edge("POST", path, body=trajectory, timeout=play_timeout, arm=spec.arm_id)
-    else:
-        query = _b601_play_query(body)
-        probe_plan = probe_telemetry.detect_probe_plan(trajectory)
-        raw_mon = body.get("monitor_partner")
-        has_partner_plan = _get_plan_partner(plan_id) == "so101"
-        should_poll_partner = (
-            probe_plan is not None
-            and probe_plan.get("monitor_partner")
-            and raw_mon is not False
-            and (
-                raw_mon is True
-                or has_partner_plan
-                or probe_plan.get("probe_kind") == "twist_detachment"
+
+    with acquire_arm_locks(arms_to_lock):
+        check_stop_epoch(start_epoch, context="plan %s" % plan_id)
+        if partner_spec is not None:
+            _verify_live_partner_pose(partner_spec, call_dump)
+            check_stop_epoch(start_epoch, context="plan %s" % plan_id)
+        if not try_consume_plan(plan_id):
+            raise GatewayError("plan %s has already been executed; plan again" % plan_id, 409)
+
+        if spec.kind == "so101":
+            qparams = {}
+            if body.get("fast"):
+                qparams["fast"] = "1"
+            if body.get("speed") is not None:
+                qparams["speed"] = str(body["speed"])
+            path = "/play" + (("?" + urllib.parse.urlencode(qparams)) if qparams else "")
+            status, payload = _call_edge_request("POST", path, body=trajectory, timeout=play_timeout, arm=spec.arm_id)
+        else:
+            query = _b601_play_query(body)
+            probe_plan = probe_telemetry.detect_probe_plan(trajectory)
+            raw_mon = body.get("monitor_partner")
+            has_partner_plan = partner_arm == "so101"
+            should_poll_partner = (
+                probe_plan is not None
+                and probe_plan.get("monitor_partner")
+                and raw_mon is not False
+                and (
+                    raw_mon is True
+                    or has_partner_plan
+                    or probe_plan.get("probe_kind") == "twist_detachment"
+                )
             )
-        )
-        if should_poll_partner:
-            reg = get_arm_registry()
-            if "so101" in reg:
-                try:
-                    partner_pose = call_dump(arm="so101", timeout=1.0)
-                    if isinstance(partner_pose.get("load_pct"), list):
-                        loads = [float(v) for v in partner_pose["load_pct"]]
-                        if all(math.isfinite(v) for v in loads):
-                            so101_baseline_loads = loads
-                except Exception as exc:  # noqa: BLE001 - best-effort load sampling; collision already checked at /plan
-                    logging.debug("execute_one: could not read SO-101 baseline loads for probe: %s", exc)
-                if so101_baseline_loads is not None:
-                    poll_thread = threading.Thread(
-                        target=uncap_probe.poll_partner_loads,
-                        args=(
-                            lambda: call_dump(arm="so101", timeout=1.0),
-                            poll_stop,
-                            time.monotonic(),
-                            so101_probe_samples,
-                        ),
-                        kwargs={"lock": so101_samples_lock},
-                        daemon=True,
-                    )
-                    poll_thread.start()
-        try:
-            status, payload = call_edge("POST", "/play?" + query, body=trajectory, timeout=play_timeout)
-        finally:
-            if poll_thread is not None:
-                poll_stop.set()
-                poll_thread.join(timeout=2.0)
+            if should_poll_partner:
+                reg = get_arm_registry()
+                if "so101" in reg:
+                    try:
+                        partner_pose = call_dump(arm="so101", timeout=1.0)
+                        if isinstance(partner_pose.get("load_pct"), list):
+                            loads = [float(v) for v in partner_pose["load_pct"]]
+                            if all(math.isfinite(v) for v in loads):
+                                so101_baseline_loads = loads
+                    except Exception as exc:  # noqa: BLE001 - best-effort load sampling; collision already checked at /plan
+                        logging.debug("execute_one: could not read SO-101 baseline loads for probe: %s", exc)
+                    if so101_baseline_loads is not None:
+                        poll_thread = threading.Thread(
+                            target=uncap_probe.poll_partner_loads,
+                            args=(
+                                lambda: call_dump(arm="so101", timeout=1.0),
+                                poll_stop,
+                                time.monotonic(),
+                                so101_probe_samples,
+                            ),
+                            kwargs={"lock": so101_samples_lock},
+                            daemon=True,
+                        )
+                        poll_thread.start()
+            try:
+                status, payload = _call_edge_request(
+                    "POST", "/play?" + query, body=trajectory, timeout=play_timeout, arm=spec.arm_id
+                )
+            finally:
+                if poll_thread is not None:
+                    poll_stop.set()
+                    poll_thread.join(timeout=2.0)
     if status != 200:
         # Same rule as /move: an aborted playback's log is evidence, not noise.
         save_telemetry(plan_id, payload.get("telemetry"))

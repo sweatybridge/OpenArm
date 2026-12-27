@@ -309,6 +309,103 @@ fn append_segment(waypoints: &mut Vec<(f64, [f64; 6])>, q_from: [f64; 6], q_to: 
     }
 }
 
+const SO101_SELF_RADII: [f64; 6] = [0.032, 0.022, 0.020, 0.018, 0.016, 0.018];
+const SO101_SELF_PAIRS: [(usize, usize); 5] = [(0, 3), (0, 4), (0, 5), (1, 5), (2, 5)];
+const SO101_BODY_RADIUS_M: f64 = 0.018;
+const SO101_DESCENT_TOL_M: f64 = 5e-4;
+
+fn seg_seg_dist3(a0: [f64; 3], a1: [f64; 3], b0: [f64; 3], b1: [f64; 3]) -> f64 {
+    let va0 = Vector3::new(a0[0], a0[1], a0[2]);
+    let va1 = Vector3::new(a1[0], a1[1], a1[2]);
+    let vb0 = Vector3::new(b0[0], b0[1], b0[2]);
+    let vb1 = Vector3::new(b1[0], b1[1], b1[2]);
+    let u = va1 - va0;
+    let v = vb1 - vb0;
+    let w = va0 - vb0;
+    let a = u.dot(&u);
+    let b = u.dot(&v);
+    let c = v.dot(&v);
+    let d = u.dot(&w);
+    let e = v.dot(&w);
+    let denom = a * c - b * b;
+    let eps = 1e-10;
+    let mut sc = if denom < eps { 0.0 } else { (b * e - c * d) / denom };
+    sc = sc.clamp(0.0, 1.0);
+    let mut tc = if c > eps { (b * sc + e) / c } else { 0.0 };
+    tc = tc.clamp(0.0, 1.0);
+    sc = if a > eps { (b * tc - d) / a } else { 0.0 };
+    sc = sc.clamp(0.0, 1.0);
+    ((va0 + u * sc) - (vb0 + v * tc)).norm()
+}
+
+fn check_so101_waypoints_safe(
+    waypoints: &[(f64, [f64; 6])],
+    tip_floor_z: f64,
+    require_exit_floor: bool,
+    context: &str,
+) {
+    if waypoints.is_empty() {
+        return;
+    }
+    let mut prev_body_z: Option<f64> = None;
+    let mut prev_tip_z: Option<f64> = None;
+    for (idx, &(_, q)) in waypoints.iter().enumerate() {
+        let q5 = [q[0], q[1], q[2], q[3], q[4]];
+        if !q5.iter().all(|v| v.is_finite()) {
+            panic!("SO-101 {context} waypoint {idx} has non-finite joint angles");
+        }
+        let (_, pts) = forward_mat(&q5);
+        for &(i, j) in &SO101_SELF_PAIRS {
+            let d = seg_seg_dist3(pts[i], pts[i + 1], pts[j], pts[j + 1]);
+            let clr = d - SO101_SELF_RADII[i] - SO101_SELF_RADII[j];
+            if !clr.is_finite() || clr < 0.0 {
+                panic!(
+                    "SO-101 {context} waypoint {idx} self-collision between links {i} and {j} (clearance {:.1} mm)",
+                    clr * 1000.0
+                );
+            }
+        }
+        let body_z = pts[2..=5]
+            .iter()
+            .map(|p| p[2] - SO101_BODY_RADIUS_M)
+            .fold(f64::INFINITY, f64::min);
+        let tip_z = pts[6][2];
+        if !body_z.is_finite() || !tip_z.is_finite() {
+            panic!("SO-101 {context} waypoint {idx} produced non-finite link heights");
+        }
+        if let Some(pb) = prev_body_z {
+            if body_z < 0.0 && body_z < pb - SO101_DESCENT_TOL_M {
+                panic!(
+                    "SO-101 {context} waypoint {idx} dips arm body below worktop ({:.1} mm)",
+                    body_z * 1000.0
+                );
+            }
+        }
+        if let Some(pt) = prev_tip_z {
+            if tip_z < tip_floor_z && tip_z < pt - SO101_DESCENT_TOL_M {
+                panic!(
+                    "SO-101 {context} waypoint {idx} descends tip below worktop/min_z floor ({:.1} mm < {:.1} mm)",
+                    tip_z * 1000.0,
+                    tip_floor_z * 1000.0
+                );
+            }
+        }
+        prev_body_z = Some(body_z);
+        prev_tip_z = Some(tip_z);
+    }
+    if require_exit_floor {
+        if let Some(end_tip) = prev_tip_z {
+            if end_tip < tip_floor_z - SO101_DESCENT_TOL_M {
+                panic!(
+                    "SO-101 {context} ends with tip below worktop/min_z floor ({:.1} mm < {:.1} mm)",
+                    end_tip * 1000.0,
+                    tip_floor_z * 1000.0
+                );
+            }
+        }
+    }
+}
+
 fn validate_start_q6(start_q: &[f64]) -> ([f64; 6], [[f64; 2]; 6]) {
     let q_cur = match start_q.len() {
         5 => [start_q[0], start_q[1], start_q[2], start_q[3], start_q[4], GRIPPER_OPEN],
@@ -476,8 +573,15 @@ fn parse_base_pose_opt(opts: &serde_json::Map<String, Value>) -> Option<[f64; 6]
 pub fn plan_so101_home_json(start_q: &[f64], options: &Value) -> Value {
     let empty = serde_json::Map::new();
     let opts = options.as_object().unwrap_or(&empty);
-    let hz = (opt_f64(opts, "hz", 50.0).round() as usize).clamp(5, 200);
+    let hz_raw = opt_f64(opts, "hz", 50.0);
+    if !(5.0..=200.0).contains(&hz_raw) {
+        panic!("SO-101 hz ({hz_raw}) must be finite in [5, 200]");
+    }
+    let hz = hz_raw.round() as usize;
     let move_s = opt_f64(opts, "move_s", 1.5);
+    if !(0.2..=60.0).contains(&move_s) {
+        panic!("SO-101 move_s ({move_s}) must be finite in [0.2, 60.0] s");
+    }
     let gripper_s = opt_f64(opts, "gripper_s", GRIPPER_STROKE_S);
     if !(0.2..=15.0).contains(&gripper_s) {
         panic!("SO-101 gripper_s ({gripper_s}) must be finite in [0.2, 15.0] s");
@@ -498,12 +602,14 @@ pub fn plan_so101_home_json(start_q: &[f64], options: &Value) -> Value {
     if waypoints.len() < 2 {
         append_segment(&mut waypoints, q_end, q_end, 0.2, hz);
     }
+    let (t_start, _) = forward_mat(&[q_start[0], q_start[1], q_start[2], q_start[3], q_start[4]]);
+    let (t_end, _) = forward_mat(&[q_end[0], q_end[1], q_end[2], q_end[3], q_end[4]]);
+    let home_tip_floor = t_start[(2, 3)].min(t_end[(2, 3)]).min(0.01) - 0.003;
+    check_so101_waypoints_safe(&waypoints, home_tip_floor, false, "return-home");
     let mut hold_windows: Vec<Value> = Vec::new();
     if start_delay_s > 0.0 {
         prepend_dwell(&mut waypoints, &mut hold_windows, start_delay_s, hz);
     }
-    let (t_start, _) = forward_mat(&[q_start[0], q_start[1], q_start[2], q_start[3], q_start[4]]);
-    let (t_end, _) = forward_mat(&[q_end[0], q_end[1], q_end[2], q_end[3], q_end[4]]);
     let start_tcp = [round_n(t_start[(0, 3)], 5), round_n(t_start[(1, 3)], 5), round_n(t_start[(2, 3)], 5)];
     let end_tcp = [round_n(t_end[(0, 3)], 5), round_n(t_end[(1, 3)], 5), round_n(t_end[(2, 3)], 5)];
     let duration_s = round_n(waypoints.last().map(|w| w.0).unwrap_or(0.0), 4);
@@ -546,11 +652,27 @@ pub fn plan_so101_json(start_q: &[f64], targets_val: &Value, options: &Value, gr
     let empty = serde_json::Map::new();
     let opts = options.as_object().unwrap_or(&empty);
 
-    let hz = (opt_f64(opts, "hz", 50.0).round() as usize).clamp(5, 200);
+    let hz_raw = opt_f64(opts, "hz", 50.0);
+    if !(5.0..=200.0).contains(&hz_raw) {
+        panic!("SO-101 hz ({hz_raw}) must be finite in [5, 200]");
+    }
+    let hz = hz_raw.round() as usize;
     let approach_m = opt_f64(opts, "approach", 0.04);
+    if !(0.0..=0.30).contains(&approach_m) {
+        panic!("SO-101 approach ({approach_m}) must be finite in [0.0, 0.30] m");
+    }
     let move_s = opt_f64(opts, "move_s", 1.5);
+    if !(0.2..=60.0).contains(&move_s) {
+        panic!("SO-101 move_s ({move_s}) must be finite in [0.2, 60.0] s");
+    }
     let hold_s = opt_f64(opts, "hold_s", 0.4);
+    if !(0.0..=60.0).contains(&hold_s) {
+        panic!("SO-101 hold_s ({hold_s}) must be finite in [0.0, 60.0] s");
+    }
     let min_z = opt_f64(opts, "min_z", 0.01);
+    if !(0.0..=0.50).contains(&min_z) {
+        panic!("SO-101 min_z ({min_z}) must be finite in [0.0, 0.50] m");
+    }
     let gripper_s = opt_f64(opts, "gripper_s", GRIPPER_STROKE_S);
     if !(0.2..=15.0).contains(&gripper_s) {
         panic!("SO-101 gripper_s ({gripper_s}) must be finite in [0.2, 15.0] s");
@@ -622,7 +744,13 @@ pub fn plan_so101_json(start_q: &[f64], targets_val: &Value, options: &Value, gr
             Some(v) => Some(v.as_f64().filter(|x| x.is_finite()).unwrap_or_else(|| panic!("wrist_roll_rad non-finite"))),
         };
         let tgt_approach_m = opt_f64(tgt, "approach_m", approach_m);
+        if !(0.0..=0.30).contains(&tgt_approach_m) {
+            panic!("SO-101 target {idx} approach_m ({tgt_approach_m}) must be finite in [0.0, 0.30] m");
+        }
         let tgt_hold_s = opt_f64(tgt, "hold_s", hold_s);
+        if !(0.0..=60.0).contains(&tgt_hold_s) {
+            panic!("SO-101 target {idx} hold_s ({tgt_hold_s}) must be finite in [0.0, 60.0] s");
+        }
         let tgt_pitch = opt_f64(tgt, "pitch_down_deg", pitch_down_deg);
 
         if matches!(action.as_str(), "grasp" | "twist") && (q_cur[5] - GRIPPER_OPEN).abs() > 1e-3 {
@@ -643,6 +771,9 @@ pub fn plan_so101_json(start_q: &[f64], targets_val: &Value, options: &Value, gr
             } else {
                 [tip[0], tip[1], tip[2] + tgt_approach_m]
             };
+            if pre[2] < min_z - 1e-4 {
+                panic!("SO-101 pre-approach for marker {idx} z={:.3} m is below min_z={min_z:.3} m", pre[2]);
+            }
             let (q_above, err_a, ok_a) = solve_ik(
                 pre,
                 Some([q_cur[0], q_cur[1], q_cur[2], q_cur[3], q_cur[4]]),
@@ -650,14 +781,18 @@ pub fn plan_so101_json(start_q: &[f64], targets_val: &Value, options: &Value, gr
                 tgt_roll,
                 tgt_pitch,
             );
-            if ok_a {
-                let q_next = [q_above[0], q_above[1], q_above[2], q_above[3], q_above[4], q_cur[5]];
-                let d_arm = (0..5).map(|j| (q_next[j] - q_cur[j]).abs()).fold(0.0_f64, f64::max);
-                let seg_s = (0.5_f64).max(d_arm / MAX_ARM_MEAN_VEL_RAD_S).max(move_s * 0.6);
-                append_segment(&mut waypoints, q_cur, q_next, seg_s, hz);
-                q_cur = q_next;
-                worst_ik_m = worst_ik_m.max(err_a);
+            if !ok_a {
+                panic!(
+                    "SO-101 pre-approach IK failed for marker {idx} at {pre:?} (approach_dir={tgt_dir}, residual {:.1} mm)",
+                    err_a * 1000.0
+                );
             }
+            let q_next = [q_above[0], q_above[1], q_above[2], q_above[3], q_above[4], q_cur[5]];
+            let d_arm = (0..5).map(|j| (q_next[j] - q_cur[j]).abs()).fold(0.0_f64, f64::max);
+            let seg_s = (0.5_f64).max(d_arm / MAX_ARM_MEAN_VEL_RAD_S).max(move_s * 0.6);
+            append_segment(&mut waypoints, q_cur, q_next, seg_s, hz);
+            q_cur = q_next;
+            worst_ik_m = worst_ik_m.max(err_a);
         }
 
         let (q_goal, err_m, ok) = solve_ik(
@@ -693,6 +828,10 @@ pub fn plan_so101_json(start_q: &[f64], targets_val: &Value, options: &Value, gr
             let j5_start = (-0.5 * step_rad).clamp(j5_lo, j5_hi);
             let j5_end = (0.5 * step_rad).clamp(j5_lo, j5_hi);
             let q_next = [q_goal[0], q_goal[1], q_goal[2], q_goal[3], j5_start, q_cur[5]];
+            let shifted_z0 = forward_mat(&[q_next[0], q_next[1], q_next[2], q_next[3], q_next[4]]).0[(2, 3)];
+            if !shifted_z0.is_finite() || shifted_z0 < min_z - 0.002 {
+                panic!("SO-101 marker {idx} pre-wound twist tip z={shifted_z0:.3} m below min_z={min_z:.3} m");
+            }
             let d_arm = (0..5).map(|j| (q_next[j] - q_cur[j]).abs()).fold(0.0_f64, f64::max);
             let seg_s = (0.5_f64).max(d_arm / MAX_ARM_MEAN_VEL_RAD_S).max(move_s * 0.5);
             append_segment(&mut waypoints, q_cur, q_next, seg_s, hz);
@@ -727,8 +866,19 @@ pub fn plan_so101_json(start_q: &[f64], targets_val: &Value, options: &Value, gr
                     worst_ik_m = worst_ik_m.max(err_k);
                     [q_k[0], q_k[1], q_k[2], q_k[3], j5_end, q_cur[5]]
                 };
-                let d_tw = (0..5).map(|j| (q_tw[j] - q_cur[j]).abs()).fold(0.0_f64, f64::max);
-                append_segment(&mut waypoints, q_cur, q_tw, (0.8_f64).max(d_tw / 1.0), hz);
+                let shifted_zk = forward_mat(&[q_tw[0], q_tw[1], q_tw[2], q_tw[3], q_tw[4]]).0[(2, 3)];
+                if !shifted_zk.is_finite() || shifted_zk < min_z - 0.002 {
+                    panic!(
+                        "SO-101 marker {idx} twist turn {}/{n_turns} shifted tip z={shifted_zk:.3} m below min_z={min_z:.3} m",
+                        k + 1
+                    );
+                }
+                let d_arm4 = (0..4).map(|j| (q_tw[j] - q_cur[j]).abs()).fold(0.0_f64, f64::max);
+                let d_j5 = (q_tw[4] - q_cur[4]).abs();
+                let tw_s = (0.8_f64)
+                    .max(d_arm4 / MAX_ARM_MEAN_VEL_RAD_S)
+                    .max(d_j5 / 1.0);
+                append_segment(&mut waypoints, q_cur, q_tw, tw_s, hz);
                 q_cur = q_tw;
                 append_segment(&mut waypoints, q_cur, q_cur, 0.25, hz);
                 if k + 1 < n_turns {
@@ -782,9 +932,24 @@ pub fn plan_so101_json(start_q: &[f64], targets_val: &Value, options: &Value, gr
         }
     }
 
+    let work_end_len = waypoints.len();
+    check_so101_waypoints_safe(&waypoints[..work_end_len], min_z - 0.002, true, "working");
+
     if !no_return {
         let q_ret = return_home_q.unwrap_or(q_start);
+        let ret_start_idx = waypoints.len().saturating_sub(1);
         q_cur = append_return_home(&mut waypoints, q_cur, q_ret, move_s, gripper_s, hz);
+        let z_ret_start = forward_mat(&[
+            waypoints[ret_start_idx].1[0],
+            waypoints[ret_start_idx].1[1],
+            waypoints[ret_start_idx].1[2],
+            waypoints[ret_start_idx].1[3],
+            waypoints[ret_start_idx].1[4],
+        ])
+        .0[(2, 3)];
+        let z_ret_end = forward_mat(&[q_cur[0], q_cur[1], q_cur[2], q_cur[3], q_cur[4]]).0[(2, 3)];
+        let ret_floor = min_z.min(z_ret_start).min(z_ret_end) - 0.003;
+        check_so101_waypoints_safe(&waypoints[ret_start_idx..], ret_floor, false, "return");
     }
     if start_delay_s > 0.0 {
         prepend_dwell(&mut waypoints, &mut hold_windows, start_delay_s, hz);

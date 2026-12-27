@@ -41,6 +41,7 @@
     border:1px solid #2b323c;background:#1b2027;color:#e8eaed;cursor:pointer;touch-action:manipulation;}
   .tp-panel button.primary{background:#4ea1ff;border-color:#4ea1ff;color:#04121f;}
   .tp-panel button.armed{background:#ff6b6b;border-color:#ff6b6b;color:#210404;}
+  .tp-panel button.estop,.rp-card button.estop{background:#7a141c;border-color:#ff6b6b;color:#fff;}
   .tp-panel button:disabled{opacity:.45;cursor:default;}
   .tp-panel a{color:#4ea1ff;text-decoration:none;}
   .rp-open{position:fixed;right:14px;bottom:14px;z-index:44;font:600 12.5px/1 system-ui,-apple-system,
@@ -102,6 +103,31 @@
     return String(text == null ? "" : text).replace(/[&<>"']/g, (character) => ({
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
     }[character]));
+  }
+
+  async function sendEmergencyStop(getToken, onFeedback) {
+    try {
+      window.dispatchEvent(new CustomEvent("rebot:estop"));
+    } catch (_err) {
+      /* ignore */
+    }
+    try {
+      const answer = await RebotApi.postJson("/stop", { arm: "all" }, getToken);
+      const data = (answer && answer.data) || {};
+      if (!answer || !answer.ok || data.ok === false) {
+        const msg = "E-STOP FAILED (" + (data.error || (answer ? ("HTTP " + answer.status) : "no response"))
+          + ") — CUT POWER / USE PHYSICAL E-STOP!";
+        if (onFeedback) onFeedback(false, msg);
+        return false;
+      }
+      if (onFeedback) onFeedback(true, "emergency stop acknowledged (all arms)");
+      return true;
+    } catch (error) {
+      const msg = "E-STOP FAILED (" + ((error && error.message) || String(error))
+        + ") — CUT POWER / USE PHYSICAL E-STOP!";
+      if (onFeedback) onFeedback(false, msg);
+      return false;
+    }
   }
 
   /* --------------------------------------------------------------- the rig
@@ -339,12 +365,31 @@
       }
 
       rows.push(resultHtml(result));
-      rows.push('<div class="rp-row"><button data-action="close">'
+      rows.push('<div class="rp-row">'
+        + '<button class="estop" data-action="estop" type="button" title="Emergency stop all connected arms">E-STOP ALL</button>'
+        + '<button data-action="close" type="button">'
         + (running ? "Hide" : "Close") + "</button></div>");
 
       overlay.innerHTML = '<div class="rp-card">' + rows.join("") + "</div>";
       const runButton = overlay.querySelector('[data-action="run"]');
       if (runButton) runButton.addEventListener("click", onRun);
+      const estopButton = overlay.querySelector('[data-action="estop"]');
+      if (estopButton) {
+        estopButton.addEventListener("click", () => {
+          note = "sending emergency /stop to all arms…";
+          render();
+          sendEmergencyStop(getToken, (ok, msg) => {
+            if (ok) {
+              note = msg;
+              if (status && status.error) status = Object.assign({}, status, { error: null });
+            } else {
+              note = null;
+              status = Object.assign({}, status || {}, { error: msg });
+            }
+            render();
+          });
+        });
+      }
       overlay.querySelector('[data-action="close"]').addEventListener("click", hide);
     }
 
@@ -485,7 +530,23 @@
     let busy = false;
     let point = null;
     let result = null;
+    let resultStopGen = 0;
+    let tapStopGen = 0;
     let armedUntil = 0;
+
+    window.addEventListener("rebot:estop", () => {
+      tapStopGen += 1;
+      armedUntil = 0;
+    });
+
+    function onTapEstop() {
+      tapStopGen += 1;
+      armedUntil = 0;
+      status("sending emergency /stop to all arms…", "bad");
+      sendEmergencyStop(token, (ok, msg) => {
+        status(msg, ok ? "warn" : "bad");
+      });
+    }
 
     function placeMarker() {
       if (!point || !video.videoWidth) {
@@ -526,6 +587,7 @@
 
     function showResult(data) {
       result = data;
+      resultStopGen = tapStopGen;
       const summary = data.plan && data.plan.summary;
       const lines = [];
       if (summary) {
@@ -543,6 +605,7 @@
         buttons.push('<a href="' + data.preview + '" target="_blank" rel="noreferrer">'
           + "<button type=\"button\">Annotated frame</button></a>");
       }
+      buttons.push('<button class="estop" data-action="estop" type="button" title="Emergency stop all connected arms">E-STOP ALL</button>');
       buttons.push('<button data-action="dismiss">Dismiss</button>');
       panel.innerHTML = lines.join("") + '<div class="tp-row">' + buttons.join("") + "</div>";
       panel.hidden = false;
@@ -550,6 +613,7 @@
       panel.querySelectorAll("button[data-action]").forEach((button) => {
         if (button.dataset.action === "dismiss") button.addEventListener("click", hidePanel);
         if (button.dataset.action === "execute") button.addEventListener("click", () => onExecute(button));
+        if (button.dataset.action === "estop") button.addEventListener("click", onTapEstop);
       });
     }
 
@@ -558,9 +622,11 @@
         + '<div class="tp-meta">' + escapeHtml(message) + "</div>"
         + '<div class="tp-row">'
         + (preview ? '<a href="' + preview + '" target="_blank" rel="noreferrer"><button type="button">Annotated frame</button></a>' : "")
+        + '<button class="estop" data-action="estop" type="button" title="Emergency stop all connected arms">E-STOP ALL</button>'
         + '<button data-action="dismiss">Dismiss</button></div>';
       panel.hidden = false;
       panel.querySelector('[data-action="dismiss"]').addEventListener("click", hidePanel);
+      panel.querySelector('[data-action="estop"]').addEventListener("click", onTapEstop);
     }
 
     function reportPose(data) {
@@ -628,6 +694,11 @@
 
     async function onExecute(button) {
       if (!result || !result.plan) return;
+      if (resultStopGen !== tapStopGen) {
+        status("aborted: emergency stop was triggered after planning; tap again to re-plan", "bad");
+        showError("Emergency stop was triggered after this plan was generated; tap again to re-plan.");
+        return;
+      }
       const now = Date.now();
       if (now > armedUntil) {
         // Two steps on purpose: the second click is the one that moves steel.
@@ -643,6 +714,10 @@
         return;
       }
       armedUntil = 0;
+      if (resultStopGen !== tapStopGen) {
+        status("aborted before /execute: emergency stop was triggered", "bad");
+        return;
+      }
       button.disabled = true;
       button.textContent = "Moving...";
       status("executing " + result.plan.id + " on the arm", "warn");

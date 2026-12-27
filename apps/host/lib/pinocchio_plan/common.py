@@ -254,18 +254,42 @@ def work_orientation(R0, tool_axis, yaw_deg):
     return rotz(yaw_deg) @ aligned
 
 
+def validate_ik_tolerances(options: Options) -> None:
+    """Enforce bounded positive IK tolerances (0 < ik_pos_tol <= 0.015 m, 0 < ik_angle_tol <= 5.0 deg)."""
+    for name, val, hi, unit in (
+        ("ik_pos_tol", options.ik_pos_tol, 0.015, "m"),
+        ("ik_angle_tol", options.ik_angle_tol, 5.0, "deg"),
+    ):
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise PlanError("%s must be a finite number" % name)
+        fv = float(val)
+        if not math.isfinite(fv) or fv <= 0.0 or fv > hi:
+            raise PlanError("%s must be finite in (0, %g] %s, got %r" % (name, hi, unit, val))
+
+
 def blend_rotation(a, b, fraction):
-    """Rotate from `a` towards `b` by `fraction` of the shortest arc."""
+    """Rotate from `a` towards `b` by `fraction` of the shortest arc (singularity-free at pi)."""
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
     m = a.T @ b
     angle = float(np.arccos(np.clip((np.trace(m) - 1.0) / 2.0, -1.0, 1.0)))
     if angle < 1e-9:
         return a.copy()
-    axis = np.array([m[2, 1] - m[1, 2], m[0, 2] - m[2, 0], m[1, 0] - m[0, 1]])
-    axis = axis / (2.0 * math.sin(angle))
+    skew_vec = np.array([m[2, 1] - m[1, 2], m[0, 2] - m[2, 0], m[1, 0] - m[0, 1]], dtype=float)
+    if abs(math.pi - angle) < 1e-4 or float(np.linalg.norm(skew_vec)) < 1e-7:
+        sym = 0.5 * (m + m.T)
+        eigvals, eigvecs = np.linalg.eigh(sym)
+        axis = eigvecs[:, int(np.argmax(eigvals))]
+        axis_norm = float(np.linalg.norm(axis))
+        axis = np.array([1.0, 0.0, 0.0], dtype=float) if axis_norm < 1e-12 else (axis / axis_norm)
+        if float(skew_vec @ axis) < 0.0:
+            axis = -axis
+    else:
+        axis = skew_vec / (2.0 * math.sin(angle))
     skew = np.array([[0.0, -axis[2], axis[1]],
                      [axis[2], 0.0, -axis[0]],
                      [-axis[1], axis[0], 0.0]])
-    step = angle * fraction
+    step = angle * float(fraction)
     return a @ (np.eye(3) + math.sin(step) * skew + (1.0 - math.cos(step)) * (skew @ skew))
 
 

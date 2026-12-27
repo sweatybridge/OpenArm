@@ -12,18 +12,84 @@ import so101_ik
 import sweep
 
 from .edge import get_arm_registry
-from .execution import _b601_play_query, summarize_grasp_telemetry
+from .execution import _audit_plan_for_shadow, _b601_play_query, summarize_grasp_telemetry
 from .state import (
     GatewayError,
     PLAN_ID,
     _load_plan_payload,
     _save_plan_payload,
+    acquire_arm_locks,
     cfg,
+    check_stop_epoch,
     current_pg_mirror,
     facade,
+    get_stop_epoch,
+    is_plan_dry_run_only,
+    is_plan_rejected,
+    mark_plan_dry_run_only,
+    mark_plan_rejected,
     new_id,
+    parse_shadow_flag,
     save_telemetry,
+    try_consume_group,
+    try_consume_plan,
 )
+
+
+def _arm_kind_for(arm_id: str, reg: dict | None = None) -> str:
+    aid = str(arm_id or "").strip()
+    if reg and aid in reg:
+        return str(reg[aid].kind).strip().lower()
+    low = aid.lower()
+    if low == "b601" or low.startswith("b601"):
+        return "b601"
+    if low == "so101" or low.startswith("so101"):
+        return "so101"
+    return low
+
+
+def _build_rendezvous_pair_trajs(
+    first_id: str,
+    first_traj: dict,
+    second_id: str,
+    second_traj: dict,
+) -> dict[str, dict]:
+    """Construct time-concatenated sequential trajectories for `sync='rendezvous'`.
+
+    `multi_arm.execute_group_trajectories` executes arms in sorted `arm_id` order:
+    `first_id` moves from t=0..T1 while `second_id` holds its start pose, then
+    `second_id` moves from t=T1..T1+T2 while `first_id` holds its final pose.
+    """
+    wps1 = list(first_traj.get("waypoints") or [])
+    wps2 = list(second_traj.get("waypoints") or [])
+    if not wps1 or not wps2:
+        return {first_id: first_traj, second_id: second_traj}
+    t1_end = max(0.0, float(wps1[-1]["t"]))
+    t2_end = max(0.0, float(wps2[-1]["t"]))
+    total_t = round(t1_end + t2_end, 6)
+
+    q1_end = list(wps1[-1]["q"])
+    q2_start = list(wps2[0]["q"])
+
+    seq_wps1 = [{"t": float(w["t"]), "q": list(w["q"])} for w in wps1]
+    if total_t > t1_end:
+        seq_wps1.append({"t": total_t, "q": q1_end})
+
+    seq_wps2 = [{"t": 0.0, "q": q2_start}]
+    for w in wps2:
+        t_shift = round(t1_end + float(w["t"]), 6)
+        if t_shift == 0.0 and len(seq_wps2) == 1 and seq_wps2[0]["q"] == list(w["q"]):
+            continue
+        seq_wps2.append({"t": t_shift, "q": list(w["q"])})
+
+    t1_doc = dict(first_traj)
+    t1_doc["waypoints"] = seq_wps1
+    t1_doc["duration_s"] = total_t
+
+    t2_doc = dict(second_traj)
+    t2_doc["waypoints"] = seq_wps2
+    t2_doc["duration_s"] = total_t
+    return {first_id: t1_doc, second_id: t2_doc}
 
 
 def _check_partner_static_clearance(body, arm_id: str, traj_doc: dict):
@@ -38,14 +104,17 @@ def _check_partner_static_clearance(body, arm_id: str, traj_doc: dict):
         return None
     if not isinstance(spec_req, dict):
         raise GatewayError("'partner_static_q' must be an object {arm, q, min_clearance_m?}")
-    partner_arm = str(spec_req.get("arm") or "").strip().lower()
-    this_arm = (arm_id or "b601").strip().lower()
-    if {this_arm, partner_arm} != {"b601", "so101"}:
+    reg = get_arm_registry()
+    partner_arm = str(spec_req.get("arm") or "").strip()
+    this_arm = str(arm_id or "b601").strip()
+    partner_kind = _arm_kind_for(partner_arm, reg)
+    this_kind = _arm_kind_for(this_arm, reg)
+    if not partner_arm or partner_arm == this_arm or {this_kind, partner_kind} != {"b601", "so101"}:
         raise GatewayError(
-            "'partner_static_q.arm' must be the complementary arm ('so101' for b601, 'b601' for so101)"
+            "'partner_static_q.arm' must be a complementary arm kind ('so101' for b601, 'b601' for so101)"
         )
     raw_q = spec_req.get("q")
-    expected_len = (6,) if partner_arm == "so101" else (6, 7)
+    expected_len = (6,) if partner_kind == "so101" else (6, 7)
     if not isinstance(raw_q, list) or len(raw_q) not in expected_len:
         raise GatewayError(
             "'partner_static_q.q' for %s must have %s joint angles"
@@ -68,7 +137,8 @@ def _check_partner_static_clearance(body, arm_id: str, traj_doc: dict):
     dur = max(0.1, dur)
     partner_traj = {
         "format": "rebot-joint-trajectory",
-        "arm_kind": partner_arm,
+        "arm_id": partner_arm,
+        "arm_kind": partner_kind,
         "duration_s": dur,
         "waypoints": [
             {"t": 0.0, "q": list(partner_q)},
@@ -76,15 +146,16 @@ def _check_partner_static_clearance(body, arm_id: str, traj_doc: dict):
         ],
     }
 
-    reg = get_arm_registry()
     poses = spec_req.get("base_poses") if isinstance(spec_req.get("base_poses"), dict) else {}
-    b_default = reg["b601"].base_pose if "b601" in reg else multi_arm.DEFAULT_B601_BASE_POSE
-    s_default = reg["so101"].base_pose if "so101" in reg else multi_arm.DEFAULT_SO101_BASE_POSE
-    b_pose = multi_arm.parse_base_pose(poses.get("b601"), b_default)
-    s_pose = multi_arm.parse_base_pose(poses.get("so101"), s_default)
+    b_arm_id = this_arm if this_kind == "b601" else partner_arm
+    s_arm_id = this_arm if this_kind == "so101" else partner_arm
+    b_default = reg[b_arm_id].base_pose if b_arm_id in reg else multi_arm.DEFAULT_B601_BASE_POSE
+    s_default = reg[s_arm_id].base_pose if s_arm_id in reg else multi_arm.DEFAULT_SO101_BASE_POSE
+    b_pose = multi_arm.parse_base_pose(poses.get(b_arm_id, poses.get("b601")), b_default)
+    s_pose = multi_arm.parse_base_pose(poses.get(s_arm_id, poses.get("so101")), s_default)
 
-    b_traj = traj_doc if this_arm == "b601" else partner_traj
-    s_traj = traj_doc if this_arm == "so101" else partner_traj
+    b_traj = traj_doc if this_kind == "b601" else partner_traj
+    s_traj = traj_doc if this_kind == "so101" else partner_traj
     mirror = current_pg_mirror()
     store = mirror.store if mirror is not None else None
     report = multi_arm.check_inter_arm_trajectories(
@@ -152,7 +223,10 @@ def plan_group_request(body):
     frame = str(body.get("frame") or "world").strip().lower()
     if frame not in ("world", "arm"):
         raise GatewayError("'frame' must be 'world' or 'arm'")
-    min_clearance_m = float(body.get("min_clearance_m", 0.015))
+    raw_min_clr = body.get("min_clearance_m", 0.015)
+    if isinstance(raw_min_clr, bool) or not isinstance(raw_min_clr, (int, float)):
+        raise GatewayError("'min_clearance_m' must be a non-negative finite number")
+    min_clearance_m = float(raw_min_clr)
     if not math.isfinite(min_clearance_m) or min_clearance_m < 0.0:
         raise GatewayError("'min_clearance_m' must be a non-negative finite number")
 
@@ -161,118 +235,171 @@ def plan_group_request(body):
     planned_trajs = {}
     planned_summaries = {}
     resolved_base_poses = {}
+    intermediate_plan_ids: list[str] = []
+    any_pose_override = False
     call_plan_targets = getattr(facade(), "plan_targets", plan_targets)
 
-    for arm_id, arm_body in arms_req.items():
-        if arm_id not in reg:
-            raise GatewayError("arm '%s' is not configured (available: %s)"
-                               % (arm_id, ", ".join(sorted(reg))), 404)
-        if not isinstance(arm_body, dict):
-            raise GatewayError("arms.%s must be a JSON object" % arm_id)
-        spec = reg[arm_id]
-        base_pose = multi_arm.parse_base_pose(base_poses_override.get(arm_id), spec.base_pose)
-        resolved_base_poses[arm_id] = list(base_pose)
+    def _retire_intermediate_plans() -> None:
+        out_dir = cfg("OUT_DIR")
+        for ipid in intermediate_plan_ids:
+            mark_plan_rejected(ipid)
+            try:
+                p = out_dir / ("%s.json" % ipid)
+                if p.is_file():
+                    p.unlink()
+            except OSError:
+                pass
 
-        if spec.kind == "so101":
-            req_copy = dict(arm_body)
-            raw_delay = req_copy.pop("start_delay_s", 0.0)
-            if isinstance(raw_delay, bool):
-                raise GatewayError("arms.%s.start_delay_s must be a number" % arm_id)
-            try:
-                delay_s = float(raw_delay or 0.0)
-            except (TypeError, ValueError) as error:
-                raise GatewayError("arms.%s.start_delay_s must be a number" % arm_id) from error
-            if not math.isfinite(delay_s) or not (0.0 <= delay_s <= 120.0):
-                raise GatewayError("arms.%s.start_delay_s must be in [0, 120]" % arm_id)
-            req_copy.setdefault("frame", frame)
-            req_copy["base_pose"] = list(base_pose)
-            try:
-                traj_doc, summary = multi_arm.plan_so101_request(req_copy, spec)
-            except (ValueError, RuntimeError) as error:
-                raise GatewayError("so101 plan failed: %s" % error, 422) from error
-            if delay_s > 0.0:
-                traj_doc = so101_ik.prepend_dwell(traj_doc, delay_s)
-                summary["duration_s"] = traj_doc.get("duration_s", summary.get("duration_s"))
-                summary["waypoints"] = len(traj_doc.get("waypoints") or [])
-            planned_trajs[arm_id] = traj_doc
-            planned_summaries[arm_id] = summary
-        else:
-            req_copy = dict(arm_body)
-            raw_delay = req_copy.pop("start_delay_s", 0.0)
-            raw_grasp_hold = req_copy.pop("grasp_hold_s", 0.0)
-            if isinstance(raw_delay, bool):
-                raise GatewayError("arms.%s.start_delay_s must be a number" % arm_id)
-            if isinstance(raw_grasp_hold, bool):
-                raise GatewayError("arms.%s.grasp_hold_s must be a number" % arm_id)
-            try:
-                delay_s = float(raw_delay or 0.0)
-            except (TypeError, ValueError) as error:
-                raise GatewayError("arms.%s.start_delay_s must be a number" % arm_id) from error
-            try:
-                grasp_hold_s = float(raw_grasp_hold or 0.0)
-            except (TypeError, ValueError) as error:
-                raise GatewayError("arms.%s.grasp_hold_s must be a number" % arm_id) from error
-            if not math.isfinite(delay_s) or not (0.0 <= delay_s <= 120.0):
-                raise GatewayError("arms.%s.start_delay_s must be in [0, 120]" % arm_id)
-            if not math.isfinite(grasp_hold_s) or not (0.0 <= grasp_hold_s <= 120.0):
-                raise GatewayError("arms.%s.grasp_hold_s must be in [0, 120]" % arm_id)
-            req_copy["targets"] = multi_arm.convert_targets_frame(
-                arm_body.get("targets") or [], frame, base_pose
-            )
-            req_copy.setdefault("gripper", "none")
-            res = call_plan_targets(req_copy)
-            traj_doc = _load_plan_payload(res["id"])
-            if grasp_hold_s > 0.0:
+    try:
+        for arm_id, arm_body in arms_req.items():
+            if arm_id not in reg:
+                raise GatewayError("arm '%s' is not configured (available: %s)"
+                                   % (arm_id, ", ".join(sorted(reg))), 404)
+            if not isinstance(arm_body, dict):
+                raise GatewayError("arms.%s must be a JSON object" % arm_id)
+            if arm_body.get("pose") is not None:
+                any_pose_override = True
+            spec = reg[arm_id]
+            base_pose = multi_arm.parse_base_pose(base_poses_override.get(arm_id), spec.base_pose)
+            resolved_base_poses[arm_id] = list(base_pose)
+
+            if spec.kind == "so101":
+                req_copy = dict(arm_body)
+                raw_delay = req_copy.pop("start_delay_s", 0.0)
+                if isinstance(raw_delay, bool):
+                    raise GatewayError("arms.%s.start_delay_s must be a number" % arm_id)
                 try:
-                    traj_doc = so101_ik.insert_dwell_at_grasp(traj_doc, grasp_hold_s)
-                except ValueError as error:
-                    raise GatewayError("arms.%s.grasp_hold_s failed: %s" % (arm_id, error), 422) from error
-                res["summary"]["duration_s"] = traj_doc.get("duration_s", res["summary"].get("duration_s"))
-                res["summary"]["waypoints"] = len(traj_doc.get("waypoints") or [])
-            if delay_s > 0.0:
-                traj_doc = so101_ik.prepend_dwell(traj_doc, delay_s)
-                res["summary"]["duration_s"] = traj_doc.get("duration_s", res["summary"].get("duration_s"))
-                res["summary"]["waypoints"] = len(traj_doc.get("waypoints") or [])
-            traj_doc["arm_id"] = arm_id
-            planned_trajs[arm_id] = traj_doc
-            planned_summaries[arm_id] = res["summary"]
+                    delay_s = float(raw_delay or 0.0)
+                except (TypeError, ValueError) as error:
+                    raise GatewayError("arms.%s.start_delay_s must be a number" % arm_id) from error
+                if not math.isfinite(delay_s) or not (0.0 <= delay_s <= 120.0):
+                    raise GatewayError("arms.%s.start_delay_s must be in [0, 120]" % arm_id)
+                req_copy.setdefault("frame", frame)
+                req_copy["base_pose"] = list(base_pose)
+                try:
+                    traj_doc, summary = multi_arm.plan_so101_request(req_copy, spec)
+                except (ValueError, RuntimeError) as error:
+                    raise GatewayError("so101 plan failed: %s" % error, 422) from error
+                if delay_s > 0.0:
+                    traj_doc = so101_ik.prepend_dwell(traj_doc, delay_s)
+                    summary["duration_s"] = traj_doc.get("duration_s", summary.get("duration_s"))
+                    summary["waypoints"] = len(traj_doc.get("waypoints") or [])
+                traj_doc["arm_id"] = arm_id
+                traj_doc["arm_kind"] = spec.kind
+                planned_trajs[arm_id] = traj_doc
+                planned_summaries[arm_id] = summary
+            else:
+                req_copy = dict(arm_body)
+                raw_delay = req_copy.pop("start_delay_s", 0.0)
+                raw_grasp_hold = req_copy.pop("grasp_hold_s", 0.0)
+                if isinstance(raw_delay, bool):
+                    raise GatewayError("arms.%s.start_delay_s must be a number" % arm_id)
+                if isinstance(raw_grasp_hold, bool):
+                    raise GatewayError("arms.%s.grasp_hold_s must be a number" % arm_id)
+                try:
+                    delay_s = float(raw_delay or 0.0)
+                except (TypeError, ValueError) as error:
+                    raise GatewayError("arms.%s.start_delay_s must be a number" % arm_id) from error
+                try:
+                    grasp_hold_s = float(raw_grasp_hold or 0.0)
+                except (TypeError, ValueError) as error:
+                    raise GatewayError("arms.%s.grasp_hold_s must be a number" % arm_id) from error
+                if not math.isfinite(delay_s) or not (0.0 <= delay_s <= 120.0):
+                    raise GatewayError("arms.%s.start_delay_s must be in [0, 120]" % arm_id)
+                if not math.isfinite(grasp_hold_s) or not (0.0 <= grasp_hold_s <= 120.0):
+                    raise GatewayError("arms.%s.grasp_hold_s must be in [0, 120]" % arm_id)
+                req_copy["targets"] = multi_arm.convert_targets_frame(
+                    arm_body.get("targets") or [], frame, base_pose
+                )
+                req_copy.setdefault("gripper", "none")
+                res = call_plan_targets(req_copy)
+                if res.get("id"):
+                    intermediate_plan_ids.append(str(res["id"]))
+                traj_doc = _load_plan_payload(res["id"])
+                if grasp_hold_s > 0.0:
+                    try:
+                        traj_doc = so101_ik.insert_dwell_at_grasp(traj_doc, grasp_hold_s)
+                    except ValueError as error:
+                        raise GatewayError("arms.%s.grasp_hold_s failed: %s" % (arm_id, error), 422) from error
+                    res["summary"]["duration_s"] = traj_doc.get("duration_s", res["summary"].get("duration_s"))
+                    res["summary"]["waypoints"] = len(traj_doc.get("waypoints") or [])
+                if delay_s > 0.0:
+                    traj_doc = so101_ik.prepend_dwell(traj_doc, delay_s)
+                    res["summary"]["duration_s"] = traj_doc.get("duration_s", res["summary"].get("duration_s"))
+                    res["summary"]["waypoints"] = len(traj_doc.get("waypoints") or [])
+                traj_doc["arm_id"] = arm_id
+                traj_doc["arm_kind"] = spec.kind
+                planned_trajs[arm_id] = traj_doc
+                planned_summaries[arm_id] = res["summary"]
 
-    # In simultaneous mode with align="retime" (default), stretch shorter trajectories
-    # to match the longest arm without speeding up either arm. With align="pad" or "none",
-    # preserve exact per-arm phase timings (e.g. fast clamp + hold while partner twists).
-    if sync_mode == "simultaneous" and align_mode == "retime":
-        max_dur = max(float(t["waypoints"][-1]["t"]) for t in planned_trajs.values())
-        for arm_id, tdoc in list(planned_trajs.items()):
-            aligned = so101_ik.retime_trajectory(tdoc, max_dur)
-            planned_trajs[arm_id] = aligned
-            planned_summaries[arm_id]["duration_s"] = aligned.get("duration_s", max_dur)
+        # In simultaneous mode with align="retime" (default), stretch shorter trajectories
+        # to match the longest arm without speeding up either arm. With align="pad" or "none",
+        # preserve exact per-arm phase timings (e.g. fast clamp + hold while partner twists).
+        if sync_mode == "simultaneous" and align_mode == "retime":
+            max_dur = max(float(t["waypoints"][-1]["t"]) for t in planned_trajs.values())
+            for arm_id, tdoc in list(planned_trajs.items()):
+                aligned = so101_ik.retime_trajectory(tdoc, max_dur)
+                aligned["arm_id"] = arm_id
+                aligned["arm_kind"] = reg[arm_id].kind
+                planned_trajs[arm_id] = aligned
+                planned_summaries[arm_id]["duration_s"] = aligned.get("duration_s", max_dur)
 
-    # Inter-arm collision sweep for B601 <-> SO-101 pairs.
-    inter_arm_report = None
-    mirror = current_pg_mirror()
-    if "b601" in planned_trajs and "so101" in planned_trajs:
+        # P1-9: Inter-arm collision sweep across EVERY pair matched by spec.kind (fail closed
+        # with 422 if any multi-arm pair lacks an inter-arm geometry checker). For sync="rendezvous",
+        # evaluate sequential time-concatenated trajectories matching execution order.
+        inter_arm_report = None
+        mirror = current_pg_mirror()
         store = mirror.store if mirror is not None else None
-        inter_arm_report = multi_arm.check_inter_arm_trajectories(
-            planned_trajs["b601"],
-            planned_trajs["so101"],
-            resolved_base_poses["b601"],
-            resolved_base_poses["so101"],
-            min_clearance_m=min_clearance_m,
-            pg_store=store,
-        )
-        if not inter_arm_report["safe"]:
-            raise GatewayError(
-                "inter-arm collision/clearance violation at t=%.2fs (%s <-> %s, clearance=%.1f mm < %.1f mm)"
-                % (
-                    inter_arm_report["worst_t_s"],
-                    inter_arm_report["b601_link"],
-                    inter_arm_report["so101_link"],
-                    inter_arm_report["min_clearance_m"] * 1000.0,
-                    min_clearance_m * 1000.0,
-                ),
-                422,
-                extra={"inter_arm": inter_arm_report},
-            )
+        ordered_arms = sorted(planned_trajs.keys())
+        for i in range(len(ordered_arms)):
+            for j in range(i + 1, len(ordered_arms)):
+                a1, a2 = ordered_arms[i], ordered_arms[j]
+                k1, k2 = reg[a1].kind, reg[a2].kind
+                if {k1, k2} != {"b601", "so101"}:
+                    raise GatewayError(
+                        "no inter-arm collision checker available for arm pair %s (%s) <-> %s (%s)"
+                        % (a1, k1, a2, k2),
+                        422,
+                    )
+                if sync_mode == "rendezvous":
+                    pair_trajs = _build_rendezvous_pair_trajs(a1, planned_trajs[a1], a2, planned_trajs[a2])
+                else:
+                    pair_trajs = {a1: planned_trajs[a1], a2: planned_trajs[a2]}
+                b_id = a1 if k1 == "b601" else a2
+                s_id = a2 if b_id == a1 else a1
+                pair_report = multi_arm.check_inter_arm_trajectories(
+                    pair_trajs[b_id],
+                    pair_trajs[s_id],
+                    resolved_base_poses[b_id],
+                    resolved_base_poses[s_id],
+                    min_clearance_m=min_clearance_m,
+                    pg_store=store,
+                )
+                if not pair_report["safe"]:
+                    raise GatewayError(
+                        "inter-arm collision/clearance violation at t=%.2fs (%s <-> %s, clearance=%.1f mm < %.1f mm)"
+                        % (
+                            pair_report["worst_t_s"],
+                            pair_report["b601_link"],
+                            pair_report["so101_link"],
+                            pair_report["min_clearance_m"] * 1000.0,
+                            min_clearance_m * 1000.0,
+                        ),
+                        422,
+                        extra={"inter_arm": pair_report},
+                    )
+                if inter_arm_report is None or pair_report["min_clearance_m"] < inter_arm_report["min_clearance_m"]:
+                    inter_arm_report = pair_report
+    except Exception:
+        _retire_intermediate_plans()
+        raise
+
+    # Retire intermediate single-arm plans now that final group plans will be saved.
+    _retire_intermediate_plans()
+
+    if any_pose_override:
+        for tdoc in planned_trajs.values():
+            tdoc["dry_run_only"] = True
 
     group_id = new_id()
     plan_ids = {arm_id: new_id() for arm_id in planned_trajs}
@@ -318,10 +445,17 @@ def plan_group_request(body):
             "summaries": planned_summaries,
             "inter_arm": inter_arm_report,
         }
+        if any_pose_override:
+            record["dry_run_only"] = True
         _persist_group_record(group_id, record)
         rv_id = record.get("rendezvous_id")
 
-    return {
+    if any_pose_override:
+        mark_plan_dry_run_only(group_id)
+        for pid in plan_ids.values():
+            mark_plan_dry_run_only(pid)
+
+    resp = {
         "ok": True,
         "group_id": group_id,
         "sync": sync_mode,
@@ -332,15 +466,23 @@ def plan_group_request(body):
         "rendezvous_id": rv_id,
         "execute": cfg("EXECUTE"),
     }
+    if any_pose_override:
+        resp["dry_run_only"] = True
+    return resp
 
 
 def execute_group_request(body):
     """Execute a planned multi-arm group with synchronized start and partner-abort `/stop`."""
-    if not cfg("EXECUTE"):
+    if not isinstance(body, dict):
+        raise GatewayError("body must be a JSON object", 400)
+    shadow = parse_shadow_flag(body)
+    if not shadow and not cfg("EXECUTE"):
         raise GatewayError("execution is disabled on this host (REBOT_EXECUTE=1 to allow it)", 403)
     group_id = str(body.get("group_id") or "")
     if not PLAN_ID.match(group_id):
         raise GatewayError("'group_id' must be a valid plan group id")
+    if is_plan_rejected(group_id):
+        raise GatewayError("plan group %s was rejected by safety checks and cannot be executed" % group_id, 409)
 
     record = None
     mirror = current_pg_mirror()
@@ -377,8 +519,58 @@ def execute_group_request(body):
     for arm_id, pid in record["plans"].items():
         if arm_id not in reg:
             raise GatewayError("arm '%s' is no longer configured" % arm_id, 503)
-        arm_specs[arm_id] = reg[arm_id]
-        arm_trajs[arm_id] = _load_plan_payload(pid)
+        if is_plan_rejected(pid):
+            raise GatewayError("plan %s in group %s was rejected by safety checks" % (pid, group_id), 409)
+        spec = reg[arm_id]
+        tdoc = _load_plan_payload(pid)
+        traj_arm_id = str(tdoc.get("arm_id") or "").strip()
+        traj_arm_kind = str(tdoc.get("arm_kind") or "").strip().lower()
+        if traj_arm_id and traj_arm_id != arm_id:
+            raise GatewayError(
+                "group %s arm '%s' disagrees with plan %s arm_id '%s'" % (group_id, arm_id, pid, traj_arm_id),
+                409,
+            )
+        if traj_arm_kind and traj_arm_kind != spec.kind:
+            raise GatewayError(
+                "group %s arm '%s' (kind=%s) disagrees with plan %s arm_kind '%s'"
+                % (group_id, arm_id, spec.kind, pid, traj_arm_kind),
+                409,
+            )
+        arm_specs[arm_id] = spec
+        arm_trajs[arm_id] = tdoc
+
+    if shadow:
+        audits = {aid: _audit_plan_for_shadow(tdoc) for aid, tdoc in arm_trajs.items()}
+        audit_ok = all(bool(a.get("ok", True)) for a in audits.values())
+        return {
+            "ok": True,
+            "group_id": group_id,
+            "sync": str(record.get("sync") or "simultaneous"),
+            "executed": False,
+            "shadow": True,
+            "arms": {
+                aid: {"ok": True, "executed": False, "shadow": True, "audit": audits[aid]}
+                for aid in arm_trajs
+            },
+            "audit": {"ok": audit_ok, "arms": audits},
+            "log": "shadow mode: group trajectories audited without commanding arms",
+        }
+
+    # P1-8: Refuse to execute any group planned with a synthetic caller-supplied pose override.
+    if is_plan_dry_run_only(group_id, record) or any(
+        is_plan_dry_run_only(pid, arm_trajs[aid]) for aid, pid in record["plans"].items()
+    ):
+        raise GatewayError(
+            "plan group %s was created with a synthetic 'pose' override and is dry-run only" % group_id,
+            409,
+        )
+
+    start_epoch = get_stop_epoch()
+    req_epoch = body.get("stop_epoch")
+    if req_epoch is not None:
+        if isinstance(req_epoch, bool) or not isinstance(req_epoch, int):
+            raise GatewayError("'stop_epoch' must be an integer", 400)
+        check_stop_epoch(req_epoch, context="group %s" % group_id)
 
     def query_for(spec: multi_arm.ArmSpec) -> str:
         if spec.kind == "so101":
@@ -400,21 +592,30 @@ def execute_group_request(body):
             return None
 
     raw_lead = body.get("start_lead_ms", 350)
+    if isinstance(raw_lead, bool):
+        raise GatewayError("'start_lead_ms' must be an integer in 0..15000")
     try:
         start_lead_ms = max(0, min(15_000, int(raw_lead)))
     except (TypeError, ValueError) as error:
         raise GatewayError("'start_lead_ms' must be an integer in 0..15000") from error
 
-    result = multi_arm.execute_group_trajectories(
-        group_id,
-        str(record.get("sync") or "simultaneous"),
-        arm_specs,
-        arm_trajs,
-        play_query_for=query_for,
-        play_timeout=cfg("PLAY_TIMEOUT"),
-        start_lead_ms=start_lead_ms,
-        on_rendezvous_event=on_rv,
-    )
+    with acquire_arm_locks(list(arm_specs.keys())):
+        check_stop_epoch(start_epoch, context="group %s" % group_id)
+        if not try_consume_group(group_id):
+            raise GatewayError("plan group %s has already been executed; plan again" % group_id, 409)
+        for pid in record["plans"].values():
+            try_consume_plan(pid)
+
+        result = multi_arm.execute_group_trajectories(
+            group_id,
+            str(record.get("sync") or "simultaneous"),
+            arm_specs,
+            arm_trajs,
+            play_query_for=query_for,
+            play_timeout=cfg("PLAY_TIMEOUT"),
+            start_lead_ms=start_lead_ms,
+            on_rendezvous_event=on_rv,
+        )
     for arm_id, arm_res in result["arms"].items():
         tel = arm_res.get("telemetry")
         if tel is not None:

@@ -994,17 +994,28 @@ class Rig:
             T = np.asarray(data["T_base_cam"], dtype=float).reshape(4, 4)
         except (KeyError, TypeError, ValueError) as error:
             raise ExtrinsicsError("T_base_cam must be a 4x4 matrix: %s" % error) from error
+        if not np.all(np.isfinite(T)):
+            raise ExtrinsicsError("T_base_cam contains non-finite values")
         if not np.allclose(T[3], [0.0, 0.0, 0.0, 1.0], atol=1e-9):
             raise ExtrinsicsError("T_base_cam's last row must be [0 0 0 1]")
-        if abs(float(np.linalg.det(T[:3, :3])) - 1.0) > 1e-3:
+        R = T[:3, :3]
+        if not np.allclose(R.T @ R, np.eye(3), atol=1e-2):
+            raise ExtrinsicsError("T_base_cam's rotation is not orthogonal (R^T R != I)")
+        if abs(float(np.linalg.det(R)) - 1.0) > 1e-3:
             raise ExtrinsicsError("T_base_cam's rotation is not a rotation (det %.4f)"
-                                  % float(np.linalg.det(T[:3, :3])))
+                                  % float(np.linalg.det(R)))
+        plane_z = float(data.get("plane_z", 0.0))
+        if not math.isfinite(plane_z):
+            raise ExtrinsicsError("plane_z must be finite")
+        tip_offset = np.asarray(data.get("tip_offset", [0.0, 0.0, 0.0]), dtype=float)
+        if tip_offset.shape != (3,) or not np.all(np.isfinite(tip_offset)):
+            raise ExtrinsicsError("tip_offset must be a finite 3-vector")
         return cls(
             T_base_cam=T,
             calib_fingerprint=str(data.get("calib_fingerprint", "")),
             image_size=tuple(int(v) for v in (data.get("image_size") or (0, 0))),
-            plane_z=float(data.get("plane_z", 0.0)),
-            tip_offset=np.asarray(data.get("tip_offset", [0.0, 0.0, 0.0]), dtype=float),
+            plane_z=plane_z,
+            tip_offset=tip_offset,
             joint_zeros=(None if data.get("joint_zeros") is None
                          else np.asarray(data["joint_zeros"], dtype=float)),
             rms_px=float(data.get("rms_px", 0.0)),

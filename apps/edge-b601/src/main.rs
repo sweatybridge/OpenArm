@@ -29,10 +29,10 @@ use std::ffi::CString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -45,6 +45,14 @@ use serde::{Deserialize, Serialize};
 
 const TRAJECTORY_FORMAT: &str = "rebot-joint-trajectory";
 const MAX_JOINT_STEP: f64 = 0.5; // rad between consecutive waypoints, sanity only
+const MAX_COALESCE_STEP_RAD: f64 = 0.25; // rad cumulative jump cap when coalescing late ticks
+const MIN_WAYPOINT_DT_S: f64 = 1e-4; // s minimum strictly-increasing timestamp step
+const MAX_WAYPOINT_DT_S: f64 = 0.25; // s maximum initial offset or gap between consecutive waypoints
+const MAX_TRAJECTORY_DURATION_S: f64 = 3600.0; // s hard ceiling on waypoint/trajectory timestamps
+const MAX_DELAY_S: f64 = 300.0; // s hard ceiling on --delay
+const DEFAULT_MAX_FOLLOW_ERROR_RAD: f64 = 0.35; // rad default arm following-error limit for serve
+const PLAY_FOLLOW_ERR_DEBOUNCE_TICKS: u32 = 5; // consecutive ticks before following-error abort
+const EXIT_DISABLE_FAILED: i32 = 2; // child exit code when torque disable fails
 const LIMIT_TOL: f64 = 0.002; // encoders read a few mrad past a stop at rest
 const MAX_KP: f64 = 150.0; // Nm/rad, vendor j2/j3 value
 const MAX_KD: f64 = 10.0; // Nm/(rad/s), vendor j2/j3 value
@@ -377,6 +385,13 @@ fn parse_trajectory(path: &Path, text: &str) -> Result<Trajectory> {
         if !waypoint.t.is_finite() {
             bail!("{}: waypoint {index} has a non-finite time", path.display());
         }
+        if waypoint.t < 0.0 || waypoint.t > MAX_TRAJECTORY_DURATION_S {
+            bail!(
+                "{}: waypoint {index} time {} is outside [0, {MAX_TRAJECTORY_DURATION_S:.0}] s",
+                path.display(),
+                waypoint.t
+            );
+        }
         if waypoint.q.iter().any(|q| !q.is_finite()) {
             bail!(
                 "{}: waypoint {index} has a non-finite joint angle",
@@ -419,9 +434,36 @@ fn parse_trajectory(path: &Path, text: &str) -> Result<Trajectory> {
         }
     }
 
-    let times: Vec<f64> = raw.waypoints.iter().map(|waypoint| waypoint.t).collect();
-    if times.windows(2).any(|pair| pair[1] < pair[0]) {
-        bail!("{}: waypoint times are not monotonic", path.display());
+    if raw.waypoints[0].t > MAX_WAYPOINT_DT_S {
+        bail!(
+            "{}: waypoint 0 time {:.6} s exceeds maximum initial offset {MAX_WAYPOINT_DT_S} s",
+            path.display(),
+            raw.waypoints[0].t
+        );
+    }
+
+    for (index, pair) in raw.waypoints.windows(2).enumerate() {
+        if pair[1].t < pair[0].t {
+            bail!("{}: waypoint times are not monotonic", path.display());
+        }
+        let dt = pair[1].t - pair[0].t;
+        if dt < MIN_WAYPOINT_DT_S {
+            bail!(
+                "{}: waypoints {} and {} have dt={dt:.6} s below minimum {MIN_WAYPOINT_DT_S} s \
+                 (timestamps must be strictly increasing)",
+                path.display(),
+                index,
+                index + 1
+            );
+        }
+        if dt > MAX_WAYPOINT_DT_S {
+            bail!(
+                "{}: waypoints {} and {} have dt={dt:.6} s above maximum {MAX_WAYPOINT_DT_S} s",
+                path.display(),
+                index,
+                index + 1
+            );
+        }
     }
 
     // Refuse anything that the MIT frame would silently clip: on a corrupt file
@@ -510,12 +552,20 @@ fn parse_trajectory(path: &Path, text: &str) -> Result<Trajectory> {
         .map(|waypoint| waypoint.t)
         .unwrap_or(0.0);
     let duration_s = raw.duration_s.unwrap_or(last_t);
-    if !duration_s.is_finite() {
-        bail!("{}: 'duration_s' is not a finite number", path.display());
+    if !duration_s.is_finite() || duration_s < 0.0 || duration_s > MAX_TRAJECTORY_DURATION_S {
+        bail!(
+            "{}: 'duration_s' ({duration_s}) must be finite and within [0, {MAX_TRAJECTORY_DURATION_S:.0}] s",
+            path.display()
+        );
     }
 
     for (ci, gc) in raw.grasp_checks.iter().enumerate() {
-        if !gc.t_start.is_finite() || !gc.t_end.is_finite() || gc.t_end <= gc.t_start {
+        if !gc.t_start.is_finite()
+            || !gc.t_end.is_finite()
+            || gc.t_start < 0.0
+            || gc.t_end > MAX_TRAJECTORY_DURATION_S
+            || gc.t_end <= gc.t_start
+        {
             bail!(
                 "{}: grasp_checks[{ci}] has invalid window [{}, {}]",
                 path.display(),
@@ -612,7 +662,16 @@ fn check_against_limits(raw: &TrajectoryFile, ids: &[u8]) -> Result<()> {
         }
     }
 
-    for pair in raw.waypoints.windows(2) {
+    if let Some(first) = raw.waypoints.first() {
+        if first.t > MAX_WAYPOINT_DT_S {
+            bail!(
+                "waypoint 0 time {:.6} s exceeds maximum initial offset {MAX_WAYPOINT_DT_S} s",
+                first.t
+            );
+        }
+    }
+
+    for (index, pair) in raw.waypoints.windows(2).enumerate() {
         let step = pair[0]
             .q
             .iter()
@@ -621,6 +680,34 @@ fn check_against_limits(raw: &TrajectoryFile, ids: &[u8]) -> Result<()> {
             .fold(0.0_f64, f64::max);
         if step > MAX_JOINT_STEP {
             bail!("waypoints jump {step:.3} rad, above the {MAX_JOINT_STEP:.2} sanity limit");
+        }
+        let dt = pair[1].t - pair[0].t;
+        if dt < MIN_WAYPOINT_DT_S {
+            bail!(
+                "waypoints {} and {} have dt={dt:.6} s below minimum {MIN_WAYPOINT_DT_S} s",
+                index,
+                index + 1
+            );
+        }
+        if dt > MAX_WAYPOINT_DT_S {
+            bail!(
+                "waypoints {} and {} have dt={dt:.6} s above maximum {MAX_WAYPOINT_DT_S} s",
+                index,
+                index + 1
+            );
+        }
+        for (joint, &id) in ids.iter().enumerate() {
+            let dq = (pair[1].q[joint] - pair[0].q[joint]).abs();
+            let implied_vel = dq / dt;
+            let urdf_lim = urdf_velocity_limit(id);
+            if implied_vel > urdf_lim * 1.05 + 1e-6 {
+                bail!(
+                    "joint {id} between waypoints {} and {} implies velocity {implied_vel:.2} rad/s \
+                     (|dq|={dq:.3} rad over dt={dt:.4} s), above URDF velocity limit {urdf_lim:.1} rad/s",
+                    index,
+                    index + 1
+                );
+            }
         }
     }
 
@@ -671,6 +758,38 @@ fn check_against_models(trajectory: &Trajectory, models: &[Model]) -> Result<()>
                         models[joint].velocity
                     );
                 }
+            }
+        }
+    }
+    // Also check finite-difference |dq|/dt against the tighter model velocity limit
+    // even when explicit `v` feedforward is omitted.
+    for (index, pair) in trajectory.raw.waypoints.windows(2).enumerate() {
+        let dt = pair[1].t - pair[0].t;
+        if dt < MIN_WAYPOINT_DT_S {
+            bail!(
+                "{}: waypoints {} and {} have dt={dt:.6} s below minimum {MIN_WAYPOINT_DT_S} s",
+                trajectory.path.display(),
+                index,
+                index + 1
+            );
+        }
+        for (joint, &id) in trajectory.ids.iter().enumerate() {
+            let dq = (pair[1].q[joint] - pair[0].q[joint]).abs();
+            let implied_vel = dq / dt;
+            let limit = urdf_velocity_limit(id).min(models[joint].velocity);
+            if implied_vel > limit * 1.05 + 1e-6 {
+                bail!(
+                    "{}: joint {} between waypoints {} and {} implies velocity {implied_vel:.2} rad/s, \
+                     above the {:.1} rad/s limit (URDF {:.1} rad/s / {} {:.1} rad/s)",
+                    trajectory.path.display(),
+                    id,
+                    index,
+                    index + 1,
+                    limit,
+                    urdf_velocity_limit(id),
+                    models[joint].name,
+                    models[joint].velocity
+                );
             }
         }
     }
@@ -774,6 +893,18 @@ fn clamp_u16(value: f64) -> u16 {
     }
 }
 
+fn clamp_u16_unsigned(value: f64) -> u16 {
+    if !value.is_finite() || value <= 0.0 {
+        // Unsigned fields (kp, kd) map 0 -> zero gain; non-finite values must
+        // fail closed to 0 rather than mid-scale (which would be 2500 Nm/rad).
+        0
+    } else if value >= 65535.0 {
+        0xFFFF
+    } else {
+        value as u16
+    }
+}
+
 /// Build the MIT operation frame (RobStride MIT-mode layout).
 ///
 /// The model matters: rs-06 shares the 4*pi position range with rs-00 but not
@@ -787,16 +918,36 @@ fn mit_frame(
     velocity: f64,
     torque: f64,
 ) -> (u32, [u8; 8]) {
-    let position = position.clamp(-model.position, model.position);
-    let velocity = velocity.clamp(-model.velocity, model.velocity);
-    let kp = kp.clamp(0.0, model.kp);
-    let kd = kd.clamp(0.0, model.kd);
-    let torque = torque.clamp(-model.torque, model.torque);
+    let position = if position.is_finite() {
+        position.clamp(-model.position, model.position)
+    } else {
+        f64::NAN
+    };
+    let velocity = if velocity.is_finite() {
+        velocity.clamp(-model.velocity, model.velocity)
+    } else {
+        f64::NAN
+    };
+    let kp = if kp.is_finite() {
+        kp.clamp(0.0, model.kp)
+    } else {
+        f64::NAN
+    };
+    let kd = if kd.is_finite() {
+        kd.clamp(0.0, model.kd)
+    } else {
+        f64::NAN
+    };
+    let torque = if torque.is_finite() {
+        torque.clamp(-model.torque, model.torque)
+    } else {
+        f64::NAN
+    };
 
     let position_u16 = clamp_u16(((position / model.position) + 1.0) * 0x7FFF as f64);
     let velocity_u16 = clamp_u16(((velocity / model.velocity) + 1.0) * 0x7FFF as f64);
-    let kp_u16 = clamp_u16((kp / model.kp) * 0xFFFF as f64);
-    let kd_u16 = clamp_u16((kd / model.kd) * 0xFFFF as f64);
+    let kp_u16 = clamp_u16_unsigned((kp / model.kp) * 0xFFFF as f64);
+    let kd_u16 = clamp_u16_unsigned((kd / model.kd) * 0xFFFF as f64);
     let torque_u16 = clamp_u16(((torque / model.torque) + 1.0) * 0x7FFF as f64);
 
     let mut data = [0u8; 8];
@@ -1059,7 +1210,9 @@ impl CanBus {
     }
 
     fn recv(&self, timeout: Duration) -> Result<Option<Frame>> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| Error::new("recv timeout overflow"))?;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let millis = remaining.as_millis().min(i32::MAX as u128) as i32;
@@ -1133,6 +1286,15 @@ impl CanBus {
                     hex(&frame.data)
                 );
             }
+            if (frame.comm() == COMM_OPERATION_STATUS || frame.comm() == COMM_ACTIVE_REPORT)
+                && frame.status_fault_bits() != 0
+            {
+                bail!(
+                    "motor id {} reported status fault bits: {}",
+                    frame.status_device(),
+                    format_fault_bits(frame.status_fault_bits())
+                );
+            }
         }
         Ok(())
     }
@@ -1142,7 +1304,9 @@ impl CanBus {
         payload[0..2].copy_from_slice(&PARAM_MECHANICAL_POSITION.to_le_bytes());
         self.send(ext_id(COMM_READ_PARAMETER, HOST_ID as u16, id), &payload)?;
 
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| Error::new("read_position timeout overflow"))?;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -1151,27 +1315,9 @@ impl CanBus {
             let Some(frame) = self.recv(remaining.min(Duration::from_millis(10)))? else {
                 continue;
             };
-            if frame.comm() == COMM_FAULT_REPORT {
-                bail!(
-                    "motor id {} reported a fault frame: {}",
-                    frame.status_device(),
-                    hex(&frame.data)
-                );
+            if let Some(value) = decode_position_reply(id, frame)? {
+                return Ok(value);
             }
-            if frame.comm() != COMM_READ_PARAMETER {
-                continue;
-            }
-            // The response may echo the request (motor id in the low byte) or use
-            // the receive layout (host in the low byte, motor in the next one).
-            if !frame.is_from(id) {
-                continue;
-            }
-            let bytes = [frame.data[4], frame.data[5], frame.data[6], frame.data[7]];
-            let value = f32::from_le_bytes(bytes) as f64;
-            if !value.is_finite() {
-                bail!("motor {id} returned a non-finite position");
-            }
-            return Ok(value);
         }
     }
 
@@ -1180,7 +1326,9 @@ impl CanBus {
         payload[0..2].copy_from_slice(&index.to_le_bytes());
         self.send(ext_id(COMM_READ_PARAMETER, HOST_ID as u16, id), &payload)?;
 
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| Error::new("read_u32_param timeout overflow"))?;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -1225,7 +1373,9 @@ impl CanBus {
     /// Latest status frame for one motor, matched by device ID. No request is
     /// sent: this is the reply to the operation frame that was just written.
     fn read_status(&self, model: Model, id: u8, timeout: Duration) -> Result<Option<State>> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| Error::new("read_status timeout overflow"))?;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -1239,6 +1389,15 @@ impl CanBus {
                     "motor id {} reported a fault frame: {}",
                     frame.status_device(),
                     hex(&frame.data)
+                );
+            }
+            if (frame.comm() == COMM_OPERATION_STATUS || frame.comm() == COMM_ACTIVE_REPORT)
+                && frame.status_fault_bits() != 0
+            {
+                bail!(
+                    "motor id {} reported status fault bits: {}",
+                    frame.status_device(),
+                    format_fault_bits(frame.status_fault_bits())
                 );
             }
             if frame.comm() != COMM_OPERATION_STATUS || frame.status_device() != id {
@@ -1258,7 +1417,9 @@ impl CanBus {
     ) -> Result<Vec<Option<State>>> {
         let mut found: Vec<Option<State>> = vec![None; ids.len()];
         let mut remaining = ids.len();
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| Error::new("poll_states timeout overflow"))?;
 
         while remaining > 0 {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1300,44 +1461,20 @@ impl CanBus {
     /// Drain frames that are already queued, without ever waiting. This is the
     /// no-reader-thread path: the status replies to the previous command have
     /// normally arrived by the next tick, and a missing joint keeps its cached
-    /// value. No `poll(2)` wait is involved.
+    /// value. No `poll(2)` wait is involved. Any fault frame or non-zero status
+    /// fault bit aborts immediately.
     fn poll_available(&self, ids: &[u8], models: &[Model]) -> Result<Vec<Option<State>>> {
-        self.poll_available_inner(ids, models, false)
-    }
-
-    /// Same drain, but a fault frame is reported and skipped instead of
-    /// aborting. Only the shutdown ramp uses this: a faulted motor may keep
-    /// emitting fault frames, and bailing on each one would strand the arm
-    /// wherever the playback stopped (§ module doc: every exit ramps home).
-    fn poll_available_tolerant(&self, ids: &[u8], models: &[Model]) -> Result<Vec<Option<State>>> {
-        self.poll_available_inner(ids, models, true)
-    }
-
-    fn poll_available_inner(
-        &self,
-        ids: &[u8],
-        models: &[Model],
-        tolerate_faults: bool,
-    ) -> Result<Vec<Option<State>>> {
         let mut found: Vec<Option<State>> = vec![None; ids.len()];
         for _ in 0..1024 {
             let Some(frame) = self.recv_nowait()? else {
                 break;
             };
             if frame.comm() == COMM_FAULT_REPORT {
-                if !tolerate_faults {
-                    bail!(
-                        "motor id {} reported a fault frame: {}",
-                        frame.status_device(),
-                        hex(&frame.data)
-                    );
-                }
-                println!(
-                    "  fault frame during the return ramp: motor id {} {} (skipped)",
+                bail!(
+                    "motor id {} reported a fault frame: {}",
                     frame.status_device(),
                     hex(&frame.data)
                 );
-                continue;
             }
             if frame.comm() != COMM_OPERATION_STATUS && frame.comm() != COMM_ACTIVE_REPORT {
                 continue;
@@ -1348,22 +1485,45 @@ impl CanBus {
             };
             let state = decode_status_frame(models[index], frame)?;
             if state.fault_bits != 0 {
-                if !tolerate_faults {
-                    bail!(
-                        "motor id {device} reported status fault bits: {}",
-                        format_fault_bits(state.fault_bits)
-                    );
-                }
-                println!(
-                    "  status fault bits during the return ramp: motor id {device} {} (skipped)",
+                bail!(
+                    "motor id {device} reported status fault bits: {}",
                     format_fault_bits(state.fault_bits)
                 );
-                continue;
             }
             found[index] = Some(state);
         }
         Ok(found)
     }
+}
+
+/// Validate a Type-17 parameter read reply for `PARAM_MECHANICAL_POSITION (0x7019)`.
+/// Verifies sender identity, `frame.len >= 8`, and matching parameter index so a
+/// truncated or stale reply for another parameter (e.g. 0x7028) is never decoded
+/// as a joint angle.
+fn decode_position_reply(id: u8, frame: Frame) -> Result<Option<f64>> {
+    if frame.comm() == COMM_FAULT_REPORT {
+        bail!(
+            "motor id {} reported a fault frame: {}",
+            frame.status_device(),
+            hex(&frame.data)
+        );
+    }
+    if frame.comm() != COMM_READ_PARAMETER || !frame.is_from(id) {
+        return Ok(None);
+    }
+    if frame.len < 8 {
+        return Ok(None);
+    }
+    let reply_index = u16::from_le_bytes([frame.data[0], frame.data[1]]);
+    if reply_index != PARAM_MECHANICAL_POSITION {
+        return Ok(None);
+    }
+    let bytes = [frame.data[4], frame.data[5], frame.data[6], frame.data[7]];
+    let value = f32::from_le_bytes(bytes) as f64;
+    if !value.is_finite() {
+        bail!("motor {id} returned a non-finite position");
+    }
+    Ok(Some(value))
 }
 
 impl Drop for CanBus {
@@ -1447,12 +1607,6 @@ impl CanBus {
         self.reader
             .as_ref()
             .and_then(|reader| reader.telemetry.fault())
-    }
-
-    fn clear_reader_fault(&self) {
-        if let Some(reader) = &self.reader {
-            reader.telemetry.clear_fault();
-        }
     }
 
     /// Enable/disable Type-24 active reporting. Reports arrive as Type-24 frames
@@ -1549,7 +1703,8 @@ impl Telemetry {
                     ));
                     return;
                 }
-                if let Ok(mut snap) = self.snapshot.lock() {
+                {
+                    let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                     let now = Instant::now();
                     let max_vel = if device == GRIPPER_ID {
                         MAX_GRIPPER_ENCODER_VEL_RAD_S
@@ -1592,11 +1747,11 @@ impl Telemetry {
     fn set_fault(&self, message: String) {
         // Store the message before publishing the flag, so a reader that sees
         // the flag can always recover the reason.
-        if let Ok(mut fault) = self.fault.lock() {
-            if fault.is_none() {
-                *fault = Some(message);
-            }
+        let mut fault = self.fault.lock().unwrap_or_else(|e| e.into_inner());
+        if fault.is_none() {
+            *fault = Some(message);
         }
+        drop(fault);
         self.fault_flag.store(true, Ordering::SeqCst);
     }
 
@@ -1604,16 +1759,15 @@ impl Telemetry {
         if !self.fault_flag.load(Ordering::SeqCst) {
             return None;
         }
-        self.fault.lock().ok().and_then(|fault| fault.clone())
+        self.fault
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
-    /// Drop the latched fault. Only the shutdown ramp may call this: the
-    /// interlock exists to stop trajectory playback, not to strand the arm
-    /// mid-workspace. A fresh fault frame re-latches immediately.
+    #[cfg(test)]
     fn clear_fault(&self) {
-        if let Ok(mut fault) = self.fault.lock() {
-            *fault = None;
-        }
+        *self.fault.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.fault_flag.store(false, Ordering::SeqCst);
     }
 }
@@ -1661,12 +1815,6 @@ trait Transport {
         self.poll_states(ids, models, Duration::ZERO)
     }
 
-    /// Shutdown-ramp variant: fault frames are skipped, not fatal. Test doubles
-    /// without fault frames can keep the strict path.
-    fn poll_available_tolerant(&self, ids: &[u8], models: &[Model]) -> Result<Vec<Option<State>>> {
-        self.poll_available(ids, models)
-    }
-
     /// Start a background receiver. The real bus returns true; test doubles
     /// keep the synchronous path and return false.
     fn start_reader(&mut self, _ids: &[u8], _models: &[Model]) -> Result<bool> {
@@ -1686,8 +1834,6 @@ trait Transport {
     fn reader_fault(&self) -> Option<String> {
         None
     }
-
-    fn clear_reader_fault(&self) {}
 
     fn set_active_report(&mut self, _id: u8, _enabled: bool) -> Result<()> {
         Ok(())
@@ -1732,10 +1878,6 @@ impl Transport for CanBus {
         CanBus::poll_available(self, ids, models)
     }
 
-    fn poll_available_tolerant(&self, ids: &[u8], models: &[Model]) -> Result<Vec<Option<State>>> {
-        CanBus::poll_available_tolerant(self, ids, models)
-    }
-
     fn start_reader(&mut self, ids: &[u8], models: &[Model]) -> Result<bool> {
         CanBus::start_reader(self, ids, models)?;
         Ok(true)
@@ -1755,10 +1897,6 @@ impl Transport for CanBus {
 
     fn reader_fault(&self) -> Option<String> {
         CanBus::reader_fault(self)
-    }
-
-    fn clear_reader_fault(&self) {
-        CanBus::clear_reader_fault(self)
     }
 
     fn set_active_report(&mut self, id: u8, enabled: bool) -> Result<()> {
@@ -1785,6 +1923,9 @@ struct Arm<T: Transport> {
     /// bring-up failures disable only motors we own.
     enabled_motors: BTreeSet<u8>,
     telemetry_active: bool,
+    /// Sticky latch set on any hardware motor fault (COMM_FAULT_REPORT, Type-2
+    /// fault_bits != 0, or CAN I/O failure). Preserved across stop_telemetry().
+    hardware_fault: bool,
     /// Firmware CAN watchdog timeout (0x7028) in ms; 0 disables programming it.
     can_watchdog_ms: u32,
     /// Inter-frame spacing between consecutive motor TX writes in a tick.
@@ -1793,28 +1934,45 @@ struct Arm<T: Transport> {
     gripper_open_rad: f64,
     /// When true (stall, stop, latched object), hold motor 7 instead of opening on shutdown.
     hold_gripper_on_shutdown: bool,
+    /// When true (software stop/E-Stop or non-hardware abort), force torque disable on shutdown.
+    disable_on_shutdown: bool,
+}
+
+impl<T: Transport> Drop for Arm<T> {
+    fn drop(&mut self) {
+        if self.is_enabled() {
+            self.stop_telemetry();
+            let _ = self.disable_owned();
+        } else if self.telemetry_active {
+            self.stop_telemetry();
+        }
+    }
 }
 
 impl<T: Transport> Arm<T> {
     fn new(bus: T, ids: Vec<u8>, models: Vec<Model>, kp: Vec<f64>, kd: Vec<f64>, hz: u32) -> Self {
         let count = ids.len();
+        let period = Duration::try_from_secs_f64(1.0 / f64::from(hz.max(1)))
+            .unwrap_or(Duration::from_millis(33));
         Self {
             bus,
             ids,
             models,
             kp,
             kd,
-            period: Duration::from_secs_f64(1.0 / f64::from(hz)),
+            period,
             start: vec![f64::NAN; count],
             last: vec![f64::NAN; count],
             last_tau: vec![0.0; count],
             last_vel: vec![0.0; count],
             enabled_motors: BTreeSet::new(),
             telemetry_active: false,
+            hardware_fault: false,
             can_watchdog_ms: DEFAULT_CAN_WATCHDOG_MS,
             tx_pace: Duration::ZERO,
             gripper_open_rad: GRIPPER_OPEN_RAD,
             hold_gripper_on_shutdown: false,
+            disable_on_shutdown: false,
         }
     }
 
@@ -1837,6 +1995,11 @@ impl<T: Transport> Arm<T> {
 
     fn stop_telemetry(&mut self) {
         if self.telemetry_active {
+            // Preserve any latched reader hardware fault BEFORE stopping and
+            // dropping the reader thread.
+            if self.bus.reader_fault().is_some() {
+                self.hardware_fault = true;
+            }
             self.bus.stop_reader();
             self.telemetry_active = false;
         }
@@ -1877,27 +2040,38 @@ impl<T: Transport> Arm<T> {
     }
 
     /// Best-effort disable of ONLY the motors enabled by this process, including
-    /// partial bring-up. Clears ownership even on bus failure and returns the
-    /// first error while still attempting every owned motor.
+    /// partial bring-up. Retains any motor whose disable failed in
+    /// `self.enabled_motors` and ONLY clears `PARAM_CAN_TIMEOUT = 0` on motors
+    /// whose disable succeeded, so failed motors keep their firmware watchdog.
     fn disable_owned(&mut self) -> Result<()> {
         let owned: Vec<u8> = self.enabled_motors.iter().copied().collect();
-        self.enabled_motors.clear();
         let mut first_error = None;
+        let mut disabled_ok = Vec::with_capacity(owned.len());
         for id in &owned {
-            if let Err(error) = self.disable(*id) {
-                first_error.get_or_insert(error);
+            match self.disable(*id) {
+                Ok(()) => {
+                    self.enabled_motors.remove(id);
+                    disabled_ok.push(*id);
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
         }
         if self.can_watchdog_ms > 0 {
-            // Clear the RAM CAN timeout on clean exit so offline reads / tools
-            // do not see a leftover watchdog timer.
-            for id in &owned {
+            // Clear the RAM CAN timeout ONLY on motors whose disable succeeded
+            // so offline tools do not see a leftover watchdog timer while any
+            // motor that failed to disable stays protected by firmware timeout.
+            for id in &disabled_ok {
                 let _ = self.bus.write_u32_param(*id, PARAM_CAN_TIMEOUT, 0);
             }
         }
-        if !owned.is_empty() {
+        // Never race with an active background can-rx reader thread.
+        if !owned.is_empty() && !self.telemetry_active {
             if let Err(error) = self.bus.drain(64) {
-                first_error.get_or_insert(error);
+                if !self.hardware_fault {
+                    first_error.get_or_insert(error);
+                }
             }
         }
         match first_error {
@@ -1906,11 +2080,30 @@ impl<T: Transport> Arm<T> {
         }
     }
 
+    fn cleanup_bring_up_abort(&mut self, cause: Error) -> Error {
+        if let Err(disable_err) = self.disable_owned() {
+            Error::new(format!("{cause}; torque disable failed: {disable_err}"))
+        } else {
+            cause
+        }
+    }
+
+    #[cfg(test)]
     fn bring_up(&mut self) -> Result<()> {
+        static NEVER: AtomicBool = AtomicBool::new(false);
+        self.bring_up_cancellable(&NEVER)
+    }
+
+    fn bring_up_cancellable(&mut self, cancel: &AtomicBool) -> Result<()> {
+        let is_cancelled = || cancel.load(Ordering::SeqCst) || interrupted();
+
         // 1. Pre-enable safety check: set MIT mode and read back every motor's
         //    Type-2 status before enabling ANY motor. Refuse already-enabled or
         //    faulted motors instead of hijacking them or auto-clearing faults.
         for joint in 0..self.ids.len() {
+            if is_cancelled() {
+                bail!("bring-up cancelled before enable");
+            }
             let id = self.ids[joint];
             self.write_mode_mit(id)?;
             let status = match self
@@ -1921,6 +2114,7 @@ impl<T: Transport> Arm<T> {
                 None => bail!("no pre-enable status frame from motor {id}"),
             };
             if status.fault_bits != 0 {
+                self.hardware_fault = true;
                 bail!(
                     "motor {id} reports an active fault before startup ({}); \
                      inspect and clear hardware faults manually before retrying",
@@ -1942,6 +2136,9 @@ impl<T: Transport> Arm<T> {
         if self.can_watchdog_ms > 0 {
             let ticks = self.can_watchdog_ms.saturating_mul(CAN_TIMEOUT_TICKS_PER_MS);
             for joint in 0..self.ids.len() {
+                if is_cancelled() {
+                    bail!("bring-up cancelled during watchdog setup");
+                }
                 let id = self.ids[joint];
                 self.bus.write_u32_param(id, PARAM_CAN_TIMEOUT, ticks)?;
                 let readback = self.bus.read_u32_param(
@@ -1960,13 +2157,17 @@ impl<T: Transport> Arm<T> {
             self.bus.drain(64)?;
         }
 
-        // 3. Enable each motor one by one, recording ownership immediately so a
-        //    partial bring-up failure disables only the motors this process enabled.
+        // 3. Enable each motor one by one, checking cancellation before each
+        //    enable and recording ownership immediately so a partial bring-up
+        //    failure or cancellation disables only the motors we enabled.
         for joint in 0..self.ids.len() {
+            if is_cancelled() {
+                return Err(self.cleanup_bring_up_abort(Error::new("bring-up cancelled")));
+            }
             let id = self.ids[joint];
             if let Err(error) = self.enable(id) {
-                let _ = self.disable_owned();
-                return Err(error);
+                self.hardware_fault = true;
+                return Err(self.cleanup_bring_up_abort(error));
             }
             self.enabled_motors.insert(id);
             let state =
@@ -1976,20 +2177,22 @@ impl<T: Transport> Arm<T> {
                 {
                     Ok(Some(state)) => state,
                     Ok(None) => {
-                        let _ = self.disable_owned();
-                        bail!("no status frame from motor {id} after enable");
+                        self.hardware_fault = true;
+                        return Err(self.cleanup_bring_up_abort(Error::new(format!(
+                            "no status frame from motor {id} after enable"
+                        ))));
                     }
                     Err(error) => {
-                        let _ = self.disable_owned();
-                        return Err(error);
+                        self.hardware_fault = true;
+                        return Err(self.cleanup_bring_up_abort(error));
                     }
                 };
             if state.fault_bits != 0 {
-                let _ = self.disable_owned();
-                bail!(
+                self.hardware_fault = true;
+                return Err(self.cleanup_bring_up_abort(Error::new(format!(
                     "motor {id} reported fault bits right after enable: {}",
                     format_fault_bits(state.fault_bits)
-                );
+                ))));
             }
             self.start[joint] = state.position;
             self.last[joint] = state.position;
@@ -1998,17 +2201,20 @@ impl<T: Transport> Arm<T> {
                 id, state.position, state.velocity, state.torque, state.temperature
             );
             if let Err(error) = self.bus.drain(64) {
-                let _ = self.disable_owned();
-                return Err(error);
+                self.hardware_fault = true;
+                return Err(self.cleanup_bring_up_abort(error));
             }
+        }
+
+        if is_cancelled() {
+            return Err(self.cleanup_bring_up_abort(Error::new("bring-up cancelled")));
         }
 
         // 4. Emit an immediate zero-velocity hold batch matching the observed
         //    pose so there is no unguarded gap after arming the CAN watchdog.
         let initial_hold = self.start.clone();
         if let Err(error) = self.command(&initial_hold, None, None, false) {
-            let _ = self.disable_owned();
-            return Err(error);
+            return Err(self.cleanup_bring_up_abort(error));
         }
         Ok(())
     }
@@ -2047,6 +2253,7 @@ impl<T: Transport> Arm<T> {
         }
         if self.telemetry_active {
             if let Some(fault) = self.bus.reader_fault() {
+                self.hardware_fault = true;
                 bail!("{fault}");
             }
         }
@@ -2065,6 +2272,25 @@ impl<T: Transport> Arm<T> {
 
             if !target.is_finite() || target.abs() > MIT_POSITION_LIMIT + LIMIT_TOL {
                 bail!("motor {id} target {target} is non-finite or outside MIT position range");
+            }
+            // Defensively enforce B601 hardware joint limits, allowing tolerance
+            // around self.start[joint] so holding or returning from an out-of-range
+            // initial pose stays permitted without ever moving further outside.
+            let (hw_lo, hw_hi) = b601_trajectory_hardware_limits(id);
+            let mut eff_lo = hw_lo - LIMIT_TOL;
+            let mut eff_hi = hw_hi + LIMIT_TOL;
+            if self.start[joint].is_finite() {
+                if self.start[joint] < eff_lo {
+                    eff_lo = self.start[joint] - LIMIT_TOL;
+                }
+                if self.start[joint] > eff_hi {
+                    eff_hi = self.start[joint] + LIMIT_TOL;
+                }
+            }
+            if target < eff_lo || target > eff_hi {
+                bail!(
+                    "motor {id} target {target:+.4} rad is outside hardware limit [{hw_lo:.2}, {hw_hi:.2}]"
+                );
             }
             let vel_limit = urdf_velocity_limit(id).min(model.velocity);
             if !velocity.is_finite() || velocity.abs() > vel_limit + 1e-6 {
@@ -2091,7 +2317,10 @@ impl<T: Transport> Arm<T> {
             if joint > 0 && !self.tx_pace.is_zero() {
                 thread::sleep(self.tx_pace);
             }
-            self.bus.send(frame_id, &data)?;
+            if let Err(error) = self.bus.send(frame_id, &data) {
+                self.hardware_fault = true;
+                return Err(error);
+            }
             self.last[joint] = targets[joint];
             self.last_vel[joint] = velocities.map_or(0.0, |values| values[joint]);
             self.last_tau[joint] = torques.map_or(0.0, |values| values[joint]);
@@ -2099,7 +2328,10 @@ impl<T: Transport> Arm<T> {
         // The reader owns the receive queue while it is active; draining here
         // would steal its status frames.
         if drain && !self.telemetry_active {
-            self.bus.drain(64)?;
+            if let Err(error) = self.bus.drain(64) {
+                self.hardware_fault = true;
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -2108,6 +2340,7 @@ impl<T: Transport> Arm<T> {
     ///
     /// The start point is the last commanded position, not the pose captured at
     /// bring-up: a leg that returns to that pose must ramp into it, not step.
+    #[cfg(test)]
     fn move_leg(
         &mut self,
         targets: &[f64],
@@ -2115,7 +2348,6 @@ impl<T: Transport> Arm<T> {
         label: &str,
         track: bool,
         honor_interrupt: bool,
-        tolerate_faults: bool,
     ) -> Result<()> {
         self.move_leg_with_tau(
             targets,
@@ -2123,7 +2355,7 @@ impl<T: Transport> Arm<T> {
             label,
             track,
             honor_interrupt,
-            tolerate_faults,
+            None,
             None,
             None,
         )
@@ -2137,7 +2369,7 @@ impl<T: Transport> Arm<T> {
         label: &str,
         track: bool,
         honor_interrupt: bool,
-        tolerate_faults: bool,
+        stop: Option<&AtomicBool>,
         tau_from: Option<&[f64]>,
         tau_to: Option<&[f64]>,
     ) -> Result<()> {
@@ -2162,14 +2394,18 @@ impl<T: Transport> Arm<T> {
         let blend_tau = tau_from.is_some() || tau_to.is_some();
 
         for step in 0..=steps {
-            if honor_interrupt && interrupted() {
+            if honor_interrupt
+                && (interrupted() || stop.is_some_and(|flag| flag.load(Ordering::SeqCst)))
+            {
                 break;
             }
             if !self.telemetry_active {
-                let states = if tolerate_faults {
-                    self.bus.poll_available_tolerant(&self.ids, &self.models)?
-                } else {
-                    self.bus.poll_available(&self.ids, &self.models)?
+                let states = match self.bus.poll_available(&self.ids, &self.models) {
+                    Ok(states) => states,
+                    Err(error) => {
+                        self.hardware_fault = true;
+                        return Err(error);
+                    }
                 };
                 for (joint, state) in states.iter().enumerate() {
                     if let Some(state) = state {
@@ -2231,7 +2467,13 @@ impl<T: Transport> Arm<T> {
                 }
             }
 
-            sleep_until(t0 + self.period.mul_f64(f64::from(step + 1)));
+            if let Some(deadline) = self
+                .period
+                .checked_mul(step.saturating_add(1))
+                .and_then(|d| t0.checked_add(d))
+            {
+                sleep_until(deadline);
+            }
         }
 
         println!(
@@ -2257,7 +2499,9 @@ impl<T: Transport> Arm<T> {
     /// Smoothly decelerate moving joints to rest before reversing onto the
     /// shutdown return ramp, holding the last feedforward torque constant so
     /// neither velocity nor gravity feedforward steps discontinuously.
-    fn brake_to_rest(&mut self, seconds: f64, tolerate_faults: bool) -> Result<()> {
+    /// Targets are clamped to hardware joint limits (never coasting further
+    /// outside if already outside at entry, zeroing velocity if clamped).
+    fn brake_to_rest(&mut self, seconds: f64) -> Result<()> {
         let v0 = self.last_vel.clone();
         let max_v = v0.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         if !max_v.is_finite() || max_v <= 0.05 {
@@ -2270,43 +2514,86 @@ impl<T: Transport> Arm<T> {
         let t0 = Instant::now();
         for step in 1..=steps {
             if !self.telemetry_active {
-                let _ = if tolerate_faults {
-                    self.bus.poll_available_tolerant(&self.ids, &self.models)?
-                } else {
-                    self.bus.poll_available(&self.ids, &self.models)?
-                };
+                if let Err(error) = self.bus.poll_available(&self.ids, &self.models) {
+                    self.hardware_fault = true;
+                    return Err(error);
+                }
             }
             let u = f64::from(step) / f64::from(steps);
             let scale = 0.5 * (1.0 + (std::f64::consts::PI * u).cos());
             let mut vel = Vec::with_capacity(v0.len());
             for j in 0..q.len() {
-                let vj = v0[j] * scale;
-                q[j] = (q[j] + vj * dt).clamp(-MIT_POSITION_LIMIT, MIT_POSITION_LIMIT);
+                let id = self.ids[j];
+                let (hw_lo, hw_hi) = b601_trajectory_hardware_limits(id);
+                let eff_lo = if q[j].is_finite() { hw_lo.min(q[j]) } else { hw_lo };
+                let eff_hi = if q[j].is_finite() { hw_hi.max(q[j]) } else { hw_hi };
+                let mut vj = v0[j] * scale;
+                let candidate = q[j] + vj * dt;
+                let clamped = candidate.clamp(eff_lo, eff_hi);
+                if (clamped - candidate).abs() > 1e-12 {
+                    vj = 0.0;
+                }
+                q[j] = clamped;
                 vel.push(vj);
             }
             self.command(&q, Some(&hold_tau), Some(&vel), false)?;
-            sleep_until(t0 + self.period.mul_f64(f64::from(step)));
+            if let Some(deadline) = self
+                .period
+                .checked_mul(step)
+                .and_then(|d| t0.checked_add(d))
+            {
+                sleep_until(deadline);
+            }
         }
         Ok(())
     }
 
     fn shut_down(&mut self, stay_enabled: bool, track: bool) -> Result<()> {
+        self.shut_down_inner(stay_enabled, track, interrupted())
+    }
+
+    fn shut_down_inner(
+        &mut self,
+        stay_enabled: bool,
+        track: bool,
+        is_interrupted: bool,
+    ) -> Result<()> {
         if !self.is_enabled() {
+            self.stop_telemetry();
             return Ok(());
         }
-        // A fault abort leaves the reader's fault latched, and command() refuses
-        // to send while it is set. The return ramp is the documented exception
-        // (module doc: every exit ramps home), so drop the latch for the ramp
-        // only. A fresh fault frame re-latches and stops the ramp; the disable
-        // below still runs either way.
-        let had_fault = if let Some(fault) = self.bus.reader_fault() {
-            println!("  fault latched during playback: {fault}");
-            println!("  clearing the latch for the return ramp");
-            self.bus.clear_reader_fault();
-            true
-        } else {
-            false
-        };
+        // Detect any latched reader fault or queued synchronous hardware fault
+        // before deciding whether a gentle return ramp is safe.
+        if self.telemetry_active {
+            if let Some(fault) = self.bus.reader_fault() {
+                println!("  hardware fault latched during playback: {fault}");
+                self.hardware_fault = true;
+            }
+        } else if !self.hardware_fault {
+            if let Err(fault) = self.bus.poll_available(&self.ids, &self.models) {
+                println!("  hardware fault detected before shutdown: {fault}");
+                self.hardware_fault = true;
+            }
+        }
+
+        // Strict T0 safety-kernel invariant: on hardware motor fault, NEVER
+        // ramp a faulting actuator, NEVER open the gripper, and NEVER honor
+        // stay_enabled — cut torque immediately.
+        if self.hardware_fault {
+            println!("  hardware fault active: cutting torque immediately without ramping");
+            self.stop_telemetry();
+            return self.disable_owned();
+        }
+
+        if is_interrupted {
+            self.hold_gripper_on_shutdown = true;
+            self.disable_on_shutdown = true;
+        }
+        let stay_enabled = stay_enabled
+            && !self.hardware_fault
+            && !self.disable_on_shutdown
+            && !is_interrupted;
+
         println!("  returning to the start pose...");
         // Arm joints return to the pose measured before playback. For motor 7
         // (the gripper), on a normal exit (no stall, stop, latched object, or
@@ -2314,15 +2601,19 @@ impl<T: Transport> Arm<T> {
         // already-open jaw is never closed on the way home, and after the arm
         // reaches home we smoothly open motor 7 to full open so the next run
         // starts ready in the open position. On a gripper stall, `/stop`,
-        // latched grasp, or fault, `hold_gripper_on_shutdown` / `had_fault`
-        // keeps `start[gripper]` untouched instead of opening or pressing.
+        // latched grasp, or software abort, `hold_gripper_on_shutdown` holds
+        // `self.last[gripper]` directly so an unlatched grasp never opens back
+        // to `self.start[gripper]` (e.g. 4.90 rad) and drops a held object.
         let mut home = self.start.clone();
         let gripper_idx = self.ids.iter().position(|id| *id == GRIPPER_ID);
-        let open_after_home =
-            gripper_idx.is_some() && !self.hold_gripper_on_shutdown && !had_fault;
+        let open_after_home = gripper_idx.is_some() && !self.hold_gripper_on_shutdown;
         if let Some(g) = gripper_idx {
-            if open_after_home && self.last[g].is_finite() {
-                home[g] = self.last[g].max(home[g]).min(self.gripper_open_rad);
+            if self.last[g].is_finite() {
+                if self.hold_gripper_on_shutdown {
+                    home[g] = self.last[g];
+                } else if open_after_home {
+                    home[g] = self.last[g].max(home[g]).min(self.gripper_open_rad);
+                }
             }
         }
 
@@ -2333,7 +2624,7 @@ impl<T: Transport> Arm<T> {
         //    25-deg unpark staging pose first so j4 clears j2's casing before
         //    gently lowering onto the mechanical zero stops, tapering `tau_ff -> 0`.
         // 3. Once home, open the gripper to full open if not already open.
-        let ramp = self.brake_to_rest(0.25, true).and_then(|_| {
+        let ramp = self.brake_to_rest(0.25).and_then(|_| {
             let start_tau = self.last_tau.clone();
             let zero_tau = vec![0.0_f64; self.ids.len()];
             let has_tau = start_tau.iter().any(|t| t.abs() > 1e-4);
@@ -2363,7 +2654,7 @@ impl<T: Transport> Arm<T> {
                     "unpark",
                     track,
                     false,
-                    true,
+                    None,
                     if has_tau { Some(&start_tau) } else { None },
                     if has_tau { Some(&stage_tau) } else { None },
                 )?;
@@ -2373,7 +2664,7 @@ impl<T: Transport> Arm<T> {
                     "home",
                     track,
                     false,
-                    true,
+                    None,
                     if has_tau { Some(&stage_tau) } else { None },
                     if has_tau { Some(&zero_tau) } else { None },
                 )?;
@@ -2386,7 +2677,7 @@ impl<T: Transport> Arm<T> {
                     "home",
                     track,
                     false,
-                    true,
+                    None,
                     if has_tau { Some(&start_tau) } else { None },
                     if has_tau { Some(&zero_tau) } else { None },
                 )?;
@@ -2396,7 +2687,10 @@ impl<T: Transport> Arm<T> {
             if open_after_home {
                 if let Some(g) = gripper_idx {
                     if home[g] < self.gripper_open_rad - 0.02 {
-                        println!("  opening gripper to full open ({:.2} rad)...", self.gripper_open_rad);
+                        println!(
+                            "  opening gripper to full open ({:.2} rad)...",
+                            self.gripper_open_rad
+                        );
                         let mut open_pose = home.clone();
                         open_pose[g] = self.gripper_open_rad;
                         let open_s = gripper_open_duration(home[g], self.gripper_open_rad);
@@ -2406,7 +2700,7 @@ impl<T: Transport> Arm<T> {
                             "open",
                             track,
                             false,
-                            true,
+                            None,
                             if has_tau { Some(&zero_tau) } else { None },
                             if has_tau { Some(&zero_tau) } else { None },
                         )?;
@@ -2417,15 +2711,28 @@ impl<T: Transport> Arm<T> {
             Ok(())
         });
 
+        let stay_enabled = stay_enabled
+            && !self.hardware_fault
+            && !self.disable_on_shutdown
+            && !is_interrupted
+            && !interrupted()
+            && ramp.is_ok();
         if stay_enabled {
             println!("  --stay-enabled: leaving torque ON (motors keep holding).");
             return ramp;
         }
 
         println!("  disabling torque (gravity-loaded joints may sag)");
+        self.stop_telemetry();
         let disable_result = self.disable_owned();
-        ramp?;
-        disable_result
+        match (ramp, disable_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(ramp_err), Ok(())) => Err(ramp_err),
+            (Ok(()), Err(disable_err)) => Err(disable_err),
+            (Err(ramp_err), Err(disable_err)) => Err(Error::new(format!(
+                "{ramp_err}; torque disable also failed: {disable_err}"
+            ))),
+        }
     }
 }
 
@@ -2501,6 +2808,20 @@ fn sleep_until(deadline: Instant) {
     }
 }
 
+fn sleep_until_interruptible(deadline: Instant, mut should_stop: impl FnMut() -> bool) {
+    loop {
+        if should_stop() {
+            break;
+        }
+        let now = Instant::now();
+        if deadline <= now {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
 fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }
@@ -2512,7 +2833,7 @@ extern "C" fn on_signal(_signal: libc::c_int) {
 fn install_signal_handlers() -> Result<()> {
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = on_signal as libc::sighandler_t;
+        action.sa_sigaction = on_signal as *const () as libc::sighandler_t;
         libc::sigemptyset(&mut action.sa_mask);
         action.sa_flags = 0;
         for signal in [libc::SIGINT, libc::SIGTERM] {
@@ -2647,6 +2968,7 @@ struct ServeArgs {
     kp_spec: String,
     kd_spec: String,
     ramp: f64,
+    max_follow_error: f64,
     gripper_stall: f64,
     gripper_stall_mode: GripperStallMode,
     gripper_max_torque: f64,
@@ -2674,6 +2996,7 @@ impl Default for ServeArgs {
             kp_spec: "50,2:150,3:150".into(),
             kd_spec: "3,2:10,3:10,4:5,5:4,6:4,7:4".into(),
             ramp: 2.0,
+            max_follow_error: DEFAULT_MAX_FOLLOW_ERROR_RAD,
             gripper_stall: 0.0,
             gripper_stall_mode: GripperStallMode::Latch,
             gripper_max_torque: DEFAULT_GRIPPER_MAX_TORQUE_NM,
@@ -2725,9 +3048,10 @@ OPTIONS:
                              (default: 3,2:10,3:10,4:5,5:4,6:4,7:4)
     --ramp <SECONDS>         Ease-on time to the planned start pose (default: 2.0)
     --speed <FACTOR>         Time scale, 0.5 = twice as slow (default: 1.0)
-    --delay <SECONDS>        Hold the start pose before the motion starts
-    --max-follow-error <RAD> Abort when measured position lags by more than this
-                             (checked once a second of trajectory time; 0 disables)
+    --delay <SECONDS>        Hold the start pose before the motion starts (0..300 s)
+    --max-follow-error <RAD> Abort when measured arm position lags by more than this
+                             (checked every tick with 5-tick debounce, excluding
+                             gripper; 0 disables; serve defaults to 0.35 rad)
     --gripper-stall <SECONDS> Detect if motor 7 is >0.15 rad from its command and
                              moving <0.08 rad/s for this long; 0 disables,
                              otherwise 0.1..5.0 s
@@ -2773,8 +3097,8 @@ SERVE OPTIONS:
     --allow-execute          Let POST /play move the arm (default: dry runs only)
     --allow-no-token         Permit a non-loopback listen without a token
     --ids <SPEC>             Joints for GET /pose (default: 1,2,3,4,5,6,7)
-    --channel/--model/--model-spec/--kp/--kd/--ramp/--gripper-stall/
-    --stay-enabled/--track  Defaults for the player that /play re-executes
+    --channel/--model/--model-spec/--kp/--kd/--ramp/--max-follow-error/
+    --gripper-stall/--stay-enabled/--track  Defaults for the player that /play re-executes
 ";
 
 fn parse_args(argv: Vec<String>) -> Result<Command> {
@@ -2915,9 +3239,20 @@ fn parse_args(argv: Vec<String>) -> Result<Command> {
     if args.check && args.execute {
         bail!("--check and --execute are mutually exclusive");
     }
-    if !args.ramp.is_finite() || !args.speed.is_finite() || !args.delay.is_finite() {
-        bail!("--ramp, --speed and --delay must be finite numbers");
+    if !args.ramp.is_finite()
+        || !args.speed.is_finite()
+        || !args.delay.is_finite()
+        || !args.max_follow_error.is_finite()
+    {
+        bail!("--ramp, --speed, --delay and --max-follow-error must be finite numbers");
     }
+    if args.delay < 0.0 || args.delay > MAX_DELAY_S {
+        bail!(
+            "--delay must be within [0, {MAX_DELAY_S:.0}] s (got {})",
+            args.delay
+        );
+    }
+    check_max_follow_error(args.max_follow_error)?;
     check_gripper_stall(args.gripper_stall)?;
     check_gripper_max_torque(args.gripper_max_torque)?;
     check_feedback_timeout(args.feedback_timeout)?;
@@ -2983,6 +3318,12 @@ fn parse_serve_args(argv: Vec<String>) -> Result<Command> {
             "--ramp" => {
                 serve.ramp = parse_number(&take_value(&mut iter, inline, "--ramp")?, "--ramp")?
             }
+            "--max-follow-error" => {
+                serve.max_follow_error = parse_number(
+                    &take_value(&mut iter, inline, "--max-follow-error")?,
+                    "--max-follow-error",
+                )?
+            }
             "--gripper-stall" => {
                 serve.gripper_stall = parse_number(
                     &take_value(&mut iter, inline, "--gripper-stall")?,
@@ -3033,6 +3374,7 @@ fn parse_serve_args(argv: Vec<String>) -> Result<Command> {
             _ => bail!("unknown serve option '{flag}' (try --help)"),
         }
     }
+    check_max_follow_error(serve.max_follow_error)?;
     check_gripper_stall(serve.gripper_stall)?;
     check_gripper_max_torque(serve.gripper_max_torque)?;
     check_feedback_timeout(serve.feedback_timeout)?;
@@ -3080,6 +3422,19 @@ fn parse_u64_bounded(text: &str, flag: &str, max: u64) -> Result<u64> {
         bail!("{flag}: {value} is above the {max} limit");
     }
     Ok(value)
+}
+
+fn check_max_follow_error(rad: f64) -> Result<()> {
+    if rad == 0.0 {
+        return Ok(());
+    }
+    if !rad.is_finite() || rad < 0.0 || rad > MIT_POSITION_LIMIT {
+        bail!(
+            "--max-follow-error must be 0 (off) or between 0 and {MIT_POSITION_LIMIT:.2} rad \
+             (got {rad})"
+        );
+    }
+    Ok(())
 }
 
 fn check_feedback_timeout(seconds: f64) -> Result<()> {
@@ -3142,6 +3497,116 @@ fn resolve_play_gripper_max_torque(server_limit: f64, query_param: Option<&str>)
         );
     }
     Ok(requested)
+}
+
+/// Resolve per-`/play` `gripper_stall_mode` against the server's trusted policy.
+/// Clients may tighten `latch -> abort`, but may NEVER downgrade `abort -> latch`.
+fn resolve_play_gripper_stall_mode(
+    server_mode: GripperStallMode,
+    query_param: Option<&str>,
+) -> Result<GripperStallMode> {
+    let Some(raw) = query_param.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(server_mode);
+    };
+    let requested = parse_gripper_stall_mode(raw)?;
+    if server_mode == GripperStallMode::Abort && requested == GripperStallMode::Latch {
+        bail!("gripper_stall_mode cannot be downgraded from 'abort' to 'latch'");
+    }
+    Ok(requested)
+}
+
+/// Validate resolved per-joint `kp` and `kd` against each motor model's MIT range.
+fn validate_gains_against_models(
+    ids: &[u8],
+    models: &[Model],
+    kp: &[f64],
+    kd: &[f64],
+) -> Result<()> {
+    for (idx, &id) in ids.iter().enumerate() {
+        let model = models[idx];
+        let k_p = kp[idx];
+        let k_d = kd[idx];
+        if !k_p.is_finite() || k_p < 0.0 || k_p > model.kp + 1e-9 {
+            bail!(
+                "--kp: motor {id} gain {k_p} exceeds {} model limit [0, {:.1}]",
+                model.name,
+                model.kp
+            );
+        }
+        if !k_d.is_finite() || k_d < 0.0 || k_d > model.kd + 1e-9 {
+            bail!(
+                "--kd: motor {id} gain {k_d} exceeds {} model limit [0, {:.1}]",
+                model.name,
+                model.kd
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Resolve per-`/play` `?kp=` / `?kd=` against the server's configured spec and
+/// each motor's model ceiling. Untrusted HTTP clients must pass finite strictly
+/// positive gains (`> 0.0`) that never exceed the server spec or `model.kp`/`model.kd`.
+fn resolve_play_gain_spec(
+    server_spec: &str,
+    query_param: Option<&str>,
+    default_base: f64,
+    ceiling: f64,
+    ids: &[u8],
+    models: &[Model],
+    is_kp: bool,
+) -> Result<String> {
+    let flag = if is_kp { "kp" } else { "kd" };
+    let (srv_base, srv_overrides) = parse_gain_spec(server_spec, default_base, ceiling, flag)?;
+    let srv_for = |id: u8| -> f64 { *srv_overrides.get(&id).unwrap_or(&srv_base) };
+
+    let Some(raw) = query_param.map(str::trim).filter(|s| !s.is_empty()) else {
+        for (idx, &id) in ids.iter().enumerate() {
+            let model_lim = if is_kp { models[idx].kp } else { models[idx].kd };
+            let val = srv_for(id);
+            if !val.is_finite() || val < 0.0 || val > model_lim + 1e-9 {
+                bail!(
+                    "{flag}: server gain {val} for motor {id} exceeds {} model limit {:.1}",
+                    models[idx].name,
+                    model_lim
+                );
+            }
+        }
+        return Ok(server_spec.to_string());
+    };
+
+    let (req_base, req_overrides) = parse_gain_spec(raw, default_base, ceiling, flag)?;
+    for (idx, &id) in ids.iter().enumerate() {
+        let model_lim = if is_kp { models[idx].kp } else { models[idx].kd };
+        let req_val = *req_overrides.get(&id).unwrap_or(&req_base);
+        let srv_val = srv_for(id);
+        if !req_val.is_finite() || req_val <= 0.0 {
+            bail!("{flag}: motor {id} gain {req_val} must be finite and > 0.0");
+        }
+        if req_val > srv_val + 1e-9 {
+            bail!(
+                "{flag}: motor {id} gain {req_val:.3} exceeds server ceiling {srv_val:.3}"
+            );
+        }
+        if req_val > model_lim + 1e-9 {
+            bail!(
+                "{flag}: motor {id} gain {req_val:.3} exceeds {} model ceiling {model_lim:.1}",
+                models[idx].name
+            );
+        }
+    }
+    for (&id, &req_val) in &req_overrides {
+        let srv_val = srv_for(id);
+        if !req_val.is_finite() || req_val <= 0.0 {
+            bail!("{flag}: motor {id} gain {req_val} must be finite and > 0.0");
+        }
+        if req_val > srv_val + 1e-9 {
+            bail!(
+                "{flag}: motor {id} gain {req_val:.3} exceeds server ceiling {srv_val:.3}"
+            );
+        }
+    }
+    Ok(raw.to_string())
 }
 
 fn parse_gain_spec(
@@ -3846,6 +4311,15 @@ fn can_coalesce_waypoint(
     true
 }
 
+/// Cap the cumulative joint jump across coalesced overdue ticks so late ticks
+/// never collapse a long arc into a single oversized MIT step.
+fn coalesce_step_within_cap(ref_q: &[f64], next_q: &[f64]) -> bool {
+    ref_q
+        .iter()
+        .zip(next_q.iter())
+        .all(|(a, b)| (a - b).abs() <= MAX_COALESCE_STEP_RAD + 1e-9)
+}
+
 struct WatchdogGuard {
     done: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
@@ -3887,18 +4361,26 @@ fn play_with_stop<T: Transport>(
     };
 
     if !arm.is_enabled() {
-        arm.bring_up()?;
+        if let Err(err) = arm.bring_up_cancellable(stop) {
+            if is_stopped() && !arm.is_enabled() && !err.0.contains("torque disable failed") {
+                println!("Interrupted during bring-up - motors disabled.");
+                return Ok(130);
+            }
+            return Err(err);
+        }
     }
     // The reader thread is only needed for active reporting. Without it the
     // playback loop uses a zero-wait drain of the queued command replies.
     if args.active_report {
         arm.start_telemetry()?;
         if let Err(error) = arm.start_active_reports() {
+            arm.hardware_fault = true;
             arm.stop_telemetry();
             return Err(error);
         }
     }
 
+    let gripper = arm.ids.iter().position(|id| *id == GRIPPER_ID);
     let mut last_elapsed = 0.0_f64;
     let result = (|| -> Result<i32> {
         let drift = trajectory
@@ -3910,15 +4392,24 @@ fn play_with_stop<T: Transport>(
         if drift > 1e-4 {
             println!("\nAligning to the planned start pose...");
             let targets = trajectory.start.clone();
-            arm.move_leg(
+            arm.move_leg_with_tau(
                 &targets,
                 args.ramp.clamp(0.5, 10.0),
                 "align",
                 args.track,
                 true,
-                false,
+                Some(stop),
+                None,
+                None,
             )?;
             if is_stopped() {
+                if let Some(g) = gripper {
+                    if arm.last[g].is_finite() {
+                        arm.start[g] = arm.last[g];
+                    }
+                }
+                arm.hold_gripper_on_shutdown = true;
+                arm.disable_on_shutdown = true;
                 println!("Interrupted - ramping home before disabling.");
                 return Ok(130);
             }
@@ -3929,10 +4420,21 @@ fn play_with_stop<T: Transport>(
                 "  waiting {:.0} s while holding the start pose - get your ruler ready",
                 args.delay
             );
-            let deadline = Instant::now() + Duration::from_secs_f64(args.delay);
+            let delay_dur = Duration::try_from_secs_f64(args.delay)
+                .map_err(|_| Error::new(format!("invalid --delay {}", args.delay)))?;
+            let deadline = Instant::now()
+                .checked_add(delay_dur)
+                .ok_or_else(|| Error::new("--delay deadline overflow"))?;
             let mut announced: i64 = -1;
             while Instant::now() < deadline {
                 if is_stopped() {
+                    if let Some(g) = gripper {
+                        if arm.last[g].is_finite() {
+                            arm.start[g] = arm.last[g];
+                        }
+                    }
+                    arm.hold_gripper_on_shutdown = true;
+                    arm.disable_on_shutdown = true;
                     println!("Interrupted - ramping home before disabling.");
                     return Ok(130);
                 }
@@ -3953,6 +4455,13 @@ fn play_with_stop<T: Transport>(
         if let Some(target_ms) = args.start_at_ms {
             while unix_now_ms() < target_ms {
                 if is_stopped() {
+                    if let Some(g) = gripper {
+                        if arm.last[g].is_finite() {
+                            arm.start[g] = arm.last[g];
+                        }
+                    }
+                    arm.hold_gripper_on_shutdown = true;
+                    arm.disable_on_shutdown = true;
                     println!("Interrupted - ramping home before disabling.");
                     return Ok(130);
                 }
@@ -3977,7 +4486,7 @@ fn play_with_stop<T: Transport>(
         notes.started_at_ms = Some(unix_now_ms());
         let t0 = Instant::now();
         let total = trajectory.last_t / speed;
-        let mut next_follow_check = 0.5_f64;
+        let mut follow_err_ticks = vec![0u32; arm.ids.len()];
         let mut abort_reason: Option<String> = None;
         let mut grasp_missed = false;
         let mut stamps: Vec<Instant> = Vec::with_capacity(trajectory.raw.waypoints.len());
@@ -3997,7 +4506,6 @@ fn play_with_stop<T: Transport>(
         } else {
             None
         };
-        let gripper = arm.ids.iter().position(|id| *id == GRIPPER_ID);
         if let Some(open) = trajectory
             .raw
             .gripper
@@ -4092,15 +4600,18 @@ fn play_with_stop<T: Transport>(
             }
 
             // Coalesce overdue interior motion ticks so a late tick never
-            // blasts back-to-back CAN frames into the MCP2515 TX buffer.
+            // blasts back-to-back CAN frames into the MCP2515 TX buffer,
+            // while capping the cumulative jump to MAX_COALESCE_STEP_RAD.
             // Never coalesce ticks inside an active motor-7 grasp check window.
             let now_s = t0.elapsed().as_secs_f64();
+            let ref_q = arm.last.clone();
             while can_coalesce_waypoint(waypoints, index, gripper, &sample_at)
                 && !grasp_specs.get(grasp_next_idx).map_or(false, |gc| {
                     let wt = waypoints[index].t;
                     wt >= gc.t_start - 0.05 && wt <= gc.t_end + 0.05
                 })
                 && now_s > waypoints[index + 1].t / speed
+                && coalesce_step_within_cap(&ref_q, &waypoints[index + 1].q)
             {
                 index += 1;
                 coalesced_ticks += 1;
@@ -4115,6 +4626,10 @@ fn play_with_stop<T: Transport>(
             // Keep the latest measured pose and RX freshness metadata without
             // ever blocking the tick.
             if arm.telemetry_active {
+                if let Some(fault) = arm.bus.reader_fault() {
+                    arm.hardware_fault = true;
+                    bail!("{fault}");
+                }
                 if let Some(snap) = arm.bus.latest_telemetry() {
                     for joint in 0..arm.ids.len() {
                         if let Some(state) = snap.states[joint] {
@@ -4142,7 +4657,13 @@ fn play_with_stop<T: Transport>(
                     }
                 }
             } else {
-                let states = arm.bus.poll_available(&arm.ids, &arm.models)?;
+                let states = match arm.bus.poll_available(&arm.ids, &arm.models) {
+                    Ok(states) => states,
+                    Err(error) => {
+                        arm.hardware_fault = true;
+                        return Err(error);
+                    }
+                };
                 let now_rx = Instant::now();
                 for (joint, state) in states.iter().enumerate() {
                     if let Some(state) = state {
@@ -4162,6 +4683,7 @@ fn play_with_stop<T: Transport>(
                     for joint in 0..arm.ids.len() {
                         let age_s = rx_at[joint].elapsed().as_secs_f64();
                         if age_s > limit_s {
+                            arm.hardware_fault = true;
                             abort_reason = Some(format!(
                                 "motor {} feedback stale for {:.3} s (rx_seq={}, limit {:.3} s)",
                                 arm.ids[joint], age_s, rx_seq[joint], limit_s
@@ -4478,7 +5000,6 @@ fn play_with_stop<T: Transport>(
             }
 
             let sample = args.track && sample_at.contains(&index);
-            let check_due = args.max_follow_error > 0.0 && elapsed >= next_follow_check;
             let torques = waypoint.tau.as_deref();
             let velocities = velocities_buf.as_deref().or(waypoint.v.as_deref());
             arm.command(&targets, torques, velocities, false)?;
@@ -4614,11 +5135,13 @@ fn play_with_stop<T: Transport>(
                 }
             }
 
-            if check_due {
-                next_follow_check = elapsed + 1.0;
+            if args.max_follow_error > 0.0 {
                 for joint in 0..arm.ids.len() {
+                    if arm.ids[joint] == GRIPPER_ID {
+                        continue;
+                    }
                     let gap = (targets[joint] - held[joint]).abs();
-                    // The worst gap seen at any check, abort or not: the log's
+                    // The worst arm gap seen across ticks, abort or not: the log's
                     // follow_error_max is a measurement, not just a fault flag.
                     if notes
                         .follow_error_max
@@ -4631,11 +5154,22 @@ fn play_with_stop<T: Transport>(
                         });
                     }
                     if gap > args.max_follow_error {
-                        abort_reason = Some(format!(
-                            "motor {} is not following: commanded {:+.3}, measured {:+.3} ({:.2} rad behind)",
-                            arm.ids[joint], targets[joint], held[joint], gap
-                        ));
-                        break;
+                        follow_err_ticks[joint] = follow_err_ticks[joint].saturating_add(1);
+                        if follow_err_ticks[joint] >= PLAY_FOLLOW_ERR_DEBOUNCE_TICKS {
+                            abort_reason = Some(format!(
+                                "motor {} is not following: commanded {:+.3}, measured {:+.3} \
+                                 ({:.2} rad behind for {} consecutive ticks, limit {:.2} rad)",
+                                arm.ids[joint],
+                                targets[joint],
+                                held[joint],
+                                gap,
+                                follow_err_ticks[joint],
+                                args.max_follow_error
+                            ));
+                            break;
+                        }
+                    } else {
+                        follow_err_ticks[joint] = 0;
                     }
                 }
             }
@@ -4655,7 +5189,13 @@ fn play_with_stop<T: Transport>(
             }
 
             index += 1;
-            sleep_until(t0 + Duration::from_secs_f64(elapsed));
+            if let Ok(wait_dur) = Duration::try_from_secs_f64(elapsed) {
+                if let Some(deadline) = t0.checked_add(wait_dur) {
+                    sleep_until_interruptible(deadline, || {
+                        is_stopped() || wd_tripped.load(Ordering::SeqCst)
+                    });
+                }
+            }
         }
 
         drop(_wd_guard);
@@ -4675,19 +5215,26 @@ fn play_with_stop<T: Transport>(
             // Still holding a grasped object when playback ended or interrupted:
             // keep the latched opening through the return ramp instead of crushing it.
             arm.start[gripper] = latched_q;
+            arm.last[gripper] = latched_q;
             arm.hold_gripper_on_shutdown = true;
         }
 
         if is_stopped() {
-            // Preserve the current jaw opening if wider than the parked closed
-            // stop so an abort return ramp never crushes a held object tighter
-            // before torque drops at park.
+            // Preserve the current jaw opening without ever reverting to
+            // `arm.start[g]` (which may be full-open 4.90 rad); only relax
+            // `arm.last[g]` upward to the measured angle if the jaws were pressing.
             if let Some(gripper) = gripper {
-                if held[gripper] > arm.start[gripper] + 0.05 {
-                    arm.start[gripper] = held[gripper];
+                if latched_gripper.is_none() && held[gripper].is_finite() {
+                    if held[gripper] > arm.last[gripper] + 0.05 {
+                        arm.last[gripper] = held[gripper];
+                    }
+                    if arm.last[gripper].is_finite() {
+                        arm.start[gripper] = arm.last[gripper];
+                    }
                 }
                 arm.hold_gripper_on_shutdown = true;
             }
+            arm.disable_on_shutdown = true;
             if commands_sent > 0 {
                 notes.abort = Some(LogAbort {
                     t: last_elapsed,
@@ -4700,8 +5247,19 @@ fn play_with_stop<T: Transport>(
 
         let exit_code = if let Some(reason) = &abort_reason {
             if !grasp_missed {
+                if let Some(gripper) = gripper {
+                    if latched_gripper.is_none() && held[gripper].is_finite() {
+                        if held[gripper] > arm.last[gripper] + 0.05 {
+                            arm.last[gripper] = held[gripper];
+                        }
+                        if arm.last[gripper].is_finite() {
+                            arm.start[gripper] = arm.last[gripper];
+                        }
+                    }
+                }
                 arm.hold_gripper_on_shutdown = true;
             }
+            arm.disable_on_shutdown = true;
             println!("  ABORTED at t={last_elapsed:.2}s: {reason}");
             notes.abort = Some(LogAbort {
                 t: last_elapsed,
@@ -4767,6 +5325,8 @@ fn play_with_stop<T: Transport>(
     // timestamp and reason is exactly the evidence gap that makes a fault
     // undiagnosable after the temp log is gone.
     if let Err(error) = &result {
+        arm.disable_on_shutdown = true;
+        arm.hold_gripper_on_shutdown = true;
         if notes.abort.is_none() {
             notes.abort = Some(LogAbort {
                 t: last_elapsed,
@@ -4856,7 +5416,13 @@ fn dump_joints(channel: &str, ids_spec: &str) -> Result<i32> {
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 /// The board has half a gigabyte; a handler thread costs a stack, so cap them.
+/// Reserve dedicated slots for POST /stop and POST /teleop/stop so connection
+/// exhaustion on normal endpoints can never block an emergency stop.
 const MAX_CONNECTIONS: usize = 32;
+const RESERVED_STOP_CONNECTIONS: usize = 4;
+const MAX_NORMAL_CONNECTIONS: usize = MAX_CONNECTIONS - RESERVED_STOP_CONNECTIONS;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 static LIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 
 struct ConnectionGuard;
@@ -4865,6 +5431,15 @@ impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         LIVE_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+#[derive(Debug)]
+struct RequestHead {
+    method: String,
+    path: String,
+    query: BTreeMap<String, String>,
+    token: Option<String>,
+    content_length: usize,
 }
 
 #[derive(Debug)]
@@ -4897,11 +5472,25 @@ fn effective_teleop_step(max_step_rad: f64, hz: u64) -> f64 {
         .min(vel_step)
 }
 
+/// Per-joint feedforward torque ceiling for teleop: capped by both 50% of the
+/// URDF effort limit and the motor model's MIT torque ceiling, and additionally
+/// by `gripper_max_torque` on motor 7.
+fn teleop_tau_ff_limit(id: u8, model: Model, gripper_max_torque: f64) -> f64 {
+    let mut lim = (urdf_effort_limit(id) * TELEOP_TAU_FF_FRACTION).min(model.torque);
+    if id == GRIPPER_ID && gripper_max_torque > 0.0 && gripper_max_torque.is_finite() {
+        lim = lim.min(gripper_max_torque);
+    }
+    lim.max(0.0)
+}
+
 #[derive(Debug, Clone)]
 struct TeleopSlot {
     active: bool,
     stop_requested: bool,
     ids: Vec<u8>,
+    models: Vec<Model>,
+    gripper_max_torque: f64,
+    feedback_timeout_s: f64,
     hz: u64,
     watchdog_ms: u64,
     max_step_rad: f64,
@@ -4922,6 +5511,9 @@ impl Default for TeleopSlot {
             active: false,
             stop_requested: false,
             ids: Vec::new(),
+            models: Vec::new(),
+            gripper_max_torque: DEFAULT_GRIPPER_MAX_TORQUE_NM,
+            feedback_timeout_s: DEFAULT_FEEDBACK_TIMEOUT_S,
             hz: DEFAULT_TELEOP_HZ,
             watchdog_ms: DEFAULT_TELEOP_WATCHDOG_MS,
             max_step_rad: DEFAULT_TELEOP_MAX_STEP_RAD,
@@ -4992,64 +5584,134 @@ fn run_teleop_loop<T: Transport>(
     tx_pace_us: u64,
     slot: &Arc<Mutex<TeleopSlot>>,
     wake: &Arc<Condvar>,
+    cancel: &AtomicBool,
+    lifecycle: Option<(&Arc<Mutex<ControlLifecycle>>, &Arc<Condvar>, u64)>,
     ready_tx: Option<mpsc::SyncSender<Result<Vec<f64>>>>,
 ) -> Result<()> {
-    let (hz, watchdog_ms, max_step_rad) = {
+    let (hz, watchdog_ms, max_step_rad, gripper_max_torque, feedback_timeout_s) = {
         let s = slot.lock().unwrap_or_else(|e| e.into_inner());
         let hz = s.hz.clamp(10, 100);
         (
             hz,
             s.watchdog_ms.clamp(100, MAX_TELEOP_WATCHDOG_MS),
             effective_teleop_step(s.max_step_rad, hz),
+            s.gripper_max_torque,
+            s.feedback_timeout_s,
         )
     };
+    let tau_limits: Vec<f64> = ids
+        .iter()
+        .zip(models.iter())
+        .map(|(&id, &m)| teleop_tau_ff_limit(id, m, gripper_max_torque))
+        .collect();
 
-    let mut arm = Arm::new(bus, ids.clone(), models, kp, kd, hz as u32)
+    let mut arm = Arm::new(bus, ids.clone(), models.clone(), kp, kd, hz as u32)
         .with_runtime_safety(can_watchdog_ms, tx_pace_us);
-    if let Err(err) = arm.bring_up() {
+    if let Err(err) = arm.bring_up_cancellable(cancel) {
+        let disable_failed = err.0.contains("torque disable failed");
+        let cancelled = (cancel.load(Ordering::SeqCst) || interrupted()) && !arm.is_enabled();
         if let Some(tx) = ready_tx {
-            let _ = tx.send(Err(Error::new(err.0.clone())));
+            let _ = tx.try_send(Err(Error::new(err.0.clone())));
+        }
+        if cancelled && !disable_failed {
+            return Ok(());
         }
         return Err(err);
     }
     if let Err(err) = arm.start_telemetry() {
-        let _ = arm.disable_owned();
+        let final_err = match arm.disable_owned() {
+            Ok(()) => err,
+            Err(disable_err) => Error::new(format!(
+                "{}; torque disable failed: {disable_err}",
+                err.0
+            )),
+        };
         if let Some(tx) = ready_tx {
-            let _ = tx.send(Err(Error::new(err.0.clone())));
+            let _ = tx.try_send(Err(Error::new(final_err.0.clone())));
         }
-        return Err(err);
+        return Err(final_err);
     }
 
     let q_seed = arm.start.clone();
-    {
+    let aborted_at_startup = if let Some((lc_mtx, lc_cv, gen)) = lifecycle {
+        let mut lc = lc_mtx.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if s.stop_requested {
-            drop(s);
-            arm.stop_telemetry();
-            let _ = arm.disable_owned();
-            if let Some(tx) = ready_tx {
-                let _ = tx.send(Err(Error::new("teleop aborted during startup")));
-            }
-            return Ok(());
+        if lc.stop_requested
+            || lc.shutting_down
+            || lc.generation != gen
+            || s.stop_requested
+            || cancel.load(Ordering::SeqCst)
+            || interrupted()
+        {
+            s.active = false;
+            true
+        } else {
+            s.ids = ids.clone();
+            s.models = models.clone();
+            s.q_cmd = q_seed.clone();
+            s.q_target = q_seed.clone();
+            s.q_meas = q_seed.clone();
+            s.tau_ff = vec![0.0; ids.len()];
+            s.tau_ff_target = vec![0.0; ids.len()];
+            s.last_seq = -1;
+            s.last_rx = Instant::now();
+            s.watchdog_tripped = false;
+            s.fault = None;
+            s.active = true;
+            lc.phase = ControlPhase::Active;
+            lc_cv.notify_all();
+            false
         }
-        s.ids = ids.clone();
-        s.q_cmd = q_seed.clone();
-        s.q_target = q_seed.clone();
-        s.q_meas = q_seed.clone();
-        s.tau_ff = vec![0.0; ids.len()];
-        s.tau_ff_target = vec![0.0; ids.len()];
-        s.last_seq = -1;
-        s.last_rx = Instant::now();
-        s.watchdog_tripped = false;
-        s.fault = None;
-        s.active = true;
+    } else {
+        let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if s.stop_requested || cancel.load(Ordering::SeqCst) || interrupted() {
+            s.active = false;
+            true
+        } else {
+            s.ids = ids.clone();
+            s.models = models.clone();
+            s.q_cmd = q_seed.clone();
+            s.q_target = q_seed.clone();
+            s.q_meas = q_seed.clone();
+            s.tau_ff = vec![0.0; ids.len()];
+            s.tau_ff_target = vec![0.0; ids.len()];
+            s.last_seq = -1;
+            s.last_rx = Instant::now();
+            s.watchdog_tripped = false;
+            s.fault = None;
+            s.active = true;
+            false
+        }
+    };
+    if aborted_at_startup {
+        arm.stop_telemetry();
+        let disable_res = arm.disable_owned();
+        if let Some(tx) = ready_tx {
+            let _ = tx.try_send(Err(Error::new("teleop aborted during startup")));
+        }
+        if let Err(err) = disable_res {
+            let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+            s.fault = Some(format!("teleop startup abort disable failed: {}", err.0));
+            return Err(err);
+        }
+        return Ok(());
     }
     if let Some(tx) = ready_tx {
-        let _ = tx.send(Ok(q_seed.clone()));
+        let _ = tx.try_send(Ok(q_seed.clone()));
     }
 
-    let period = Duration::from_secs_f64(1.0 / hz as f64);
+    let period = Duration::try_from_secs_f64(1.0 / hz as f64)
+        .unwrap_or(Duration::from_millis(20));
     let idle_abort = Duration::from_millis(watchdog_ms) + Duration::from_secs(TELEOP_IDLE_ABORT_S);
+    let eff_fb_timeout_s = if feedback_timeout_s > 0.0 && feedback_timeout_s.is_finite() {
+        Some(feedback_timeout_s.max(3.0 * period.as_secs_f64()))
+    } else {
+        None
+    };
+    let loop_t0 = Instant::now();
+    let mut rx_seq = vec![0u64; ids.len()];
+    let mut rx_at = vec![loop_t0; ids.len()];
+    let mut commands_sent = 0usize;
     let mut prev_meas = q_seed;
     let mut pending_jump: Vec<Option<f64>> = vec![None; ids.len()];
     let mut follow_err_ticks: Vec<u32> = vec![0; ids.len()];
@@ -5059,7 +5721,7 @@ fn run_teleop_loop<T: Transport>(
         let tick_start = Instant::now();
         let (q_next, tau_ff) = {
             let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if !s.active || s.stop_requested {
+            if !s.active || s.stop_requested || cancel.load(Ordering::SeqCst) || interrupted() {
                 break;
             }
             let elapsed = s.last_rx.elapsed();
@@ -5073,11 +5735,23 @@ fn run_teleop_loop<T: Transport>(
             let desired = if expired { s.q_cmd.clone() } else { s.q_target.clone() };
             let next = clamp_teleop_vec(&s.q_cmd, &desired, max_step_rad);
             s.q_cmd = next.clone();
-            if !expired {
-                for i in 0..s.tau_ff.len().min(s.tau_ff_target.len()) {
-                    let delta = (s.tau_ff_target[i] - s.tau_ff[i])
+            let n = s.tau_ff.len().min(s.tau_ff_target.len()).min(tau_limits.len());
+            for i in 0..n {
+                let lim = tau_limits[i];
+                if !s.tau_ff[i].is_finite() {
+                    s.tau_ff[i] = 0.0;
+                }
+                if !expired {
+                    let raw_target = if s.tau_ff_target[i].is_finite() {
+                        s.tau_ff_target[i].clamp(-lim, lim)
+                    } else {
+                        0.0
+                    };
+                    let delta = (raw_target - s.tau_ff[i])
                         .clamp(-MAX_TELEOP_TAU_STEP_NM, MAX_TELEOP_TAU_STEP_NM);
-                    s.tau_ff[i] += delta;
+                    s.tau_ff[i] = (s.tau_ff[i] + delta).clamp(-lim, lim);
+                } else {
+                    s.tau_ff[i] = s.tau_ff[i].clamp(-lim, lim);
                 }
             }
             (next, s.tau_ff.clone())
@@ -5090,20 +5764,84 @@ fn run_teleop_loop<T: Transport>(
             had_fault = true;
             break;
         }
+        commands_sent += 1;
 
-        // Read feedback from the background reader thread when active (or
-        // strict poll_available otherwise) so fault frames abort immediately.
+        // Read feedback from the background reader thread when active (via
+        // latest_telemetry() so per-motor rx_seq/rx_at freshness is tracked)
+        // or strict poll_available otherwise, aborting immediately on faults.
         let fb_res = if arm.telemetry_active {
             if let Some(fault) = arm.bus.reader_fault() {
+                arm.hardware_fault = true;
                 Err(Error::new(fault))
+            } else if let Some(snap) = arm.bus.latest_telemetry() {
+                for joint in 0..arm.ids.len() {
+                    if snap.rx_seq[joint] > rx_seq[joint] {
+                        rx_seq[joint] = snap.rx_seq[joint];
+                        if let Some(at) = snap.rx_at[joint] {
+                            rx_at[joint] = at;
+                        }
+                    }
+                }
+                Ok(snap.states)
             } else {
-                Ok(arm.bus.latest_states().unwrap_or_else(|| vec![None; arm.ids.len()]))
+                let states = arm
+                    .bus
+                    .latest_states()
+                    .unwrap_or_else(|| vec![None; arm.ids.len()]);
+                let now_rx = Instant::now();
+                for (joint, st) in states.iter().enumerate() {
+                    if st.is_some() {
+                        rx_seq[joint] = rx_seq[joint].saturating_add(1);
+                        rx_at[joint] = now_rx;
+                    }
+                }
+                Ok(states)
             }
         } else {
-            arm.bus.poll_available(&arm.ids, &arm.models)
+            match arm.bus.poll_available(&arm.ids, &arm.models) {
+                Ok(states) => {
+                    let now_rx = Instant::now();
+                    for (joint, st) in states.iter().enumerate() {
+                        if st.is_some() {
+                            rx_seq[joint] = rx_seq[joint].saturating_add(1);
+                            rx_at[joint] = now_rx;
+                        }
+                    }
+                    Ok(states)
+                }
+                Err(err) => {
+                    arm.hardware_fault = true;
+                    Err(err)
+                }
+            }
         };
         match fb_res {
             Ok(states) => {
+                // Per-motor RX freshness enforcement: catch silent RX loss even
+                // while TX frames keep succeeding.
+                if let Some(limit_s) = eff_fb_timeout_s {
+                    if commands_sent > 0 {
+                        let mut stale_msg: Option<String> = None;
+                        for joint in 0..arm.ids.len() {
+                            let age_s = rx_at[joint].elapsed().as_secs_f64();
+                            if age_s > limit_s {
+                                stale_msg = Some(format!(
+                                    "motor {} feedback stale for {:.3} s (rx_seq={}, limit {:.3} s)",
+                                    arm.ids[joint], age_s, rx_seq[joint], limit_s
+                                ));
+                                break;
+                            }
+                        }
+                        if let Some(msg) = stale_msg {
+                            let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+                            s.fault = Some(msg);
+                            s.active = false;
+                            had_fault = true;
+                            break;
+                        }
+                    }
+                }
+
                 let mut q_meas = prev_meas.clone();
                 for (idx, st) in states.iter().enumerate() {
                     if let Some(st) = st {
@@ -5165,16 +5903,20 @@ fn run_teleop_loop<T: Transport>(
 
         if let Some(rem) = period.checked_sub(tick_start.elapsed()) {
             let s = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if s.active && !s.stop_requested {
+            if s.active
+                && !s.stop_requested
+                && !cancel.load(Ordering::SeqCst)
+                && !interrupted()
+            {
                 let _ = wake.wait_timeout(s, rem);
             }
         }
     }
 
-    if had_fault {
+    let shutdown_res = if had_fault || arm.hardware_fault {
         // Immediate torque cut on motor fault so a faulting actuator is never ramped.
         arm.stop_telemetry();
-        let _ = arm.disable_owned();
+        arm.disable_owned()
     } else {
         // Gentle return home holding the current gripper jaw angle (matching agent mode
         // so the heavy arm never drops under gravity and grasped objects aren't dropped).
@@ -5182,29 +5924,179 @@ fn run_teleop_loop<T: Transport>(
             arm.start[g] = arm.last[g];
         }
         arm.hold_gripper_on_shutdown = true;
-        let _ = arm.shut_down(false, false);
+        arm.disable_on_shutdown = true;
+        let res = arm.shut_down(false, false);
         arm.stop_telemetry();
-    }
+        res
+    };
+    drop(arm);
+
     let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
     s.active = false;
+    if let Err(err) = shutdown_res {
+        let msg = format!("teleop shutdown/disable failed: {}", err.0);
+        s.fault = Some(match s.fault.take() {
+            Some(prev) => format!("{prev}; {msg}"),
+            None => msg.clone(),
+        });
+        return Err(Error::new(msg));
+    }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlPhase {
+    Idle,
+    Starting,
+    Active,
+    Stopping,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlKind {
+    Play,
+    Teleop,
+    Pose,
+}
+
+struct ControlLifecycle {
+    phase: ControlPhase,
+    kind: Option<ControlKind>,
+    generation: u64,
+    stop_requested: bool,
+    shutting_down: bool,
+    sigterm_sent: bool,
+    child_pid: i32,
+    // A pidfd pins the child's identity, so /stop can signal it without the
+    // PID-reuse race a bare kill(pid) has between exit and reaping. -1 when
+    // unavailable (non-Linux or old kernel); stop() then falls back to kill.
+    child_pidfd: i32,
+    teleop_cancel: Option<Arc<AtomicBool>>,
+    teleop_thread: Option<(u64, thread::JoinHandle<()>)>,
+    finished_errors: BTreeMap<u64, String>,
+}
+
+impl ControlLifecycle {
+    fn store_teleop_thread_for(
+        &mut self,
+        gen: u64,
+        handle: thread::JoinHandle<()>,
+    ) -> Option<thread::JoinHandle<()>> {
+        if self.generation == gen {
+            self.teleop_thread = Some((gen, handle));
+            None
+        } else {
+            Some(handle)
+        }
+    }
+
+    fn take_teleop_thread_for(&mut self, target_gen: u64) -> Option<thread::JoinHandle<()>> {
+        if self.teleop_thread.as_ref().map(|(g, _)| *g) == Some(target_gen) {
+            self.teleop_thread.take().map(|(_, h)| h)
+        } else {
+            None
+        }
+    }
+
+    fn record_stop_error(&mut self, gen: u64, err: String) {
+        self.finished_errors.insert(gen, err);
+        while self.finished_errors.len() > 64 {
+            if let Some(&oldest) = self.finished_errors.keys().next() {
+                self.finished_errors.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+impl Default for ControlLifecycle {
+    fn default() -> Self {
+        Self {
+            phase: ControlPhase::Idle,
+            kind: None,
+            generation: 0,
+            stop_requested: false,
+            shutting_down: false,
+            sigterm_sent: false,
+            child_pid: 0,
+            child_pidfd: -1,
+            teleop_cancel: None,
+            teleop_thread: None,
+            finished_errors: BTreeMap::new(),
+        }
+    }
+}
+
+/// RAII guard guaranteeing any claimed `ControlLifecycle` generation always
+/// returns to `ControlPhase::Idle` and notifies all `/stop` waiters, even on panic.
+struct LifecycleGuard {
+    lifecycle: Arc<Mutex<ControlLifecycle>>,
+    cv: Arc<Condvar>,
+    generation: u64,
+    finished: bool,
+}
+
+impl LifecycleGuard {
+    fn new(
+        lifecycle: Arc<Mutex<ControlLifecycle>>,
+        cv: Arc<Condvar>,
+        generation: u64,
+    ) -> Self {
+        Self {
+            lifecycle,
+            cv,
+            generation,
+            finished: false,
+        }
+    }
+
+    fn finish(mut self, stop_error: Option<String>) {
+        self.complete(stop_error);
+        self.finished = true;
+    }
+
+    fn complete(&mut self, stop_error: Option<String>) {
+        let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if lc.generation == self.generation {
+            #[cfg(target_os = "linux")]
+            {
+                if lc.child_pidfd >= 0 {
+                    unsafe {
+                        libc::close(lc.child_pidfd);
+                    }
+                    lc.child_pidfd = -1;
+                }
+            }
+            lc.child_pid = 0;
+            lc.teleop_cancel = None;
+            lc.phase = ControlPhase::Idle;
+            lc.kind = None;
+            lc.stop_requested = false;
+            lc.sigterm_sent = false;
+            if let Some(err) = stop_error {
+                lc.record_stop_error(self.generation, err);
+            }
+            self.cv.notify_all();
+        }
+    }
+}
+
+impl Drop for LifecycleGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.complete(Some("control worker panicked before clean shutdown".into()));
+        }
+    }
 }
 
 struct ServerState {
     args: ServeArgs,
     started: Instant,
-    playing: Arc<AtomicBool>,
-    stopping: AtomicBool,
-    child: AtomicI32,
-    // A pidfd pins the child's identity, so /stop can signal it without the
-    // PID-reuse race a bare kill(pid) has between exit and store(0). -1 when
-    // unavailable (non-Linux or old kernel); stop() then falls back to kill.
-    // pidfd_lock serializes using the fd against closing it after the wait.
-    child_pidfd: AtomicI32,
-    pidfd_lock: Mutex<()>,
+    lifecycle: Arc<Mutex<ControlLifecycle>>,
+    lifecycle_cv: Arc<Condvar>,
     teleop: Arc<Mutex<TeleopSlot>>,
     teleop_wake: Arc<Condvar>,
-    teleop_thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 fn is_loopback(listen: &str) -> bool {
@@ -5229,12 +6121,15 @@ fn serve(mut args: ServeArgs) -> Result<i32> {
         );
     }
 
+    install_signal_handlers()?;
+
     let listener = TcpListener::bind(&args.listen).map_err(|error| {
         Error::new(format!(
             "cannot bind {}: {error}\n(is another rebot-edge serve running?)",
             args.listen
         ))
     })?;
+    let _ = listener.set_nonblocking(true);
 
     println!("rebot-edge {} http", env!("CARGO_PKG_VERSION"));
     println!("  listen      : http://{}", args.listen);
@@ -5260,49 +6155,115 @@ fn serve(mut args: ServeArgs) -> Result<i32> {
     let state = Arc::new(ServerState {
         args,
         started: Instant::now(),
-        playing: Arc::new(AtomicBool::new(false)),
-        stopping: AtomicBool::new(false),
-        child: AtomicI32::new(0),
-        child_pidfd: AtomicI32::new(-1),
-        pidfd_lock: Mutex::new(()),
+        lifecycle: Arc::new(Mutex::new(ControlLifecycle::default())),
+        lifecycle_cv: Arc::new(Condvar::new()),
         teleop: Arc::new(Mutex::new(TeleopSlot::default())),
         teleop_wake: Arc::new(Condvar::new()),
-        teleop_thread: Mutex::new(None),
     });
 
-    for connection in listener.incoming() {
-        match connection {
-            Ok(stream) => {
-                if LIVE_CONNECTIONS.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+    let mut pfd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    while !interrupted() {
+        pfd.revents = 0;
+        let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            eprintln!("http: poll failed: {err}");
+            break;
+        }
+        if rc == 0 {
+            continue;
+        }
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                let _ = stream.set_nonblocking(false);
+                let prev = LIVE_CONNECTIONS.fetch_add(1, Ordering::SeqCst);
+                if prev >= MAX_CONNECTIONS {
                     LIVE_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
-                    eprintln!("http: connection limit reached, dropping a request");
+                    eprintln!("http: hard connection limit reached, dropping a request");
                     continue;
                 }
+                let stop_only = prev >= MAX_NORMAL_CONNECTIONS;
                 let state = Arc::clone(&state);
                 thread::spawn(move || {
                     let _guard = ConnectionGuard;
                     let mut stream = stream;
-                    if let Err(error) = handle_connection(&mut stream, &state) {
+                    if let Err(error) =
+                        handle_connection_with_mode(&mut stream, &state, stop_only, HEADER_READ_TIMEOUT)
+                    {
                         eprintln!("http: {error}");
                     }
                 });
             }
+            Err(err)
+                if err.kind() == io::ErrorKind::Interrupted
+                    || err.kind() == io::ErrorKind::WouldBlock =>
+            {
+                continue;
+            }
             Err(error) => eprintln!("http: accept failed: {error}"),
         }
+    }
+
+    println!("rebot-edge serve: signal received, shutting down active control...");
+    let (status, payload) = shutdown_server_state(&state);
+    if status != 200 {
+        eprintln!("rebot-edge serve: graceful shutdown failed ({status}): {payload}");
+        return Ok(EXIT_DISABLE_FAILED);
     }
     Ok(0)
 }
 
-fn handle_connection(stream: &mut TcpStream, state: &ServerState) -> Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+fn is_stop_route(method: &str, path: &str) -> bool {
+    method == "POST" && (path == "/stop" || path == "/teleop/stop")
+}
+
+fn handle_connection_with_mode(
+    stream: &mut TcpStream,
+    state: &ServerState,
+    stop_only: bool,
+    header_timeout: Duration,
+) -> Result<()> {
+    let _ = stream.set_read_timeout(Some(header_timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
     let mut reader = BufReader::new(stream.try_clone()?);
 
-    let request = match read_request(&mut reader, MAX_BODY_BYTES) {
-        Ok(request) => request,
+    let head = match read_request_head(&mut reader, MAX_BODY_BYTES) {
+        Ok(head) => head,
         Err(error) => {
             let status = if error.0.starts_with("body too large") {
                 413
+            } else if error.0.contains("timed out") || error.0.contains("would block") {
+                408
+            } else {
+                400
+            };
+            return write_json(stream, status, &serde_json::json!({
+                "ok": false,
+                "error": error.0,
+            }));
+        }
+    };
+
+    if stop_only && !is_stop_route(&head.method, &head.path) {
+        return write_json(stream, 503, &serde_json::json!({
+            "ok": false,
+            "error": "server busy: reserved connection slots are restricted to POST /stop and POST /teleop/stop",
+        }));
+    }
+
+    let _ = stream.set_read_timeout(Some(BODY_READ_TIMEOUT));
+    let request = match read_request_body(&mut reader, head) {
+        Ok(request) => request,
+        Err(error) => {
+            let status = if error.0.contains("timed out") || error.0.contains("would block") {
+                408
             } else {
                 400
             };
@@ -5326,6 +6287,7 @@ fn write_json(stream: &mut TcpStream, status: u16, payload: &serde_json::Value) 
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
         500 => "Internal Server Error",
@@ -5346,16 +6308,29 @@ fn write_json(stream: &mut TcpStream, status: u16, payload: &serde_json::Value) 
     Ok(())
 }
 
+fn map_http_read_error(error: io::Error) -> Error {
+    match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+            Error::new("request read timed out")
+        }
+        _ => Error::from(error),
+    }
+}
+
 fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<String> {
     let mut buf = Vec::new();
-    let n = reader.by_ref().take((max_bytes + 1) as u64).read_until(b'\n', &mut buf)?;
+    let n = reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .map_err(map_http_read_error)?;
     if n > max_bytes {
         bail!("headers too large");
     }
     String::from_utf8(buf).map_err(|_| Error::new("non-UTF-8 HTTP header"))
 }
 
-fn read_request<R: BufRead>(reader: &mut R, limit: usize) -> Result<Request> {
+fn read_request_head<R: BufRead>(reader: &mut R, limit: usize) -> Result<RequestHead> {
     let line = read_bounded_line(reader, MAX_HEADER_BYTES)?;
     if line.is_empty() {
         bail!("empty request");
@@ -5414,18 +6389,34 @@ fn read_request<R: BufRead>(reader: &mut R, limit: usize) -> Result<Request> {
     if content_length > limit {
         bail!("body too large: {content_length} bytes (limit {limit})");
     }
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body)?;
-    }
-
-    Ok(Request {
+    Ok(RequestHead {
         method,
         path,
         query,
         token,
+        content_length,
+    })
+}
+
+fn read_request_body<R: BufRead>(reader: &mut R, head: RequestHead) -> Result<Request> {
+    let mut body = vec![0u8; head.content_length];
+    if head.content_length > 0 {
+        reader.read_exact(&mut body).map_err(map_http_read_error)?;
+    }
+
+    Ok(Request {
+        method: head.method,
+        path: head.path,
+        query: head.query,
+        token: head.token,
         body,
     })
+}
+
+#[cfg(test)]
+fn read_request<R: BufRead>(reader: &mut R, limit: usize) -> Result<Request> {
+    let head = read_request_head(reader, limit)?;
+    read_request_body(reader, head)
 }
 
 fn parse_query(text: &str) -> BTreeMap<String, String> {
@@ -5520,45 +6511,55 @@ fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
 
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/pose") => {
-            {
-                let s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
-                if s.active {
-                    let q: Vec<f64> = s.q_meas.iter().map(|v| round6(*v)).collect();
-                    return (200, serde_json::json!({
-                        "ids": s.ids,
-                        "q": q,
-                        "timestamp": utc_timestamp(),
-                        "channel": state.args.channel,
-                        "note": "live teleop snapshot (cached feedback)",
+            let pose_guard = {
+                let mut lc = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                if lc.shutting_down || interrupted() {
+                    return (503, serde_json::json!({
+                        "ok": false,
+                        "error": "server is shutting down",
                     }));
                 }
-            }
-            if state
-                .playing
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-            {
-                return (409, serde_json::json!({
-                    "ok": false,
-                    "error": "arm bus is busy (playback or teleop transition in progress)",
-                }));
-            }
-            struct PlayingGuard<'a>(&'a AtomicBool);
-            impl Drop for PlayingGuard<'_> {
-                fn drop(&mut self) {
-                    self.0.store(false, Ordering::SeqCst);
+                {
+                    let s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
+                    if s.active {
+                        let q: Vec<f64> = s.q_meas.iter().map(|v| round6(*v)).collect();
+                        return (200, serde_json::json!({
+                            "ids": s.ids,
+                            "q": q,
+                            "timestamp": utc_timestamp(),
+                            "channel": state.args.channel,
+                            "note": "live teleop snapshot (cached feedback)",
+                        }));
+                    }
                 }
-            }
-            let _bus_guard = PlayingGuard(&state.playing);
+                if lc.phase != ControlPhase::Idle {
+                    return (409, serde_json::json!({
+                        "ok": false,
+                        "error": "arm bus is busy (playback or teleop transition in progress)",
+                    }));
+                }
+                lc.generation = lc.generation.saturating_add(1);
+                let my_gen = lc.generation;
+                lc.phase = ControlPhase::Active;
+                lc.kind = Some(ControlKind::Pose);
+                lc.stop_requested = false;
+                LifecycleGuard::new(
+                    Arc::clone(&state.lifecycle),
+                    Arc::clone(&state.lifecycle_cv),
+                    my_gen,
+                )
+            };
             let ids = request
                 .query
                 .get("ids")
                 .map(String::as_str)
                 .unwrap_or(&state.args.ids_spec);
-            match pose_payload(&state.args.channel, ids) {
+            let resp = match pose_payload(&state.args.channel, ids) {
                 Ok(payload) => (200, payload),
                 Err(error) => (503, serde_json::json!({ "ok": false, "error": error.0 })),
-            }
+            };
+            pose_guard.finish(None);
+            resp
         }
         ("POST", "/play") => handle_play(state, request),
         ("POST", "/stop") => stop(state),
@@ -5578,6 +6579,15 @@ fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
 }
 
 fn health(state: &ServerState) -> serde_json::Value {
+    let (playing, lc_teleop_active) = {
+        let lc = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            lc.phase != ControlPhase::Idle,
+            lc.kind == Some(ControlKind::Teleop) && lc.phase == ControlPhase::Active,
+        )
+    };
+    let teleop_active =
+        lc_teleop_active || state.teleop.lock().unwrap_or_else(|e| e.into_inner()).active;
     serde_json::json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
@@ -5586,12 +6596,53 @@ fn health(state: &ServerState) -> serde_json::Value {
         "allow_execute": state.args.allow_execute,
         "gripper_stall_s": state.args.gripper_stall,
         "gripper_max_torque_nm": state.args.gripper_max_torque,
-        "playing": state.playing.load(Ordering::SeqCst),
-        "teleop_active": state.teleop.lock().unwrap_or_else(|e| e.into_inner()).active,
+        "max_follow_error_rad": state.args.max_follow_error,
+        "playing": playing,
+        "teleop_active": teleop_active,
         "uptime_s": state.started.elapsed().as_secs(),
     })
 }
 
+fn send_sigterm_locked(lc: &ControlLifecycle) -> std::result::Result<bool, String> {
+    let pid = lc.child_pid;
+    if pid <= 0 {
+        return Ok(false);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let fd = lc.child_pidfd;
+        if fd >= 0 {
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    fd,
+                    libc::SIGTERM,
+                    std::ptr::null_mut::<libc::siginfo_t>(),
+                    0u32,
+                )
+            };
+            if rc == 0 {
+                return Ok(true);
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                // The pidfd pins identity: ESRCH means OUR child already exited,
+                // not that the pid was reused.
+                return Ok(false);
+            }
+            // Any other error falls through to the pid fallback below.
+        }
+    }
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(false);
+    }
+    Err(format!("cannot signal {pid}: {error}"))
+}
 
 fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
     if !state.args.allow_execute {
@@ -5618,7 +6669,11 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
         Ok(m) => m,
         Err(err) => return (500, serde_json::json!({ "ok": false, "error": err.0 })),
     };
-    let hz = parsed.get("hz").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_TELEOP_HZ).clamp(10, 100);
+    let hz = parsed
+        .get("hz")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_TELEOP_HZ)
+        .clamp(10, 100);
     let watchdog_ms = parsed
         .get("watchdog_ms")
         .and_then(|v| v.as_u64())
@@ -5634,6 +6689,15 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
         Ok(gains) => gains,
         Err(err) => return (500, serde_json::json!({ "ok": false, "error": err.0 })),
     };
+    {
+        let lc = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if lc.shutting_down || interrupted() {
+            return (503, serde_json::json!({
+                "ok": false,
+                "error": "server is shutting down",
+            }));
+        }
+    }
     if !can_is_up(&state.args.channel) {
         return (503, serde_json::json!({
             "ok": false,
@@ -5641,41 +6705,95 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
         }));
     }
 
-    if state.playing.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-        return (409, serde_json::json!({
-            "ok": false,
-            "error": "a trajectory or teleop session is already active; POST /stop first",
-        }));
-    }
-    if let Some(prev) = state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    let (my_gen, cancel, prev_thread) = {
+        let mut lc = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if lc.shutting_down || interrupted() {
+            return (503, serde_json::json!({
+                "ok": false,
+                "error": "server is shutting down",
+            }));
+        }
+        if lc.phase != ControlPhase::Idle {
+            return (409, serde_json::json!({
+                "ok": false,
+                "error": "a trajectory or teleop session is already active; POST /stop first",
+            }));
+        }
+        let prev = lc.teleop_thread.take().map(|(_, h)| h);
+        lc.generation = lc.generation.saturating_add(1);
+        let gen = lc.generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        lc.phase = ControlPhase::Starting;
+        lc.kind = Some(ControlKind::Teleop);
+        lc.stop_requested = false;
+        lc.sigterm_sent = false;
+        lc.teleop_cancel = Some(Arc::clone(&cancel));
+        {
+            // Lock order is strictly lifecycle -> teleop, preventing any
+            // startup-vs-stop wipeout of stop_requested.
+            let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
+            *s = TeleopSlot {
+                active: false,
+                stop_requested: false,
+                ids: ids.clone(),
+                models: models.clone(),
+                gripper_max_torque: state.args.gripper_max_torque,
+                feedback_timeout_s: state.args.feedback_timeout,
+                hz,
+                watchdog_ms,
+                max_step_rad,
+                q_target: vec![0.0; ids.len()],
+                q_cmd: vec![0.0; ids.len()],
+                q_meas: vec![0.0; ids.len()],
+                tau_ff: vec![0.0; ids.len()],
+                tau_ff_target: vec![0.0; ids.len()],
+                ..TeleopSlot::default()
+            };
+        }
+        (gen, cancel, prev)
+    };
+    if let Some(prev) = prev_thread {
         let _ = prev.join();
     }
+
+    // Check if /stop or server shutdown arrived while joining a previous finished handle.
     {
-        let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
-        *s = TeleopSlot {
-            active: false,
-            stop_requested: false,
-            ids: ids.clone(),
-            hz,
-            watchdog_ms,
-            max_step_rad,
-            q_target: vec![0.0; ids.len()],
-            q_cmd: vec![0.0; ids.len()],
-            q_meas: vec![0.0; ids.len()],
-            tau_ff: vec![0.0; ids.len()],
-            tau_ff_target: vec![0.0; ids.len()],
-            ..TeleopSlot::default()
-        };
+        let lc = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if lc.stop_requested
+            || lc.shutting_down
+            || cancel.load(Ordering::SeqCst)
+            || interrupted()
+        {
+            let shutting_down = lc.shutting_down || interrupted();
+            drop(lc);
+            let guard = LifecycleGuard::new(
+                Arc::clone(&state.lifecycle),
+                Arc::clone(&state.lifecycle_cv),
+                my_gen,
+            );
+            guard.finish(None);
+            return (503, serde_json::json!({
+                "ok": false,
+                "error": if shutting_down {
+                    "server is shutting down"
+                } else {
+                    "teleop start aborted by stop"
+                },
+            }));
+        }
     }
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Vec<f64>>>(1);
     let channel = state.args.channel.clone();
     let can_watchdog_ms = state.args.can_watchdog_ms;
     let tx_pace_us = state.args.tx_pace_us;
-    let playing = Arc::clone(&state.playing);
+    let lifecycle = Arc::clone(&state.lifecycle);
+    let lifecycle_cv = Arc::clone(&state.lifecycle_cv);
     let wake = Arc::clone(&state.teleop_wake);
     let slot = Arc::clone(&state.teleop);
+    let cancel_t = Arc::clone(&cancel);
     let handle = thread::spawn(move || {
+        let guard = LifecycleGuard::new(Arc::clone(&lifecycle), Arc::clone(&lifecycle_cv), my_gen);
         let res = CanBus::open(&channel).and_then(|bus| {
             run_teleop_loop(
                 bus,
@@ -5687,26 +6805,59 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
                 tx_pace_us,
                 &slot,
                 &wake,
+                &cancel_t,
+                Some((&lifecycle, &lifecycle_cv, my_gen)),
                 Some(ready_tx.clone()),
             )
         });
-        if let Err(err) = res {
-            let _ = ready_tx.send(Err(Error::new(err.0.clone())));
-            let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
-            s.fault = Some(err.0);
-            s.active = false;
-        }
-        playing.store(false, Ordering::SeqCst);
+        let stop_error = match res {
+            Ok(()) => None,
+            Err(err) => {
+                let _ = ready_tx.try_send(Err(Error::new(err.0.clone())));
+                let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+                if s.fault.is_none() {
+                    s.fault = Some(err.0.clone());
+                }
+                s.active = false;
+                Some(err.0)
+            }
+        };
+        guard.finish(stop_error);
     });
     // Register handle BEFORE waiting on bring-up so a concurrent POST /stop
-    // always joins the thread and never returns 200 while motors are still live.
-    *state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    // always tracks the thread and never returns 200 while motors are still live.
+    // Only store it if our generation is still current; otherwise join immediately.
+    let orphaned_handle = {
+        let mut lc = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        lc.store_teleop_thread_for(my_gen, handle)
+    };
+    if let Some(h) = orphaned_handle {
+        let _ = h.join();
+    }
 
-    match ready_rx.recv_timeout(Duration::from_secs(10)) {
+    let ready_res = ready_rx.recv_timeout(Duration::from_secs(10));
+    drop(ready_rx);
+    match ready_res {
         Ok(Ok(initial_q)) => {
-            let aborted = state.teleop.lock().unwrap_or_else(|e| e.into_inner()).stop_requested;
+            let aborted = {
+                let lc = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                lc.stop_requested
+                    || lc.shutting_down
+                    || lc.generation != my_gen
+                    || lc.phase != ControlPhase::Active
+            };
             if aborted {
-                if let Some(h) = state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let h = {
+                    let mut lc = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                    lc = state
+                        .lifecycle_cv
+                        .wait_while(lc, |lc| {
+                            lc.phase != ControlPhase::Idle && lc.generation == my_gen
+                        })
+                        .unwrap_or_else(|e| e.into_inner());
+                    lc.take_teleop_thread_for(my_gen)
+                };
+                if let Some(h) = h {
                     let _ = h.join();
                 }
                 return (503, serde_json::json!({
@@ -5724,7 +6875,17 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
             }))
         }
         Ok(Err(err)) => {
-            if let Some(h) = state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let h = {
+                let mut lc = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                lc = state
+                    .lifecycle_cv
+                    .wait_while(lc, |lc| {
+                        lc.phase != ControlPhase::Idle && lc.generation == my_gen
+                    })
+                    .unwrap_or_else(|e| e.into_inner());
+                lc.take_teleop_thread_for(my_gen)
+            };
+            if let Some(h) = h {
                 let _ = h.join();
             }
             (503, serde_json::json!({
@@ -5733,11 +6894,31 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
             }))
         }
         Err(_) => {
-            {
-                let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
-                s.active = false;
-                s.stop_requested = true;
-                state.teleop_wake.notify_all();
+            // Cancel bring-up and join the teleop thread BEFORE returning 503
+            // so no detached thread can finish enabling motors in the background.
+            let h = {
+                let mut lc = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                if lc.generation == my_gen && lc.phase != ControlPhase::Idle {
+                    lc.phase = ControlPhase::Stopping;
+                    lc.stop_requested = true;
+                    cancel.store(true, Ordering::SeqCst);
+                    {
+                        let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
+                        s.active = false;
+                        s.stop_requested = true;
+                        state.teleop_wake.notify_all();
+                    }
+                    lc = state
+                        .lifecycle_cv
+                        .wait_while(lc, |lc| {
+                            lc.phase != ControlPhase::Idle && lc.generation == my_gen
+                        })
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                lc.take_teleop_thread_for(my_gen)
+            };
+            if let Some(h) = h {
+                let _ = h.join();
             }
             (503, serde_json::json!({
                 "ok": false,
@@ -5745,6 +6926,27 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
             }))
         }
     }
+}
+
+fn resolve_slot_models(state: &ServerState, ids: &[u8], slot_models: &[Model]) -> Vec<Model> {
+    if slot_models.len() == ids.len() {
+        return slot_models.to_vec();
+    }
+    let filtered_spec: String = state
+        .args
+        .model_spec
+        .split(',')
+        .filter(|part| {
+            part.trim()
+                .split_once(':')
+                .and_then(|(k, _)| k.trim().parse::<u8>().ok())
+                .map_or(true, |id| ids.contains(&id))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let fallback = model_by_name("rs-00").expect("rs-00 model is built-in");
+    parse_model_spec(&filtered_spec, &state.args.model, ids)
+        .unwrap_or_else(|_| vec![fallback; ids.len()])
 }
 
 fn handle_teleop_setpoint(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
@@ -5831,9 +7033,17 @@ fn handle_teleop_setpoint(state: &ServerState, request: &Request) -> (u16, serde
                 "error": format!("expected {} tau_ff entries, got {}", s.q_cmd.len(), tau.len()),
             }));
         }
+        let models = resolve_slot_models(state, &s.ids, &s.models);
+        let fallback_model = model_by_name("rs-00").expect("rs-00 model is built-in");
+        let gripper_cap = if s.gripper_max_torque > 0.0 {
+            s.gripper_max_torque
+        } else {
+            state.args.gripper_max_torque
+        };
         for (i, &val) in tau.iter().enumerate() {
             let id = s.ids.get(i).copied().unwrap_or((i + 1) as u8);
-            let lim = urdf_effort_limit(id) * TELEOP_TAU_FF_FRACTION;
+            let model = models.get(i).copied().unwrap_or(fallback_model);
+            let lim = teleop_tau_ff_limit(id, model, gripper_cap);
             if val.abs() > lim + 1e-6 {
                 return (400, serde_json::json!({
                     "ok": false,
@@ -5919,6 +7129,47 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
         return (400, serde_json::json!({ "ok": false, "error": error.0 }));
     }
 
+    // Validate all client-supplied control parameters against server ceilings
+    // and motor model limits BEFORE claiming the bus or spawning a child.
+    let resolved_kp = match resolve_play_gain_spec(
+        &state.args.kp_spec,
+        request.query.get("kp").map(String::as_str),
+        50.0,
+        MAX_KP,
+        &trajectory.ids,
+        &models,
+        true,
+    ) {
+        Ok(spec) => spec,
+        Err(error) => return (400, serde_json::json!({ "ok": false, "error": error.0 })),
+    };
+    let resolved_kd = match resolve_play_gain_spec(
+        &state.args.kd_spec,
+        request.query.get("kd").map(String::as_str),
+        3.0,
+        MAX_KD,
+        &trajectory.ids,
+        &models,
+        false,
+    ) {
+        Ok(spec) => spec,
+        Err(error) => return (400, serde_json::json!({ "ok": false, "error": error.0 })),
+    };
+    let resolved_stall_mode = match resolve_play_gripper_stall_mode(
+        state.args.gripper_stall_mode,
+        request.query.get("gripper_stall_mode").map(String::as_str),
+    ) {
+        Ok(mode) => mode,
+        Err(error) => return (400, serde_json::json!({ "ok": false, "error": error.0 })),
+    };
+    let gripper_max_torque = match resolve_play_gripper_max_torque(
+        state.args.gripper_max_torque,
+        request.query.get("gripper_max_torque").map(String::as_str),
+    ) {
+        Ok(limit) => limit,
+        Err(error) => return (400, serde_json::json!({ "ok": false, "error": error.0 })),
+    };
+
     if let Some(raw_start) = request.query.get("start_at_ms") {
         if !raw_start.trim().is_empty() {
             if let Err((code, msg)) = validate_start_at_ms(raw_start) {
@@ -5927,32 +7178,67 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
         }
     }
 
-    if state
-        .playing
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return (409, serde_json::json!({
-            "ok": false,
-            "error": "a trajectory is already playing; POST /stop first",
-        }));
-    }
-    if let Some(prev) = state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    let (my_gen, prev_thread) = {
+        let mut lc = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if lc.shutting_down || interrupted() {
+            return (503, serde_json::json!({
+                "ok": false,
+                "error": "server is shutting down",
+            }));
+        }
+        if lc.phase != ControlPhase::Idle {
+            return (409, serde_json::json!({
+                "ok": false,
+                "error": "a trajectory or teleop session is already active; POST /stop first",
+            }));
+        }
+        let prev = lc.teleop_thread.take().map(|(_, h)| h);
+        lc.generation = lc.generation.saturating_add(1);
+        let gen = lc.generation;
+        lc.phase = ControlPhase::Starting;
+        lc.kind = Some(ControlKind::Play);
+        lc.stop_requested = false;
+        lc.sigterm_sent = false;
+        lc.child_pid = 0;
+        lc.child_pidfd = -1;
+        (gen, prev)
+    };
+    let guard = LifecycleGuard::new(
+        Arc::clone(&state.lifecycle),
+        Arc::clone(&state.lifecycle_cv),
+        my_gen,
+    );
+    if let Some(prev) = prev_thread {
         let _ = prev.join();
     }
-    state.stopping.store(false, Ordering::SeqCst);
 
-    let result = run_child(state, text, dry, request);
-    state.playing.store(false, Ordering::SeqCst);
-    result
+    let (resp, stop_error) = run_child(
+        state,
+        my_gen,
+        text,
+        dry,
+        request,
+        &resolved_kp,
+        &resolved_kd,
+        resolved_stall_mode,
+        gripper_max_torque,
+    );
+    guard.finish(stop_error);
+    resp
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_child(
     state: &ServerState,
+    generation: u64,
     text: &str,
     dry: bool,
     request: &Request,
-) -> (u16, serde_json::Value) {
+    resolved_kp: &str,
+    resolved_kd: &str,
+    resolved_stall_mode: GripperStallMode,
+    gripper_max_torque: f64,
+) -> ((u16, serde_json::Value), Option<String>) {
     let path = std::env::temp_dir().join(format!(
         "rebot-play-{}-{}.json",
         std::process::id(),
@@ -5962,7 +7248,10 @@ fn run_child(
             .unwrap_or(0)
     ));
     if let Err(error) = fs::write(&path, text) {
-        return (500, serde_json::json!({ "ok": false, "error": format!("cannot write {}: {error}", path.display()) }));
+        return (
+            (500, serde_json::json!({ "ok": false, "error": format!("cannot write {}: {error}", path.display()) })),
+            None,
+        );
     }
 
     // The structured log becomes the response's `telemetry` (§5.1). The child
@@ -5981,18 +7270,10 @@ fn run_child(
         Ok(executable) => executable,
         Err(error) => {
             let _ = fs::remove_file(&path);
-            return (500, serde_json::json!({ "ok": false, "error": format!("cannot find my own binary: {error}") }));
-        }
-    };
-
-    let gripper_max_torque = match resolve_play_gripper_max_torque(
-        state.args.gripper_max_torque,
-        request.query.get("gripper_max_torque").map(String::as_str),
-    ) {
-        Ok(limit) => limit,
-        Err(error) => {
-            let _ = fs::remove_file(&path);
-            return (400, serde_json::json!({ "ok": false, "error": error.to_string() }));
+            return (
+                (500, serde_json::json!({ "ok": false, "error": format!("cannot find my own binary: {error}") })),
+                None,
+            );
         }
     };
 
@@ -6002,27 +7283,19 @@ fn run_child(
     command.arg(format!("--channel={}", state.args.channel));
     command.arg(format!("--model={}", state.args.model));
     command.arg(format!("--model-spec={}", state.args.model_spec));
-    command.arg(format!(
-        "--kp={}",
-        request.query.get("kp").unwrap_or(&state.args.kp_spec)
-    ));
-    command.arg(format!(
-        "--kd={}",
-        request.query.get("kd").unwrap_or(&state.args.kd_spec)
-    ));
+    command.arg(format!("--kp={resolved_kp}"));
+    command.arg(format!("--kd={resolved_kd}"));
     command.arg(format!("--ramp={}", state.args.ramp));
+    if state.args.max_follow_error > 0.0 {
+        command.arg(format!("--max-follow-error={}", state.args.max_follow_error));
+    }
     command.arg(format!("--can-watchdog-ms={}", state.args.can_watchdog_ms));
     command.arg(format!("--watchdog-ms={}", state.args.watchdog_ms));
     command.arg(format!("--feedback-timeout={}", state.args.feedback_timeout));
     command.arg(format!("--tx-pace-us={}", state.args.tx_pace_us));
     if state.args.gripper_stall > 0.0 {
         command.arg(format!("--gripper-stall={}", state.args.gripper_stall));
-        let mode = request
-            .query
-            .get("gripper_stall_mode")
-            .map(String::as_str)
-            .unwrap_or(state.args.gripper_stall_mode.as_str());
-        command.arg(format!("--gripper-stall-mode={mode}"));
+        command.arg(format!("--gripper-stall-mode={}", resolved_stall_mode.as_str()));
     }
     if gripper_max_torque > 0.0 {
         command.arg(format!("--gripper-max-torque={gripper_max_torque:.4}"));
@@ -6052,40 +7325,85 @@ fn run_child(
     }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
+    // Abort cleanly before spawning if server shutdown or /stop arrived during Starting.
+    {
+        let lc = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if lc.shutting_down || interrupted() {
+            let _ = fs::remove_file(&path);
+            return (
+                (503, serde_json::json!({
+                    "ok": false,
+                    "error": "server is shutting down; player not spawned",
+                })),
+                None,
+            );
+        }
+        if lc.stop_requested || lc.generation != generation {
+            let _ = fs::remove_file(&path);
+            return (
+                (200, serde_json::json!({
+                    "ok": true,
+                    "executed": false,
+                    "stopped": true,
+                    "output": "",
+                    "note": "stopped before player spawned",
+                })),
+                None,
+            );
+        }
+    }
+
     let child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             let _ = fs::remove_file(&path);
-            return (500, serde_json::json!({ "ok": false, "error": format!("cannot start the player: {error}") }));
+            return (
+                (500, serde_json::json!({ "ok": false, "error": format!("cannot start the player: {error}") })),
+                None,
+            );
         }
     };
-    // Open the pidfd before publishing the pid, under the same lock stop()
-    // takes, so a published child always has its pidfd set (or -1 if the
-    // kernel lacks pidfd). pidfd_send_signal then cannot hit a reused PID.
+    // Open the pidfd before publishing the pid under the lifecycle lock, so a
+    // published child always has its pidfd set (or -1 if the kernel lacks pidfd).
     #[cfg(target_os = "linux")]
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as i32, 0u32) } as i32;
     {
-        let _guard = state.pidfd_lock.lock().unwrap();
+        let mut lc = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(target_os = "linux")]
-        state.child_pidfd.store(pidfd, Ordering::SeqCst);
-        state.child.store(child.id() as i32, Ordering::SeqCst);
+        {
+            lc.child_pidfd = pidfd;
+        }
+        lc.child_pid = child.id() as i32;
+        if lc.stop_requested || lc.shutting_down || interrupted() {
+            lc.phase = ControlPhase::Stopping;
+            lc.stop_requested = true;
+            if !lc.sigterm_sent {
+                let _ = send_sigterm_locked(&lc);
+                lc.sigterm_sent = true;
+            }
+        } else {
+            lc.phase = ControlPhase::Active;
+        }
+        state.lifecycle_cv.notify_all();
     }
 
     let output = child.wait_with_output();
-    {
-        // Close the pidfd and clear the pid atomically wrt stop(): under this
-        // lock, pidfd == -1 implies child == 0, so stop() never falls back to
-        // kill() on a stale pid once the child has been reaped.
-        let _guard = state.pidfd_lock.lock().unwrap();
+    let was_stopped = {
+        // Close the pidfd and clear the pid under the lifecycle lock so stop()
+        // never signals a stale pid after reaping.
+        let mut lc = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(target_os = "linux")]
         {
-            let fd = state.child_pidfd.swap(-1, Ordering::SeqCst);
-            if fd >= 0 {
-                unsafe { libc::close(fd); }
+            if lc.child_pidfd >= 0 {
+                unsafe {
+                    libc::close(lc.child_pidfd);
+                }
+                lc.child_pidfd = -1;
             }
         }
-        state.child.store(0, Ordering::SeqCst);
-    }
+        lc.child_pid = 0;
+        lc.stop_requested
+    };
     let _ = fs::remove_file(&path);
     // Read the log even when the player aborted: the abort/stall fields are
     // exactly what the caller needs then. A missing or torn log costs the
@@ -6098,21 +7416,48 @@ fn run_child(
     let output = match output {
         Ok(output) => output,
         Err(error) => {
-            return (500, serde_json::json!({ "ok": false, "error": format!("the player did not finish: {error}") }))
+            let msg = format!("the player did not finish: {error}");
+            return (
+                (500, serde_json::json!({ "ok": false, "error": msg })),
+                Some(msg),
+            );
         }
     };
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
-    let (status, mut payload) = if state.stopping.load(Ordering::SeqCst) {
-        state.stopping.store(false, Ordering::SeqCst);
-        (200, serde_json::json!({
-            "ok": true,
-            "executed": false,
-            "stopped": true,
-            "output": stdout,
-            "note": "SIGTERM sent: the player ramps home and drops torque",
-        }))
+    let stop_error = if dry {
+        None
+    } else {
+        match output.status.code() {
+            Some(EXIT_DISABLE_FAILED) => Some(if stderr.trim().is_empty() {
+                "player failed to disable motor torque".to_string()
+            } else {
+                format!("player failed to disable motor torque: {}", stderr.trim())
+            }),
+            None => Some("player terminated abnormally by signal; motor torque state unverified".to_string()),
+            _ => None,
+        }
+    };
+
+    let (status, mut payload) = if was_stopped {
+        if let Some(err) = &stop_error {
+            (500, serde_json::json!({
+                "ok": false,
+                "executed": false,
+                "stopped": true,
+                "error": err,
+                "output": stdout,
+            }))
+        } else {
+            (200, serde_json::json!({
+                "ok": true,
+                "executed": false,
+                "stopped": true,
+                "output": stdout,
+                "note": "SIGTERM sent: the player ramped home and dropped torque",
+            }))
+        }
     } else if output.status.code() == Some(EXIT_GRASP_MISSED) {
         let reason = telemetry
             .as_ref()
@@ -6152,7 +7497,7 @@ fn run_child(
     if let Some(telemetry) = telemetry {
         payload["telemetry"] = telemetry;
     }
-    (status, payload)
+    ((status, payload), stop_error)
 }
 
 /// Parse the child's `rebot-trajectory-log` and thin its samples for the wire.
@@ -6230,35 +7575,40 @@ fn same_arm_cmd(a: Option<&serde_json::Value>, b: Option<&serde_json::Value>) ->
 }
 
 fn stop(state: &ServerState) -> (u16, serde_json::Value) {
-    if !state.args.allow_execute {
+    stop_inner(state, true)
+}
+
+fn shutdown_server_state(state: &ServerState) -> (u16, serde_json::Value) {
+    stop_inner(state, false)
+}
+
+fn stop_inner(state: &ServerState, check_allow_execute: bool) -> (u16, serde_json::Value) {
+    if check_allow_execute && !state.args.allow_execute {
         return (403, serde_json::json!({
             "ok": false,
             "error": "execution is disabled: start the server with --allow-execute",
         }));
     }
-    // Hold the pidfd lock across the whole decision so the child cannot be
-    // reaped (pidfd closed, pid cleared) between reading the pid and signaling.
-    let was_teleop = {
-        let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
-        let active = s.active;
-        s.active = false;
-        s.stop_requested = true;
-        state.teleop_wake.notify_all();
-        active
-    };
-    let joined_teleop = {
-        let handle = state.teleop_thread.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(h) = handle {
+
+    let mut lc = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+    if lc.phase == ControlPhase::Idle {
+        let was_teleop = {
+            let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
+            let active = s.active;
+            s.active = false;
+            s.stop_requested = true;
+            state.teleop_wake.notify_all();
+            active
+        };
+        let leftover = lc.teleop_thread.take().map(|(_, h)| h);
+        drop(lc);
+        let joined = if let Some(h) = leftover {
             let _ = h.join();
             true
         } else {
             false
-        }
-    };
-    let _guard = state.pidfd_lock.lock().unwrap();
-    let pid = state.child.load(Ordering::SeqCst);
-    if pid <= 0 {
-        if was_teleop || joined_teleop {
+        };
+        if was_teleop || joined {
             return (200, serde_json::json!({
                 "ok": true,
                 "stopping": true,
@@ -6271,42 +7621,89 @@ fn stop(state: &ServerState) -> (u16, serde_json::Value) {
             "note": "nothing is playing",
         }));
     }
-    state.stopping.store(true, Ordering::SeqCst);
-    #[cfg(target_os = "linux")]
-    {
-        let fd = state.child_pidfd.load(Ordering::SeqCst);
-        if fd >= 0 {
-            let rc = unsafe {
-                libc::syscall(libc::SYS_pidfd_send_signal, fd, libc::SIGTERM,
-                              std::ptr::null_mut::<libc::siginfo_t>(), 0u32)
-            };
-            if rc == 0 {
-                return (200, serde_json::json!({ "ok": true, "stopping": true, "pid": pid }));
+
+    let target_gen = lc.generation;
+    let kind = lc.kind;
+    let pid = lc.child_pid;
+    lc.phase = ControlPhase::Stopping;
+    lc.stop_requested = true;
+
+    match kind {
+        Some(ControlKind::Teleop) => {
+            if let Some(cancel) = lc.teleop_cancel.as_ref() {
+                cancel.store(true, Ordering::SeqCst);
             }
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                // The pidfd pins identity: ESRCH means OUR child already exited,
-                // not that the pid was reused. There is nothing to signal.
-                state.stopping.store(false, Ordering::SeqCst);
-                return (200, serde_json::json!({
-                    "ok": true, "stopping": false, "note": "the player already exited",
-                }));
-            }
-            // Any other error falls through to the pid fallback below.
+            let mut s = state.teleop.lock().unwrap_or_else(|e| e.into_inner());
+            s.active = false;
+            s.stop_requested = true;
+            state.teleop_wake.notify_all();
         }
+        Some(ControlKind::Play) => {
+            if lc.child_pid > 0 && !lc.sigterm_sent {
+                match send_sigterm_locked(&lc) {
+                    Ok(_) => {
+                        lc.sigterm_sent = true;
+                    }
+                    Err(err) => {
+                        return (500, serde_json::json!({
+                            "ok": false,
+                            "error": err,
+                        }));
+                    }
+                }
+            }
+        }
+        Some(ControlKind::Pose) | None => {}
     }
-    // Fallback (non-Linux, or a kernel without pidfd): kill(pid) carries the
-    // legacy PID-reuse window; the pidfd path above is the race-free one.
-    let signal = unsafe { libc::kill(pid, libc::SIGTERM) };
-    if signal != 0 {
-        let error = io::Error::last_os_error();
-        state.stopping.store(false, Ordering::SeqCst);
+
+    // Block EVERY concurrent /stop caller until the stopped generation reaches
+    // ControlPhase::Idle (child reaped / teleop disabled and exited).
+    lc = state
+        .lifecycle_cv
+        .wait_while(lc, |lc| {
+            lc.phase != ControlPhase::Idle && lc.generation == target_gen
+        })
+        .unwrap_or_else(|e| e.into_inner());
+
+    let stop_error = lc.finished_errors.remove(&target_gen);
+    let thread_to_join = lc.take_teleop_thread_for(target_gen);
+    drop(lc);
+
+    if let Some(h) = thread_to_join {
+        let _ = h.join();
+    }
+
+    if let Some(err) = stop_error {
         return (500, serde_json::json!({
             "ok": false,
-            "error": format!("cannot signal {pid}: {error}"),
+            "stopping": true,
+            "error": err,
         }));
     }
-    (200, serde_json::json!({ "ok": true, "stopping": true, "pid": pid }))
+
+    match kind {
+        Some(ControlKind::Teleop) => (200, serde_json::json!({
+            "ok": true,
+            "stopping": true,
+            "note": "teleop stopped",
+        })),
+        Some(ControlKind::Play) => {
+            if pid > 0 {
+                (200, serde_json::json!({ "ok": true, "stopping": true, "pid": pid }))
+            } else {
+                (200, serde_json::json!({
+                    "ok": true,
+                    "stopping": true,
+                    "note": "playback stopped",
+                }))
+            }
+        }
+        Some(ControlKind::Pose) | None => (200, serde_json::json!({
+            "ok": true,
+            "stopping": false,
+            "note": "nothing is playing",
+        })),
+    }
 }
 
 // --------------------------------------------------------------------------- //
@@ -6356,6 +7753,7 @@ fn run() -> Result<i32> {
         .iter()
         .map(|id| *kd_overrides.get(id).unwrap_or(&kd_base))
         .collect();
+    validate_gains_against_models(&trajectory.ids, &models, &kp, &kd)?;
 
     let bound = trajectory
         .raw
@@ -6455,15 +7853,27 @@ fn run() -> Result<i32> {
         }
     }
 
-    let shutdown = arm.shut_down(args.stay_enabled, args.track);
+    let stay_enabled = args.stay_enabled && matches!(outcome, Ok(0));
+    let shutdown = arm.shut_down(stay_enabled, args.track);
+    let disable_failed = shutdown.is_err()
+        || arm.is_enabled()
+        || matches!(&outcome, Err(error) if error.0.contains("torque disable failed"));
     if let Err(error) = &shutdown {
+        eprintln!("error: cleanup did not finish: {error}");
         println!("  warning: cleanup did not finish: {error}");
     }
     println!("Disconnected.");
 
     // A failed cleanup owns the exit status when playback itself succeeded:
-    // systemd/scripting must not see success with torque possibly still on.
-    outcome.and_then(|code| shutdown.map(|_| code))
+    // systemd/scripting must not see success with torque possibly still on,
+    // and EXIT_DISABLE_FAILED lets `serve` return HTTP 500 from POST /stop.
+    if disable_failed {
+        if let Err(error) = &outcome {
+            eprintln!("error: {error}");
+        }
+        return Ok(EXIT_DISABLE_FAILED);
+    }
+    outcome
 }
 
 // --------------------------------------------------------------------------- //
@@ -7187,8 +8597,22 @@ mod tests {
         /// Queue a fault frame right after this motor is enabled: a motor
         /// that reports a fault as it comes up, mid bring-up.
         fault_after_enable: RefCell<Option<(u8, String)>>,
-        /// Refuse torque-disable frames: a bus that cannot drop torque.
+        /// Refuse torque-disable frames globally: a bus that cannot drop torque.
         disable_fails: RefCell<bool>,
+        /// Refuse torque-disable frames for specific motor IDs only.
+        disable_fail_ids: RefCell<BTreeSet<u8>>,
+        /// Count of drain() invocations (to verify telemetry_active guard).
+        drain_calls: RefCell<usize>,
+        /// External sink recording COMM_DISABLE motor IDs (observable after Arm Drop).
+        disabled_sink: RefCell<Option<Arc<Mutex<Vec<u8>>>>>,
+        /// Optional cancellation trigger fired immediately after enabling a given motor ID.
+        cancel_after_enable: RefCell<Option<(u8, Arc<AtomicBool>)>>,
+        /// Optional observed frames sink (observable even when MockBus is moved into a thread).
+        frames_sink: RefCell<Option<Arc<Mutex<Vec<MockFrame>>>>>,
+        /// Simulated background reader telemetry ids & freshness tracking.
+        reader_ids: RefCell<Vec<u8>>,
+        telemetry_rx_seq: RefCell<BTreeMap<u8, u64>>,
+        telemetry_rx_at: RefCell<BTreeMap<u8, Instant>>,
         /// Motors already enabled by another controller before startup (mode=2).
         pre_enabled: RefCell<BTreeSet<u8>>,
         /// Active Type-2 hardware fault bits before startup.
@@ -7233,6 +8657,14 @@ mod tests {
                 queued_fault: RefCell::new(None),
                 fault_after_enable: RefCell::new(None),
                 disable_fails: RefCell::new(false),
+                disable_fail_ids: RefCell::new(BTreeSet::new()),
+                drain_calls: RefCell::new(0),
+                disabled_sink: RefCell::new(None),
+                cancel_after_enable: RefCell::new(None),
+                frames_sink: RefCell::new(None),
+                reader_ids: RefCell::new(Vec::new()),
+                telemetry_rx_seq: RefCell::new(BTreeMap::new()),
+                telemetry_rx_at: RefCell::new(BTreeMap::new()),
                 pre_enabled: RefCell::new(BTreeSet::new()),
                 pre_fault_bits: RefCell::new(BTreeMap::new()),
                 params_u32: RefCell::new(BTreeMap::new()),
@@ -7286,6 +8718,11 @@ mod tests {
             self
         }
 
+        fn with_reader_mode(mut self) -> Self {
+            self.reader_mode = true;
+            self
+        }
+
         #[allow(dead_code)]
         fn queued_fault(self, message: &str) -> Self {
             *self.queued_fault.borrow_mut() = Some(message.to_string());
@@ -7299,6 +8736,26 @@ mod tests {
 
         fn with_disable_failure(self) -> Self {
             *self.disable_fails.borrow_mut() = true;
+            self
+        }
+
+        fn with_disable_failure_for(self, id: u8) -> Self {
+            self.disable_fail_ids.borrow_mut().insert(id);
+            self
+        }
+
+        fn with_disabled_sink(self, sink: Arc<Mutex<Vec<u8>>>) -> Self {
+            *self.disabled_sink.borrow_mut() = Some(sink);
+            self
+        }
+
+        fn with_cancel_after_enable(self, id: u8, cancel: Arc<AtomicBool>) -> Self {
+            *self.cancel_after_enable.borrow_mut() = Some((id, cancel));
+            self
+        }
+
+        fn with_frames_sink(self, sink: Arc<Mutex<Vec<MockFrame>>>) -> Self {
+            *self.frames_sink.borrow_mut() = Some(sink);
             self
         }
 
@@ -7363,11 +8820,21 @@ mod tests {
                             *self.fault_after_enable.borrow_mut() = None;
                         }
                     }
+                    if let Some((cancel_id, cancel_flag)) = self.cancel_after_enable.borrow().as_ref() {
+                        if device == *cancel_id {
+                            cancel_flag.store(true, Ordering::SeqCst);
+                        }
+                    }
                 }
                 COMM_DISABLE => {
                     self.disabled_ids.borrow_mut().push(device);
-                    if *self.disable_fails.borrow() {
-                        bail!("the bus refused the disable frame");
+                    if let Some(sink) = self.disabled_sink.borrow().as_ref() {
+                        sink.lock().unwrap_or_else(|e| e.into_inner()).push(device);
+                    }
+                    if *self.disable_fails.borrow()
+                        || self.disable_fail_ids.borrow().contains(&device)
+                    {
+                        bail!("the bus refused the disable frame for motor {device}");
                     }
                     self.enabled.borrow_mut().remove(&device);
                 }
@@ -7434,16 +8901,31 @@ mod tests {
                     if let Some(sim_tq) = scripted {
                         self.measured_torques.borrow_mut().insert(device, sim_tq);
                     }
-                    self.frames.borrow_mut().push(MockFrame {
+                    let mock_frame = MockFrame {
                         device,
                         position,
                         torque,
                         velocity,
-                    });
+                    };
+                    self.frames.borrow_mut().push(mock_frame.clone());
+                    if let Some(sink) = self.frames_sink.borrow().as_ref() {
+                        sink.lock().unwrap_or_else(|e| e.into_inner()).push(mock_frame);
+                    }
                     self.positions.borrow_mut().insert(device, position);
+                    let total_sent = self.frames.borrow().len();
+                    let is_silent = self
+                        .silent_after
+                        .borrow()
+                        .map_or(false, |(sid, after)| sid == device && total_sent >= after);
+                    if !is_silent {
+                        let mut seqs = self.telemetry_rx_seq.borrow_mut();
+                        let e = seqs.entry(device).or_insert(0);
+                        *e = e.saturating_add(1);
+                        self.telemetry_rx_at.borrow_mut().insert(device, Instant::now());
+                    }
                     let fault_trigger = *self.fault_after.borrow();
                     if let Some((fault_id, at)) = fault_trigger {
-                        if self.frames.borrow().len() >= at {
+                        if total_sent >= at {
                             *self.latched_fault.borrow_mut() = Some(format!(
                                 "motor id {fault_id} reported a fault frame: 1040000000000000"
                             ));
@@ -7457,6 +8939,7 @@ mod tests {
         }
 
         fn drain(&self, _budget: usize) -> Result<()> {
+            *self.drain_calls.borrow_mut() += 1;
             // The synchronous bus reads the queue here; a fault frame in it
             // is an error, exactly as the bench's motor-4 fault surfaced.
             if let Some(fault) = self.queued_fault.borrow().clone() {
@@ -7513,27 +8996,35 @@ mod tests {
                 .collect())
         }
 
-        fn poll_available_tolerant(
-            &self,
-            ids: &[u8],
-            _models: &[Model],
-        ) -> Result<Vec<Option<State>>> {
-            // The ramp skips the queued fault frame; consume it so the
-            // following ticks see a clean queue.
-            *self.queued_fault.borrow_mut() = None;
-            Ok(ids.iter().map(|id| Some(self.state(*id))).collect())
+        fn start_reader(&mut self, ids: &[u8], _models: &[Model]) -> Result<bool> {
+            *self.reader_ids.borrow_mut() = ids.to_vec();
+            Ok(self.reader_mode)
         }
 
-        fn start_reader(&mut self, _ids: &[u8], _models: &[Model]) -> Result<bool> {
-            Ok(self.reader_mode)
+        fn latest_telemetry(&self) -> Option<TelemetrySnapshot> {
+            if !self.reader_mode {
+                return None;
+            }
+            let ids = self.reader_ids.borrow();
+            if ids.is_empty() {
+                return None;
+            }
+            let seqs = self.telemetry_rx_seq.borrow();
+            let ats = self.telemetry_rx_at.borrow();
+            let states = ids.iter().map(|id| Some(self.state(*id))).collect();
+            let rx_seq = ids.iter().map(|id| *seqs.get(id).unwrap_or(&0)).collect();
+            let rx_at = ids.iter().map(|id| ats.get(id).copied()).collect();
+            let glitches = vec![0; ids.len()];
+            Some(TelemetrySnapshot {
+                states,
+                rx_seq,
+                rx_at,
+                glitches,
+            })
         }
 
         fn reader_fault(&self) -> Option<String> {
             self.latched_fault.borrow().clone()
-        }
-
-        fn clear_reader_fault(&self) {
-            *self.latched_fault.borrow_mut() = None;
         }
     }
 
@@ -7605,7 +9096,10 @@ mod tests {
         let result = arm.shut_down(false, false);
 
         assert!(result.is_err(), "a failed torque-disable must not report success");
-        assert!(!arm.is_enabled(), "the enabled flag clears even when the bus refuses");
+        assert!(
+            arm.is_enabled(),
+            "failed motor IDs remain tracked in enabled_motors for retry/Drop"
+        );
     }
 
     #[test]
@@ -7751,7 +9245,7 @@ mod tests {
         arm.bring_up().unwrap();
         arm.bus.frames.borrow_mut().clear();
 
-        arm.move_leg(&[0.2, 0.4], 1.0, "test", false, false, false).unwrap();
+        arm.move_leg(&[0.2, 0.4], 1.0, "test", false, false).unwrap();
 
         let frames = arm.bus.frames.borrow();
         let joint2: Vec<&MockFrame> = frames.iter().filter(|frame| frame.device == 2).collect();
@@ -8426,10 +9920,10 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_ramp_home_survives_a_latched_fault() {
-        // With the reader's fault latched, command() refuses to send. The
-        // shutdown ramp is the documented exception: it clears the latch,
-        // returns to the start pose, and only then drops torque.
+    fn shutdown_cuts_torque_immediately_on_latched_hardware_fault() {
+        // P0-1 safety invariant: with a hardware motor fault latched, shut_down
+        // must cut torque immediately without ramping, without opening the gripper,
+        // and without honoring stay_enabled=true.
         // bring_up sends 2 initial hold frames; trigger on frame 4 (the explicit command).
         let mock = MockBus::new(&[(1, 0.0), (2, 0.1)]).faults_after(2, 4);
         let mut arm = Arm::new(
@@ -8446,23 +9940,28 @@ mod tests {
         assert!(arm.bus.reader_fault().is_some(), "the fault is latched");
         assert!(
             arm.command(&[0.35, 0.45], None, None, false).is_err(),
-            "the interlock still refuses playback commands after a fault"
+            "the interlock refuses playback commands after a fault"
         );
+        let frames_before_shutdown = arm.bus.frames.borrow().len();
 
-        arm.shut_down(false, false).unwrap();
+        // Even with stay_enabled=true, hardware fault forces immediate torque cut.
+        arm.shut_down(true, false).unwrap();
 
-        assert!((arm.last[0] - 0.0).abs() < 1e-3, "joint 1 ramped home");
-        assert!((arm.last[1] - 0.1).abs() < 1e-3, "joint 2 ramped home");
+        assert_eq!(
+            arm.bus.frames.borrow().len(),
+            frames_before_shutdown,
+            "must NOT send any ramp/hold MIT frames on a hardware fault"
+        );
+        assert!((arm.last[0] - 0.3).abs() < 1e-6, "joint 1 did not ramp");
+        assert!((arm.last[1] - 0.4).abs() < 1e-6, "joint 2 did not ramp");
         assert!(!arm.is_enabled());
-        assert!(arm.bus.enabled.borrow().is_empty(), "torque dropped after the ramp");
+        assert!(arm.bus.enabled.borrow().is_empty(), "torque dropped immediately");
     }
 
     #[test]
-    fn shutdown_ramp_tolerates_queued_fault_frames() {
-        // The synchronous bus path (the bench's mode): a faulted motor keeps
-        // emitting fault frames, and the strict poll bails on each one. The
-        // return ramp must skip them instead of stranding the arm at the abort
-        // pose.
+    fn shutdown_cuts_torque_immediately_on_queued_fault_frames() {
+        // Synchronous bus path: a queued COMM_FAULT_REPORT frame must latch
+        // hardware_fault and cut torque immediately without ramping home.
         let mock = MockBus::new(&[(1, 0.0), (2, 0.1)]);
         let mut arm = Arm::new(
             mock,
@@ -8473,25 +9972,26 @@ mod tests {
             30,
         );
         arm.bring_up().unwrap();
-        // The fault arrives during playback, not bring-up: a fault frame in
-        // the queue at bring-up is a different case (bring_up must disable).
         *arm.bus.queued_fault.borrow_mut() =
             Some("motor id 2 reported a fault frame: 1040000000000000".into());
         arm.command(&[0.3, 0.4], None, None, false).unwrap();
         assert!(
             arm.bus.poll_available(&arm.ids, &arm.models).is_err(),
-            "the strict poll still aborts on a fault frame"
+            "the strict poll aborts on a fault frame"
         );
-        // Re-queue the fault for the ramp itself.
-        *arm.bus.queued_fault.borrow_mut() =
-            Some("motor id 2 reported a fault frame: 1040000000000000".into());
+        let frames_before_shutdown = arm.bus.frames.borrow().len();
 
-        arm.shut_down(false, false).unwrap();
+        arm.shut_down(true, false).unwrap();
 
-        assert!((arm.last[0] - 0.0).abs() < 1e-3, "joint 1 ramped home");
-        assert!((arm.last[1] - 0.1).abs() < 1e-3, "joint 2 ramped home");
+        assert_eq!(
+            arm.bus.frames.borrow().len(),
+            frames_before_shutdown,
+            "must NOT ramp a faulting motor on queued fault frames"
+        );
+        assert!((arm.last[0] - 0.3).abs() < 1e-6);
+        assert!((arm.last[1] - 0.4).abs() < 1e-6);
         assert!(!arm.is_enabled());
-        assert!(arm.bus.enabled.borrow().is_empty(), "torque dropped after the ramp");
+        assert!(arm.bus.enabled.borrow().is_empty(), "torque dropped immediately");
     }
 
     // -- HTTP server ------------------------------------------------------- //
@@ -8504,14 +10004,10 @@ mod tests {
                 ..ServeArgs::default()
             },
             started: Instant::now(),
-            playing: Arc::new(AtomicBool::new(false)),
-            stopping: AtomicBool::new(false),
-            child: AtomicI32::new(0),
-            child_pidfd: AtomicI32::new(-1),
-            pidfd_lock: Mutex::new(()),
+            lifecycle: Arc::new(Mutex::new(ControlLifecycle::default())),
+            lifecycle_cv: Arc::new(Condvar::new()),
             teleop: Arc::new(Mutex::new(TeleopSlot::default())),
             teleop_wake: Arc::new(Condvar::new()),
-            teleop_thread: Mutex::new(None),
         }
     }
 
@@ -8671,7 +10167,12 @@ mod tests {
     #[test]
     fn http_refuses_a_second_play_and_stop_is_gated() {
         let state = serve_state(true, "secret");
-        state.playing.store(true, Ordering::SeqCst);
+        {
+            let mut lc = state.lifecycle.lock().unwrap();
+            lc.phase = ControlPhase::Active;
+            lc.kind = Some(ControlKind::Play);
+            lc.generation = 1;
+        }
         let payload = "{\"format\":\"rebot-joint-trajectory\",\"ids\":[1],\"control_hz\":30,\
                        \"waypoints\":[{\"t\":0.0,\"q\":[0.0]},{\"t\":0.1,\"q\":[0.1]}]}";
         let (status, body) = route(&state, &http_request("POST", "/play", Some("secret"), payload));
@@ -9629,6 +11130,7 @@ mod tests {
         let wake_t = Arc::clone(&wake);
         let handle = thread::spawn(move || {
             let mock = MockBus::new(&[(1, 0.25), (2, 1.0)]);
+            let cancel = AtomicBool::new(false);
             run_teleop_loop(
                 mock,
                 vec![1, 2],
@@ -9639,6 +11141,8 @@ mod tests {
                 0,
                 &slot_t,
                 &wake_t,
+                &cancel,
+                None,
                 Some(ready_tx),
             )
             .unwrap();
@@ -9694,6 +11198,7 @@ mod tests {
         let wake_t = Arc::clone(&wake);
         let handle = thread::spawn(move || {
             let mock = MockBus::new(&[(1, 0.0)]).faults_after(1, 2);
+            let cancel = AtomicBool::new(false);
             let _ = run_teleop_loop(
                 mock,
                 vec![1],
@@ -9704,6 +11209,8 @@ mod tests {
                 0,
                 &slot_t,
                 &wake_t,
+                &cancel,
+                None,
                 Some(ready_tx),
             );
         });
@@ -9830,6 +11337,7 @@ mod tests {
         let wake_t = Arc::clone(&wake);
         let handle = thread::spawn(move || {
             let mock = MockBus::new(&[(1, 0.0)]);
+            let cancel = AtomicBool::new(false);
             run_teleop_loop(
                 mock,
                 vec![1],
@@ -9840,6 +11348,8 @@ mod tests {
                 0,
                 &slot_t,
                 &wake_t,
+                &cancel,
+                None,
                 Some(ready_tx),
             )
             .unwrap();
@@ -9926,6 +11436,7 @@ mod tests {
         let wake_t = Arc::clone(&wake);
         let handle = thread::spawn(move || {
             let mock = MockBus::new(&[(1, 0.0)]).blocked_above(1, 0.05);
+            let cancel = AtomicBool::new(false);
             let _ = run_teleop_loop(
                 mock,
                 vec![1],
@@ -9936,6 +11447,8 @@ mod tests {
                 0,
                 &slot_t,
                 &wake_t,
+                &cancel,
+                None,
                 Some(ready_tx),
             );
         });
@@ -9955,9 +11468,14 @@ mod tests {
             s.fault
         );
 
-        // Single-writer bus safety: GET /pose must return 409 while playing=true and teleop is not active.
+        // Single-writer bus safety: GET /pose must return 409 while lifecycle is active and teleop is not active.
         let busy_state = serve_state(true, "sec");
-        busy_state.playing.store(true, Ordering::SeqCst);
+        {
+            let mut lc = busy_state.lifecycle.lock().unwrap();
+            lc.phase = ControlPhase::Active;
+            lc.kind = Some(ControlKind::Play);
+            lc.generation = 1;
+        }
         let (st_busy_pose, _) = route(&busy_state, &http_request("GET", "/pose", Some("sec"), ""));
         assert_eq!(st_busy_pose, 409);
 
@@ -9965,5 +11483,986 @@ mod tests {
         let huge = vec![b'A'; MAX_HEADER_BYTES + 128];
         let mut reader = BufReader::new(std::io::Cursor::new(huge));
         assert!(read_request(&mut reader, MAX_BODY_BYTES).is_err());
+    }
+
+    // -- Safety Audit Regression Suite (P0-1..P0-8, P1-1..P1-7) ----------- //
+
+    #[test]
+    fn p0_1_hardware_fault_cuts_torque_without_ramping_and_software_stop_holds_gripper_and_disables() {
+        // 1. Hardware fault persists across stop_telemetry(), never ramps, never opens gripper,
+        //    and ignores stay_enabled=true.
+        let mock = MockBus::new(&[(1, 0.0), (7, 2.0)]).faults_after(1, 4);
+        let mut arm = Arm::new(
+            mock,
+            vec![1, 7],
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 4.0],
+            30,
+        );
+        arm.bring_up().unwrap();
+        arm.start_telemetry().unwrap();
+        arm.command(&[0.5, 2.0], None, None, false).unwrap();
+        assert!(arm.bus.reader_fault().is_some());
+        // Simulating end of play_with_stop(): stop_telemetry() must latch hardware_fault.
+        arm.stop_telemetry();
+        assert!(arm.hardware_fault, "stop_telemetry must latch reader_fault into hardware_fault");
+        let frames_before = arm.bus.frames.borrow().len();
+
+        arm.shut_down(true, false).unwrap();
+        assert_eq!(
+            arm.bus.frames.borrow().len(),
+            frames_before,
+            "hardware fault must not send ramp or gripper-open frames"
+        );
+        assert!(!arm.is_enabled(), "stay_enabled must be ignored on hardware fault");
+        assert!(arm.bus.enabled.borrow().is_empty());
+
+        // 2. Software E-Stop / non-hardware abort gently returns home, holds gripper
+        //    (does not open to 4.90), and forces stay_enabled=false.
+        let mock2 = MockBus::new(&[(1, 0.0), (7, 2.0)]);
+        let mut arm2 = Arm::new(
+            mock2,
+            vec![1, 7],
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 4.0],
+            50,
+        );
+        arm2.bring_up().unwrap();
+        arm2.command(&[0.4, 2.0], None, None, false).unwrap();
+        arm2.shut_down_inner(true, false, true).unwrap();
+        assert!(!arm2.is_enabled(), "software E-Stop must force stay_enabled=false");
+        assert!(arm2.bus.enabled.borrow().is_empty());
+        assert!((arm2.last[0] - 0.0).abs() < 1e-2, "arm joint must ramp home on software E-Stop");
+        let max_gripper_cmd = arm2
+            .bus
+            .frames
+            .borrow()
+            .iter()
+            .filter(|f| f.device == 7)
+            .map(|f| f.position)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_gripper_cmd < 2.2,
+            "software E-Stop must hold gripper (~2.0) instead of opening to 4.90 (got {max_gripper_cmd})"
+        );
+    }
+
+    #[test]
+    fn p0_2_control_lifecycle_stop_blocks_concurrent_waiters_and_returns_500_on_disable_failure() {
+        // 1. Concurrent /stop callers both block until teleop finishes and lifecycle is Idle.
+        let state = Arc::new(serve_state(true, "sec"));
+        let (my_gen, cancel) = {
+            let mut lc = state.lifecycle.lock().unwrap();
+            lc.generation = 1;
+            lc.phase = ControlPhase::Starting;
+            lc.kind = Some(ControlKind::Teleop);
+            let c = Arc::new(AtomicBool::new(false));
+            lc.teleop_cancel = Some(Arc::clone(&c));
+            (1u64, c)
+        };
+        {
+            let mut s = state.teleop.lock().unwrap();
+            s.hz = 50;
+            s.watchdog_ms = 500;
+            s.max_step_rad = 0.05;
+        }
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let state_w = Arc::clone(&state);
+        let cancel_w = Arc::clone(&cancel);
+        let worker = thread::spawn(move || {
+            let guard = LifecycleGuard::new(
+                Arc::clone(&state_w.lifecycle),
+                Arc::clone(&state_w.lifecycle_cv),
+                my_gen,
+            );
+            let mock = MockBus::new(&[(1, 0.0)]).with_send_delay(Duration::from_millis(5));
+            let res = run_teleop_loop(
+                mock,
+                vec![1],
+                vec![model("rs-00")],
+                vec![50.0],
+                vec![3.0],
+                0,
+                0,
+                &state_w.teleop,
+                &state_w.teleop_wake,
+                &cancel_w,
+                Some((&state_w.lifecycle, &state_w.lifecycle_cv, my_gen)),
+                Some(ready_tx),
+            );
+            guard.finish(res.err().map(|e| e.0));
+        });
+        state.lifecycle.lock().unwrap().teleop_thread = Some((0, worker));
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        assert_eq!(state.lifecycle.lock().unwrap().phase, ControlPhase::Active);
+
+        let s1 = Arc::clone(&state);
+        let s2 = Arc::clone(&state);
+        let h1 = thread::spawn(move || {
+            let resp = route(&s1, &http_request("POST", "/stop", Some("sec"), ""));
+            let phase_after = s1.lifecycle.lock().unwrap().phase;
+            (resp, phase_after)
+        });
+        let h2 = thread::spawn(move || {
+            let resp = route(&s2, &http_request("POST", "/stop", Some("sec"), ""));
+            let phase_after = s2.lifecycle.lock().unwrap().phase;
+            (resp, phase_after)
+        });
+        let ((st1, body1), ph1) = h1.join().unwrap();
+        let ((st2, body2), ph2) = h2.join().unwrap();
+        assert_eq!(st1, 200, "first /stop should succeed: {body1}");
+        assert_eq!(st2, 200, "second concurrent /stop should succeed: {body2}");
+        assert_eq!(ph1, ControlPhase::Idle, "first /stop must wait until Idle");
+        assert_eq!(ph2, ControlPhase::Idle, "second /stop must wait until Idle");
+
+        // 2. Torque-disable failure propagates to POST /stop as HTTP 500.
+        let state_fail = Arc::new(serve_state(true, "sec"));
+        let cancel_f = Arc::new(AtomicBool::new(false));
+        {
+            let mut lc = state_fail.lifecycle.lock().unwrap();
+            lc.generation = 1;
+            lc.phase = ControlPhase::Starting;
+            lc.kind = Some(ControlKind::Teleop);
+            lc.teleop_cancel = Some(Arc::clone(&cancel_f));
+        }
+        let (rtx, rrx) = mpsc::sync_channel(1);
+        let sf_w = Arc::clone(&state_fail);
+        let cf_w = Arc::clone(&cancel_f);
+        let worker_f = thread::spawn(move || {
+            let guard = LifecycleGuard::new(
+                Arc::clone(&sf_w.lifecycle),
+                Arc::clone(&sf_w.lifecycle_cv),
+                1,
+            );
+            let mock = MockBus::new(&[(1, 0.0)]).with_disable_failure();
+            let res = run_teleop_loop(
+                mock,
+                vec![1],
+                vec![model("rs-00")],
+                vec![50.0],
+                vec![3.0],
+                0,
+                0,
+                &sf_w.teleop,
+                &sf_w.teleop_wake,
+                &cf_w,
+                Some((&sf_w.lifecycle, &sf_w.lifecycle_cv, 1)),
+                Some(rtx),
+            );
+            guard.finish(res.err().map(|e| e.0));
+        });
+        state_fail.lifecycle.lock().unwrap().teleop_thread = Some((0, worker_f));
+        rrx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+
+        let (st_fail, body_fail) = route(&state_fail, &http_request("POST", "/stop", Some("sec"), ""));
+        assert_eq!(st_fail, 500, "POST /stop must return 500 on torque-drop failure: {body_fail}");
+        assert_eq!(body_fail["ok"], false);
+        assert_eq!(state_fail.lifecycle.lock().unwrap().phase, ControlPhase::Idle);
+    }
+
+    #[test]
+    fn p0_3_strict_dt_implied_velocity_without_v_and_capped_coalescing() {
+        // 1. Duplicate and sub-0.1ms timestamps must be rejected.
+        let dup_t = r#"{
+            "format": "rebot-joint-trajectory", "ids": [1], "control_hz": 30,
+            "waypoints": [{"t": 0.0, "q": [0.0]}, {"t": 0.0, "q": [0.01]}]
+        }"#;
+        assert!(parse_inline(dup_t).unwrap_err().to_string().contains("strictly increasing"));
+        let tiny_dt = r#"{
+            "format": "rebot-joint-trajectory", "ids": [1], "control_hz": 30,
+            "waypoints": [{"t": 0.0, "q": [0.0]}, {"t": 0.00005, "q": [0.0001]}]
+        }"#;
+        assert!(parse_inline(tiny_dt).unwrap_err().to_string().contains("strictly increasing"));
+
+        // 2. Omitted `v` still enforces |dq|/dt <= urdf_velocity_limit * 1.05.
+        //    Motor 1 URDF velocity limit = 50.0 rad/s -> 0.40 rad in 0.005 s = 80.0 rad/s (rejected),
+        //    even though 0.40 < MAX_JOINT_STEP (0.50).
+        let fast_no_v = r#"{
+            "format": "rebot-joint-trajectory", "ids": [1], "control_hz": 200,
+            "waypoints": [{"t": 0.0, "q": [0.0]}, {"t": 0.005, "q": [0.40]}]
+        }"#;
+        assert!(
+            parse_inline(fast_no_v)
+                .unwrap_err()
+                .to_string()
+                .contains("implies velocity"),
+            "finite-difference velocity limit must apply even when `v` is omitted"
+        );
+
+        // 3. Coalescing late interior ticks caps the cumulative step to MAX_COALESCE_STEP_RAD.
+        let mut wps = Vec::new();
+        for i in 0..=20 {
+            let t = i as f64 * 0.01;
+            let q = i as f64 * 0.05; // 1.0 rad total, 5 rad/s <= 10 rad/s URDF limit
+            wps.push(format!("{{\"t\":{t:.4},\"q\":[{q:.4}]}}"));
+        }
+        let text = format!(
+            "{{\"format\":\"{TRAJECTORY_FORMAT}\",\"ids\":[1],\"control_hz\":100,\
+             \"waypoints\":[{}]}}",
+            wps.join(",")
+        );
+        let trajectory = parse_inline(&text).unwrap();
+        let mock = MockBus::new(&[(1, 0.0)]).with_send_delay(Duration::from_millis(60));
+        let mut arm = Arm::new(
+            mock,
+            vec![1],
+            vec![model("rs-00")],
+            vec![50.0],
+            vec![3.0],
+            trajectory.hz,
+        );
+        let mut args = Args::default();
+        args.execute = true;
+        args.watchdog_ms = 0;
+        args.feedback_timeout = 0.0;
+        args.tx_pace_us = 0;
+        let mut logged = Vec::new();
+        let mut notes = LogNotes::default();
+
+        let code = play(&mut arm, &trajectory, &args, &mut logged, &mut notes).unwrap();
+        assert_eq!(code, 0);
+        assert!(notes.coalesced_ticks.unwrap_or(0) > 0, "should coalesce overdue ticks");
+        let frames = arm.bus.frames.borrow();
+        let m1: Vec<f64> = frames.iter().filter(|f| f.device == 1).map(|f| f.position).collect();
+        for pair in m1.windows(2) {
+            let jump = (pair[1] - pair[0]).abs();
+            assert!(
+                jump <= MAX_COALESCE_STEP_RAD + 0.01,
+                "coalesced jump {jump:.3} rad exceeded MAX_COALESCE_STEP_RAD ({MAX_COALESCE_STEP_RAD})"
+            );
+        }
+    }
+
+    #[test]
+    fn p0_4_time_bounds_arm_drop_disables_and_raii_lifecycle_guard_recovers_on_panic() {
+        // 1. Waypoint time bounds [0, 3600] and CLI --delay bounds [0, 300].
+        let neg_t = r#"{
+            "format": "rebot-joint-trajectory", "ids": [1], "control_hz": 30,
+            "waypoints": [{"t": -0.1, "q": [0.0]}, {"t": 0.1, "q": [0.01]}]
+        }"#;
+        assert!(parse_inline(neg_t).is_err());
+        let huge_t = r#"{
+            "format": "rebot-joint-trajectory", "ids": [1], "control_hz": 30,
+            "waypoints": [{"t": 0.0, "q": [0.0]}, {"t": 3601.0, "q": [0.01]}]
+        }"#;
+        assert!(parse_inline(huge_t).is_err());
+        assert!(parse_args(vec!["--delay".into(), "-1".into(), "t.json".into()]).is_err());
+        assert!(parse_args(vec!["--delay".into(), "301".into(), "t.json".into()]).is_err());
+        assert!(parse_args(vec!["--delay".into(), "nan".into(), "t.json".into()]).is_err());
+
+        // 2. Drop for Arm<T> best-effort disables enabled motors even without shut_down().
+        let disabled_sink = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mock = MockBus::new(&[(1, 0.0), (2, 0.1)])
+                .with_disabled_sink(Arc::clone(&disabled_sink));
+            let mut arm = Arm::new(
+                mock,
+                vec![1, 2],
+                vec![model("rs-00"), model("rs-00")],
+                vec![50.0, 50.0],
+                vec![3.0, 3.0],
+                30,
+            );
+            arm.bring_up().unwrap();
+            assert!(arm.is_enabled());
+            // arm drops here without calling shut_down()
+        }
+        let disabled = disabled_sink.lock().unwrap().clone();
+        assert_eq!(disabled, vec![1, 2], "Drop for Arm must disable all owned motors");
+
+        // 3. RAII LifecycleGuard restores Idle on worker panic and poison-safe locks recover.
+        let state = Arc::new(serve_state(true, "sec"));
+        {
+            let mut lc = state.lifecycle.lock().unwrap();
+            lc.generation = 1;
+            lc.phase = ControlPhase::Active;
+            lc.kind = Some(ControlKind::Play);
+        }
+        let s_panic = Arc::clone(&state);
+        let panicker = thread::spawn(move || {
+            let _guard = LifecycleGuard::new(
+                Arc::clone(&s_panic.lifecycle),
+                Arc::clone(&s_panic.lifecycle_cv),
+                1,
+            );
+            let _poison_lock = s_panic.teleop.lock().unwrap();
+            panic!("simulated worker panic");
+        });
+        assert!(panicker.join().is_err());
+        assert_eq!(
+            state.lifecycle.lock().unwrap().phase,
+            ControlPhase::Idle,
+            "LifecycleGuard Drop must restore Idle on panic"
+        );
+        assert!(
+            state.teleop.lock().is_err(),
+            "teleop mutex is intentionally poisoned"
+        );
+        // health() and stop() must recover cleanly via unwrap_or_else(|e| e.into_inner()).
+        let h = health(&state);
+        assert_eq!(h["ok"], true);
+        assert_eq!(h["playing"], false);
+    }
+
+    #[test]
+    fn p0_5_command_and_brake_to_rest_enforce_hardware_limits() {
+        let mock = MockBus::new(&[(2, 3.10), (7, 4.50)]);
+        let mut arm = Arm::new(
+            mock,
+            vec![2, 7],
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 4.0],
+            50,
+        );
+        arm.bring_up().unwrap();
+
+        // Arm::command() rejects targets outside B601 hardware limits ([0, 3.14] for j2, [0, 4.90] for j7).
+        assert!(arm.command(&[-0.5, 4.5], None, None, false).is_err());
+        assert!(arm.command(&[3.5, 4.5], None, None, false).is_err());
+        assert!(arm.command(&[3.10, 5.2], None, None, false).is_err());
+
+        // Arm::brake_to_rest() with high outward velocity near the upper hard stop must clamp
+        // to b601_trajectory_hardware_limits (3.14 for j2, 5.00 for j7) instead of coasting past.
+        arm.last = vec![3.10, 4.95];
+        arm.last_vel = vec![5.0, 5.0];
+        arm.bus.frames.borrow_mut().clear();
+        arm.brake_to_rest(0.25).unwrap();
+        let frames = arm.bus.frames.borrow();
+        assert!(!frames.is_empty());
+        for f in frames.iter() {
+            if f.device == 2 {
+                assert!(f.position <= 3.14 + 0.005, "j2 brake coasted past 3.14: {}", f.position);
+            } else if f.device == 7 {
+                assert!(f.position <= 5.00 + 0.005, "j7 brake coasted past 5.00: {}", f.position);
+            }
+        }
+    }
+
+    #[test]
+    fn p0_6_disable_owned_retains_failed_watchdog_guards_drain_and_teleop_propagates_errors() {
+        // 1. Partial disable failure: motor 1 succeeds (watchdog cleared to 0, removed from enabled),
+        //    motor 2 fails (stays in enabled_motors, watchdog NOT cleared to 0).
+        let mock = MockBus::new(&[(1, 0.0), (2, 0.1)]).with_disable_failure_for(2);
+        let mut arm = Arm::new(
+            mock,
+            vec![1, 2],
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 3.0],
+            30,
+        )
+        .with_runtime_safety(500, 0);
+        arm.bring_up().unwrap();
+        let expected_ticks = 500 * CAN_TIMEOUT_TICKS_PER_MS;
+        assert_eq!(arm.bus.params_u32.borrow().get(&(1, PARAM_CAN_TIMEOUT)), Some(&expected_ticks));
+        assert_eq!(arm.bus.params_u32.borrow().get(&(2, PARAM_CAN_TIMEOUT)), Some(&expected_ticks));
+
+        // While telemetry_active is true, disable_owned() must NOT call drain(64).
+        arm.telemetry_active = true;
+        let drains_before = *arm.bus.drain_calls.borrow();
+        let res = arm.disable_owned();
+        assert!(res.is_err());
+        assert_eq!(
+            *arm.bus.drain_calls.borrow(),
+            drains_before,
+            "disable_owned must not call drain() while telemetry_active is true"
+        );
+        assert!(!arm.enabled_motors.contains(&1), "succeeded motor 1 removed");
+        assert!(arm.enabled_motors.contains(&2), "failed motor 2 retained");
+        assert_eq!(
+            arm.bus.params_u32.borrow().get(&(1, PARAM_CAN_TIMEOUT)),
+            Some(&0),
+            "succeeded motor 1 watchdog cleared to 0"
+        );
+        assert_eq!(
+            arm.bus.params_u32.borrow().get(&(2, PARAM_CAN_TIMEOUT)),
+            Some(&expected_ticks),
+            "failed motor 2 must retain its firmware CAN watchdog"
+        );
+        arm.telemetry_active = false;
+        // Clear failure so Arm::drop doesn't fail silently on cleanup.
+        arm.bus.disable_fail_ids.borrow_mut().clear();
+
+        // 2. run_teleop_loop propagates shutdown/disable error to s.fault and returns Err.
+        let slot = Arc::new(Mutex::new(TeleopSlot {
+            hz: 50,
+            watchdog_ms: 500,
+            max_step_rad: 0.05,
+            ..TeleopSlot::default()
+        }));
+        let wake = Arc::new(Condvar::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (rtx, rrx) = mpsc::sync_channel(1);
+        let slot_t = Arc::clone(&slot);
+        let wake_t = Arc::clone(&wake);
+        let cancel_t = Arc::clone(&cancel);
+        let handle = thread::spawn(move || {
+            let mock = MockBus::new(&[(1, 0.0)]).with_disable_failure();
+            run_teleop_loop(
+                mock,
+                vec![1],
+                vec![model("rs-00")],
+                vec![50.0],
+                vec![3.0],
+                0,
+                0,
+                &slot_t,
+                &wake_t,
+                &cancel_t,
+                None,
+                Some(rtx),
+            )
+        });
+        rrx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        cancel.store(true, Ordering::SeqCst);
+        wake.notify_all();
+        let loop_res = handle.join().unwrap();
+        assert!(loop_res.is_err(), "run_teleop_loop must propagate disable failure");
+        let s = slot.lock().unwrap();
+        assert!(
+            s.fault.as_deref().unwrap_or("").contains("disable failed"),
+            "s.fault must record disable error, got {:?}",
+            s.fault
+        );
+    }
+
+    #[test]
+    fn p0_7_play_gain_bounds_stall_mode_no_downgrade_and_model_gain_validation() {
+        let mut state = serve_state(true, "sec");
+        state.args.gripper_stall_mode = GripperStallMode::Abort;
+        let payload = "{\"format\":\"rebot-joint-trajectory\",\"ids\":[1,4],\"control_hz\":30,\
+                       \"waypoints\":[{\"t\":0.0,\"q\":[0.0,0.0]},{\"t\":0.1,\"q\":[0.05,0.05]}]}";
+
+        // Zero, negative, non-finite, above-server, and above-model kp/kd must be rejected with 400.
+        for (k, v) in [
+            ("kp", "0"),
+            ("kp", "-10"),
+            ("kp", "NaN"),
+            ("kp", "100"),      // exceeds server base kp=50 for motor 1 & 4
+            ("kd", "0"),
+            ("kd", "-1"),
+            ("kd", "inf"),
+            ("kd", "4:6"),      // exceeds server kd=5 AND rs-00 model.kd=5
+            ("gripper_stall_mode", "latch"), // forbidden downgrade from Abort -> Latch
+            ("gripper_stall_mode", "bogus"),
+        ] {
+            let mut req = http_request("POST", "/play", Some("sec"), payload);
+            req.query.insert(k.to_string(), v.to_string());
+            let (st, body) = route(&state, &req);
+            assert_eq!(st, 400, "expected 400 for ?{k}={v}, got {st}: {body}");
+        }
+
+        // Valid tighter gains and stall-mode tightening (Latch -> Abort) succeed.
+        let ids = [1u8, 4u8];
+        let models = [model("rs-06"), model("rs-00")];
+        assert!(resolve_play_gain_spec("50,2:150,3:150", Some("30"), 50.0, MAX_KP, &ids, &models, true).is_ok());
+        assert!(resolve_play_gain_spec("3,2:10,3:10,4:5", Some("2,4:4"), 3.0, MAX_KD, &ids, &models, false).is_ok());
+        assert_eq!(
+            resolve_play_gripper_stall_mode(GripperStallMode::Latch, Some("abort")).unwrap(),
+            GripperStallMode::Abort
+        );
+        assert_eq!(
+            resolve_play_gripper_stall_mode(GripperStallMode::Abort, Some("abort")).unwrap(),
+            GripperStallMode::Abort
+        );
+
+        // CLI validate_gains_against_models rejects kd > rs-00 model.kd (5.0) and kp > rs-00 model.kp (500.0).
+        assert!(validate_gains_against_models(&[4], &[model("rs-00")], &[50.0], &[8.0]).is_err());
+        assert!(validate_gains_against_models(&[4], &[model("rs-00")], &[600.0], &[3.0]).is_err());
+        assert!(validate_gains_against_models(&[2], &[model("rs-06")], &[150.0], &[10.0]).is_ok());
+    }
+
+    #[test]
+    fn p0_8_clamp_u16_unsigned_and_mit_frame_fail_closed_on_non_finite_gains() {
+        assert_eq!(clamp_u16_unsigned(f64::NAN), 0);
+        assert_eq!(clamp_u16_unsigned(f64::INFINITY), 0);
+        assert_eq!(clamp_u16_unsigned(f64::NEG_INFINITY), 0);
+        assert_eq!(clamp_u16_unsigned(-10.0), 0);
+        assert_eq!(clamp_u16_unsigned(0.0), 0);
+        assert_eq!(clamp_u16_unsigned(70_000.0), 0xFFFF);
+
+        let (_id, data) = mit_frame(model("rs-06"), 1, 0.0, f64::NAN, f64::INFINITY, 0.0, 0.0);
+        let kp_u16 = u16::from_be_bytes([data[4], data[5]]);
+        let kd_u16 = u16::from_be_bytes([data[6], data[7]]);
+        assert_eq!(kp_u16, 0, "NaN kp must encode to 0 gain, not mid-scale");
+        assert_eq!(kd_u16, 0, "Inf kd must encode to 0 gain, not mid-scale");
+    }
+
+    #[test]
+    fn p1_1_shutdown_server_state_gracefully_stops_active_teleop() {
+        let state = Arc::new(serve_state(true, "sec"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut lc = state.lifecycle.lock().unwrap();
+            lc.generation = 1;
+            lc.phase = ControlPhase::Starting;
+            lc.kind = Some(ControlKind::Teleop);
+            lc.teleop_cancel = Some(Arc::clone(&cancel));
+        }
+        let (rtx, rrx) = mpsc::sync_channel(1);
+        let s_w = Arc::clone(&state);
+        let c_w = Arc::clone(&cancel);
+        let worker = thread::spawn(move || {
+            let guard = LifecycleGuard::new(
+                Arc::clone(&s_w.lifecycle),
+                Arc::clone(&s_w.lifecycle_cv),
+                1,
+            );
+            let mock = MockBus::new(&[(1, 0.0)]);
+            let res = run_teleop_loop(
+                mock,
+                vec![1],
+                vec![model("rs-00")],
+                vec![50.0],
+                vec![3.0],
+                0,
+                0,
+                &s_w.teleop,
+                &s_w.teleop_wake,
+                &c_w,
+                Some((&s_w.lifecycle, &s_w.lifecycle_cv, 1)),
+                Some(rtx),
+            );
+            guard.finish(res.err().map(|e| e.0));
+        });
+        state.lifecycle.lock().unwrap().teleop_thread = Some((0, worker));
+        rrx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+
+        let (status, body) = shutdown_server_state(&state);
+        assert_eq!(status, 200, "graceful server shutdown must succeed: {body}");
+        assert_eq!(state.lifecycle.lock().unwrap().phase, ControlPhase::Idle);
+        assert!(!state.teleop.lock().unwrap().active);
+    }
+
+    #[test]
+    fn p1_2_teleop_loop_aborts_on_stale_rx_via_latest_telemetry() {
+        let slot = Arc::new(Mutex::new(TeleopSlot {
+            hz: 50,
+            watchdog_ms: 500,
+            max_step_rad: 0.05,
+            feedback_timeout_s: 0.08,
+            ..TeleopSlot::default()
+        }));
+        let wake = Arc::new(Condvar::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (rtx, rrx) = mpsc::sync_channel(1);
+        let slot_t = Arc::clone(&slot);
+        let wake_t = Arc::clone(&wake);
+        let cancel_t = Arc::clone(&cancel);
+        let handle = thread::spawn(move || {
+            let mock = MockBus::new(&[(1, 0.0), (2, 0.0)])
+                .with_reader_mode()
+                .silent_after(2, 4);
+            let _ = run_teleop_loop(
+                mock,
+                vec![1, 2],
+                vec![model("rs-00"), model("rs-00")],
+                vec![50.0, 50.0],
+                vec![3.0, 3.0],
+                0,
+                0,
+                &slot_t,
+                &wake_t,
+                &cancel_t,
+                None,
+                Some(rtx),
+            );
+        });
+        rrx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        handle.join().unwrap();
+
+        let s = slot.lock().unwrap();
+        assert!(!s.active, "teleop must stop on stale RX feedback");
+        assert!(
+            s.fault.as_deref().unwrap_or("").contains("motor 2 feedback stale"),
+            "expected motor 2 RX freshness fault, got {:?}",
+            s.fault
+        );
+    }
+
+    #[test]
+    fn p1_3_serve_default_max_follow_error_and_every_tick_debounced_check_excludes_gripper() {
+        assert!((ServeArgs::default().max_follow_error - DEFAULT_MAX_FOLLOW_ERROR_RAD).abs() < 1e-9);
+        assert!(parse_serve_args(vec!["--max-follow-error".into(), "-0.1".into()]).is_err());
+        match parse_serve_args(vec!["--max-follow-error".into(), "0.4".into()]).unwrap() {
+            Command::Serve(sa) => assert!((sa.max_follow_error - 0.4).abs() < 1e-9),
+            other => panic!("expected Serve, got {other:?}"),
+        }
+
+        // 1. Blocked gripper (> 1 rad error) must NOT trigger arm max_follow_error.
+        let mut wps = Vec::new();
+        for step in 0..=15 {
+            let t = step as f64 / 50.0;
+            let g = 4.90 - 2.0 * (step as f64 / 15.0);
+            wps.push(format!("{{\"t\":{t:.4},\"q\":[0.0,{g:.4}]}}"));
+        }
+        let text = format!(
+            "{{\"format\":\"{TRAJECTORY_FORMAT}\",\"ids\":[1,7],\"control_hz\":50,\"waypoints\":[{}]}}",
+            wps.join(",")
+        );
+        let traj = parse_inline(&text).unwrap();
+        let mock = MockBus::new(&[(1, 0.0), (7, 4.90)]).blocked(7, 4.50);
+        let mut arm = Arm::new(
+            mock,
+            vec![1, 7],
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 4.0],
+            50,
+        );
+        let mut args = Args::default();
+        args.execute = true;
+        args.max_follow_error = 0.20;
+        let mut logged = Vec::new();
+        let mut notes = LogNotes::default();
+        assert_eq!(play(&mut arm, &traj, &args, &mut logged, &mut notes).unwrap(), 0);
+
+        // 2. Blocked arm joint triggers debounced abort within < 0.4s (well under 1s).
+        let mut wps_arm = Vec::new();
+        for step in 0..=20 {
+            let t = step as f64 / 50.0; // 0.40s total
+            let q = 0.60 * (step as f64 / 20.0);
+            wps_arm.push(format!("{{\"t\":{t:.4},\"q\":[{q:.4}]}}"));
+        }
+        let text_arm = format!(
+            "{{\"format\":\"{TRAJECTORY_FORMAT}\",\"ids\":[1],\"control_hz\":50,\"waypoints\":[{}]}}",
+            wps_arm.join(",")
+        );
+        let traj_arm = parse_inline(&text_arm).unwrap();
+        let mock_arm = MockBus::new(&[(1, 0.0)]).blocked_above(1, 0.05);
+        let mut arm2 = Arm::new(
+            mock_arm,
+            vec![1],
+            vec![model("rs-00")],
+            vec![50.0],
+            vec![3.0],
+            50,
+        );
+        let mut notes2 = LogNotes::default();
+        let code = play(&mut arm2, &traj_arm, &args, &mut logged, &mut notes2).unwrap();
+        assert_eq!(code, 1, "blocked arm joint must abort on debounced follow error");
+        let reason = notes2.abort.as_ref().map(|a| a.reason.as_str()).unwrap_or("");
+        assert!(
+            reason.contains("is not following") && reason.contains("consecutive ticks"),
+            "unexpected abort reason: {reason}"
+        );
+    }
+
+    #[test]
+    fn p1_4_teleop_tau_ff_capped_by_model_and_gripper_limit_at_ingress_and_rt_loop() {
+        // Model cap tighter than 50% URDF (j1 with rs-00: urdf*0.5=36, model.torque=17 -> 17).
+        assert!((teleop_tau_ff_limit(1, model("rs-00"), 3.5) - 17.0).abs() < 1e-9);
+        // Gripper cap tighter than both URDF and model (j7: 3.5 Nm).
+        assert!((teleop_tau_ff_limit(7, model("rs-00"), 3.5) - 3.5).abs() < 1e-9);
+
+        // Ingress rejects tau_ff > gripper_max_torque on motor 7 and > model.torque on rs-00 j1.
+        let state = serve_state(true, "sec");
+        {
+            let mut s = state.teleop.lock().unwrap();
+            s.active = true;
+            s.ids = vec![1, 7];
+            s.models = vec![model("rs-00"), model("rs-00")];
+            s.gripper_max_torque = 3.5;
+            s.q_cmd = vec![0.0, 2.0];
+            s.q_target = vec![0.0, 2.0];
+            s.q_meas = vec![0.0, 2.0];
+            s.tau_ff = vec![0.0, 0.0];
+            s.tau_ff_target = vec![0.0, 0.0];
+        }
+        let (st_j1, _) = route(
+            &state,
+            &http_request("POST", "/teleop/setpoint", Some("sec"), r#"{"seq":1,"q":[0.0,2.0],"tau_ff":[20.0,0.0]}"#),
+        );
+        assert_eq!(st_j1, 400, "rs-00 j1 tau_ff=20 must be rejected by model.torque=17");
+        let (st_j7, _) = route(
+            &state,
+            &http_request("POST", "/teleop/setpoint", Some("sec"), r#"{"seq":2,"q":[0.0,2.0],"tau_ff":[0.0,4.0]}"#),
+        );
+        assert_eq!(st_j7, 400, "motor 7 tau_ff=4.0 must be rejected by gripper_max_torque=3.5");
+        let (st_ok, _) = route(
+            &state,
+            &http_request("POST", "/teleop/setpoint", Some("sec"), r#"{"seq":3,"q":[0.0,2.0],"tau_ff":[10.0,3.0]}"#),
+        );
+        assert_eq!(st_ok, 200);
+
+        // RT loop defense-in-depth clamps injected oversized tau_ff_target to gripper_max_torque.
+        let frames_sink = Arc::new(Mutex::new(Vec::new()));
+        let slot = Arc::new(Mutex::new(TeleopSlot {
+            hz: 50,
+            watchdog_ms: 500,
+            max_step_rad: 0.05,
+            gripper_max_torque: 2.0,
+            ..TeleopSlot::default()
+        }));
+        let wake = Arc::new(Condvar::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (rtx, rrx) = mpsc::sync_channel(1);
+        let slot_t = Arc::clone(&slot);
+        let wake_t = Arc::clone(&wake);
+        let cancel_t = Arc::clone(&cancel);
+        let sink_t = Arc::clone(&frames_sink);
+        let handle = thread::spawn(move || {
+            let mock = MockBus::new(&[(7, 2.0)]).with_frames_sink(sink_t);
+            run_teleop_loop(
+                mock,
+                vec![7],
+                vec![model("rs-00")],
+                vec![50.0],
+                vec![4.0],
+                0,
+                0,
+                &slot_t,
+                &wake_t,
+                &cancel_t,
+                None,
+                Some(rtx),
+            )
+            .unwrap();
+        });
+        rrx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        {
+            let mut s = slot.lock().unwrap();
+            s.last_seq = 1;
+            s.last_rx = Instant::now();
+            s.tau_ff_target = vec![12.0]; // bypass ingress directly
+        }
+        thread::sleep(Duration::from_millis(80));
+        cancel.store(true, Ordering::SeqCst);
+        wake.notify_all();
+        handle.join().unwrap();
+
+        let frames = frames_sink.lock().unwrap();
+        assert!(!frames.is_empty());
+        for f in frames.iter().filter(|f| f.device == 7) {
+            assert!(
+                f.torque.abs() <= 2.05,
+                "RT loop must clamp motor 7 tau_ff to gripper_max_torque=2.0 Nm (got {})",
+                f.torque
+            );
+        }
+    }
+
+    #[test]
+    fn p1_5_estop_during_align_delay_and_start_at_ms_holds_gripper() {
+        let traj = parse_inline(
+            r#"{
+                "format": "rebot-joint-trajectory", "ids": [1, 7], "control_hz": 50,
+                "waypoints": [{"t": 0.0, "q": [0.5, 2.0]}, {"t": 0.1, "q": [0.6, 2.0]}]
+            }"#,
+        )
+        .unwrap();
+
+        // 1. E-Stop during align
+        let stop_align = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop_align);
+        let mock1 = MockBus::new(&[(1, 0.0), (7, 2.0)]);
+        let mut arm1 = Arm::new(
+            mock1,
+            vec![1, 7],
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 4.0],
+            50,
+        );
+        arm1.bring_up().unwrap();
+        let trigger1 = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            stop_t.store(true, Ordering::SeqCst);
+        });
+        let mut args1 = Args::default();
+        args1.execute = true;
+        args1.ramp = 0.5;
+        let mut logged = Vec::new();
+        let mut notes = LogNotes::default();
+        let code1 = play_with_stop(&mut arm1, &traj, &args1, &mut logged, &mut notes, &stop_align).unwrap();
+        trigger1.join().unwrap();
+        assert_eq!(code1, 130);
+        assert!(arm1.hold_gripper_on_shutdown, "E-Stop during align must hold gripper");
+        assert!(arm1.disable_on_shutdown, "E-Stop during align must force torque disable");
+
+        // 2. E-Stop during delay
+        let stop_delay = Arc::new(AtomicBool::new(false));
+        let stop_d = Arc::clone(&stop_delay);
+        let mock2 = MockBus::new(&[(1, 0.5), (7, 2.0)]);
+        let mut arm2 = Arm::new(
+            mock2,
+            vec![1, 7],
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 4.0],
+            50,
+        );
+        arm2.bring_up().unwrap();
+        let trigger2 = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            stop_d.store(true, Ordering::SeqCst);
+        });
+        let mut args2 = Args::default();
+        args2.execute = true;
+        args2.delay = 2.0;
+        let code2 = play_with_stop(&mut arm2, &traj, &args2, &mut logged, &mut notes, &stop_delay).unwrap();
+        trigger2.join().unwrap();
+        assert_eq!(code2, 130);
+        assert!(arm2.hold_gripper_on_shutdown, "E-Stop during delay must hold gripper");
+        assert!(arm2.disable_on_shutdown);
+
+        // 3. E-Stop during start_at_ms
+        let stop_start = Arc::new(AtomicBool::new(false));
+        let stop_s = Arc::clone(&stop_start);
+        let mock3 = MockBus::new(&[(1, 0.5), (7, 2.0)]);
+        let mut arm3 = Arm::new(
+            mock3,
+            vec![1, 7],
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 4.0],
+            50,
+        );
+        arm3.bring_up().unwrap();
+        let trigger3 = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            stop_s.store(true, Ordering::SeqCst);
+        });
+        let mut args3 = Args::default();
+        args3.execute = true;
+        args3.start_at_ms = Some(unix_now_ms() + 2_000);
+        let code3 = play_with_stop(&mut arm3, &traj, &args3, &mut logged, &mut notes, &stop_start).unwrap();
+        trigger3.join().unwrap();
+        assert_eq!(code3, 130);
+        assert!(arm3.hold_gripper_on_shutdown, "E-Stop during start_at_ms must hold gripper");
+        assert!(arm3.disable_on_shutdown);
+    }
+
+    #[test]
+    fn p1_6_reserved_stop_slots_and_short_header_timeout() {
+        let state = Arc::new(serve_state(true, "sec"));
+        let send_over_loopback = |raw: &str, stop_only: bool, timeout: Duration| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let st = Arc::clone(&state);
+            let srv = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = handle_connection_with_mode(&mut stream, &st, stop_only, timeout);
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            if !raw.is_empty() {
+                client.write_all(raw.as_bytes()).unwrap();
+                client.flush().unwrap();
+            }
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            srv.join().unwrap();
+            resp
+        };
+
+        // Reserved stop-only slot rejects GET /health and POST /play with 503...
+        let r_health = send_over_loopback(
+            "GET /health HTTP/1.1\r\nHost: x\r\n\r\n",
+            true,
+            HEADER_READ_TIMEOUT,
+        );
+        assert!(r_health.starts_with("HTTP/1.1 503"), "expected 503 on stop-only slot: {r_health}");
+        let r_play = send_over_loopback(
+            "POST /play HTTP/1.1\r\nX-Rebot-Token: sec\r\nContent-Length: 2\r\n\r\n{}",
+            true,
+            HEADER_READ_TIMEOUT,
+        );
+        assert!(r_play.starts_with("HTTP/1.1 503"), "expected 503 on stop-only slot: {r_play}");
+
+        // ...while allowing POST /stop and POST /teleop/stop through!
+        let r_stop = send_over_loopback(
+            "POST /stop HTTP/1.1\r\nX-Rebot-Token: sec\r\nContent-Length: 0\r\n\r\n",
+            true,
+            HEADER_READ_TIMEOUT,
+        );
+        assert!(r_stop.starts_with("HTTP/1.1 200"), "POST /stop must pass on reserved slot: {r_stop}");
+        let r_tstop = send_over_loopback(
+            "POST /teleop/stop HTTP/1.1\r\nX-Rebot-Token: sec\r\nContent-Length: 0\r\n\r\n",
+            true,
+            HEADER_READ_TIMEOUT,
+        );
+        assert!(
+            r_tstop.starts_with("HTTP/1.1 200"),
+            "POST /teleop/stop must pass on reserved slot: {r_tstop}"
+        );
+
+        // Slow-loris header client times out with 408 instead of hogging a slot indefinitely.
+        let t0 = Instant::now();
+        let r_slow = send_over_loopback("GET /he", false, Duration::from_millis(80));
+        assert!(
+            r_slow.starts_with("HTTP/1.1 408"),
+            "stalled header must return 408, got: {r_slow}"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn p1_7_bring_up_cancellation_and_decode_position_reply_validation() {
+        // 1. Pre-cancelled bring-up enables zero motors.
+        let cancel_pre = AtomicBool::new(true);
+        let mock1 = MockBus::new(&[(1, 0.0), (2, 0.1)]);
+        let mut arm1 = Arm::new(
+            mock1,
+            vec![1, 2],
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 3.0],
+            30,
+        );
+        assert!(arm1.bring_up_cancellable(&cancel_pre).is_err());
+        assert!(!arm1.is_enabled());
+        assert!(arm1.bus.enabled.borrow().is_empty());
+
+        // 2. Mid-bring-up cancellation after motor 1 enables disables motor 1 and never enables motor 2.
+        let cancel_mid = Arc::new(AtomicBool::new(false));
+        let mock2 = MockBus::new(&[(1, 0.0), (2, 0.1)])
+            .with_cancel_after_enable(1, Arc::clone(&cancel_mid));
+        let mut arm2 = Arm::new(
+            mock2,
+            vec![1, 2],
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 3.0],
+            30,
+        );
+        assert!(arm2.bring_up_cancellable(&cancel_mid).is_err());
+        assert!(!arm2.is_enabled());
+        assert!(arm2.bus.enabled.borrow().is_empty(), "motor 1 must be disabled on cancel");
+        assert_eq!(*arm2.bus.disabled_ids.borrow(), vec![1], "only motor 1 was enabled and disabled");
+
+        // 3. decode_position_reply verifies frame.len >= 8 and PARAM_MECHANICAL_POSITION (0x7019).
+        let pos_id = ext_id(COMM_READ_PARAMETER, 1, HOST_ID);
+        let mut valid_data = [0u8; 8];
+        valid_data[0..2].copy_from_slice(&PARAM_MECHANICAL_POSITION.to_le_bytes());
+        valid_data[4..8].copy_from_slice(&1.25_f32.to_le_bytes());
+        let valid_frame = Frame { id: pos_id, len: 8, data: valid_data };
+        assert!((decode_position_reply(1, valid_frame).unwrap().unwrap() - 1.25).abs() < 1e-6);
+
+        // Truncated frame (len < 8) ignored.
+        let short_frame = Frame { id: pos_id, len: 4, data: valid_data };
+        assert!(decode_position_reply(1, short_frame).unwrap().is_none());
+
+        // Wrong parameter index (e.g. PARAM_CAN_TIMEOUT = 0x7028) ignored.
+        let mut wrong_idx = valid_data;
+        wrong_idx[0..2].copy_from_slice(&PARAM_CAN_TIMEOUT.to_le_bytes());
+        let wrong_frame = Frame { id: pos_id, len: 8, data: wrong_idx };
+        assert!(decode_position_reply(1, wrong_frame).unwrap().is_none());
+
+        // Non-finite f32 rejected as Err.
+        let mut nan_data = valid_data;
+        nan_data[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
+        let nan_frame = Frame { id: pos_id, len: 8, data: nan_data };
+        assert!(decode_position_reply(1, nan_frame).is_err());
+
+        // Fault report rejected as Err.
+        let fault_frame = Frame {
+            id: ext_id(COMM_FAULT_REPORT, 1, HOST_ID),
+            len: 8,
+            data: [0; 8],
+        };
+        assert!(decode_position_reply(1, fault_frame).is_err());
     }
 }

@@ -50,6 +50,7 @@ from .common import (
     stage_in_front,
     target_hover,
     target_tip_offset,
+    validate_ik_tolerances,
     validate_target_meta,
     work_orientation,
 )
@@ -85,6 +86,7 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
     ticks. The capsule gate sees the filleted path, and the chain is paced by
     the same speed policy as a plain leg.
     """
+    validate_ik_tolerances(options)
     if not isinstance(targets, (list, tuple)) or not targets:
         raise PlanError("a marker sequence needs at least one target")
     if len(targets) > 20:
@@ -308,8 +310,15 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
     unpark = {1: math.radians(options.unpark_j2), 2: math.radians(options.unpark_j3)}
     unparked = any(abs(value) > 1e-9 for value in unpark.values())
     if unparked:
+        q_unpark = q_start.copy()
+        for k, v in unpark.items():
+            q_unpark[k] += v
+        if not sweep.path_safe(q_start, q_unpark):
+            raise PlanError("the unpark leg dips within a link radius of the worktop or self-collides")
         seed = joint_leg(q.copy(), unpark, options.unpark_s, "unpark", gripper)
         _, R0, _ = _fk_with_data(model, ik_data, frame, seed)
+    elif not waypoints:
+        append(q.copy(), gripper)
     start_seed = seed.copy()
 
     yaw_degrees = []
@@ -731,7 +740,10 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
     q_last = np.array(waypoints[-1]["q"][:n_arm], dtype=float)
     q_home = np.array(q_start[:n_arm], dtype=float)
     q_unpark = np.array(start_seed[:n_arm], dtype=float)
-    if unparked and float(np.max(np.abs(q_unpark - q_home))) > 1e-4 and sweep.path_safe(q_last, q_unpark):
+    if (unparked
+            and float(np.max(np.abs(q_unpark - q_home))) > 1e-4
+            and sweep.path_safe(q_last, q_unpark)
+            and sweep.path_safe(q_unpark, q_home)):
         joint_leg(q_last, {index: q_unpark[index] - q_last[index] for index in range(n_arm)},
                   sweep.seconds_for(q_last, q_unpark), "return", gripper)
         park_s = max(1.0, sweep.seconds_for(q_unpark, q_home))
@@ -806,6 +818,8 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
     waypoints = compensate_waypoints(waypoints, options, model, n_arm, lower, upper,
                                      dyn_data=dyn_data,
                                      vertical_entry=vertical_entry)
+    if not sweep.samples_safe(wp["q"][:n_arm] for wp in waypoints):
+        raise PlanError("sag-compensated trajectory violates worktop or self-collision clearance")
     total_t = float(state["t"])
     grasp_checks = []
     for marker, close_end_t, target_q in grasp_raw:

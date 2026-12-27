@@ -214,18 +214,27 @@ def transform(rotation=None, translation=(0.0, 0.0, 0.0)):
 
 
 def rotation_error(r_current, r_target):
-    """Axis-angle of (R_target @ R_current^T), as a 3-vector."""
-    r_err = r_target @ r_current.T
-    cos_angle = np.clip((np.trace(r_err) - 1.0) / 2.0, -1.0, 1.0)
-    angle = np.arccos(cos_angle)
+    """Axis-angle of (R_target @ R_current^T), as a 3-vector (singularity-free at pi)."""
+    r_err = np.asarray(r_target, dtype=float) @ np.asarray(r_current, dtype=float).T
+    cos_angle = float(np.clip((np.trace(r_err) - 1.0) / 2.0, -1.0, 1.0))
+    angle = float(np.arccos(cos_angle))
     if angle < 1e-9:
         return np.zeros(3)
-    axis = np.array([
+    skew_vec = np.array([
         r_err[2, 1] - r_err[1, 2],
         r_err[0, 2] - r_err[2, 0],
         r_err[1, 0] - r_err[0, 1],
-    ]) / (2.0 * np.sin(angle))
-    return axis * angle
+    ], dtype=float)
+    if abs(np.pi - angle) < 1e-4 or float(np.linalg.norm(skew_vec)) < 1e-7:
+        sym = 0.5 * (r_err + r_err.T)
+        eigvals, eigvecs = np.linalg.eigh(sym)
+        axis = eigvecs[:, int(np.argmax(eigvals))]
+        axis_norm = float(np.linalg.norm(axis))
+        axis = np.array([1.0, 0.0, 0.0], dtype=float) if axis_norm < 1e-12 else (axis / axis_norm)
+        if float(skew_vec @ axis) < 0.0:
+            axis = -axis
+        return axis * angle
+    return (skew_vec / (2.0 * np.sin(angle))) * angle
 
 
 # --------------------------------------------------------------------------- #
@@ -389,8 +398,11 @@ def ik(target, seed, tol_pos=1e-4, tol_rot=1e-3, max_iters=200, damping=0.02,
     error counts like 0.5 m of position error.
     """
     seed = np.asarray(seed, dtype=float)
-    if seed.shape != (DOF,):
-        raise ValueError("expected %d joint angles, got %s" % (DOF, seed.shape))
+    if seed.shape != (DOF,) or not np.all(np.isfinite(seed)):
+        raise ValueError("expected %d finite joint angles for seed, got %s" % (DOF, seed.shape))
+    target = np.asarray(target, dtype=float)
+    if target.shape != (4, 4) or not np.all(np.isfinite(target)):
+        raise ValueError("expected finite 4x4 target transform")
     seed = np.clip(seed, LIMITS[:, 0], LIMITS[:, 1])
 
     # The margin keeps the solution away from the stops, but it must never push
@@ -404,7 +416,10 @@ def ik(target, seed, tol_pos=1e-4, tol_rot=1e-3, max_iters=200, damping=0.02,
     low = np.minimum(LIMITS[:, 0] + margin, seed)
     high = np.maximum(LIMITS[:, 1] - margin, seed)
     if anchor is not None:
-        anchor = np.clip(np.asarray(anchor, dtype=float), LIMITS[:, 0], LIMITS[:, 1])
+        anchor = np.asarray(anchor, dtype=float)
+        if anchor.shape != (DOF,) or not np.all(np.isfinite(anchor)):
+            raise ValueError("expected %d finite joint angles for anchor" % DOF)
+        anchor = np.clip(anchor, LIMITS[:, 0], LIMITS[:, 1])
         low = np.minimum(low, anchor)
         high = np.maximum(high, anchor)
 
@@ -505,7 +520,9 @@ def validate_config(cfg):
     """Strict schema and domain check for a `world.arm_config` document.
 
     Rejects unknown top-level or nested keys, non-finite numbers, inverted
-    limits, invalid `joint_direction` (must be +1/-1), and negative `tau_scale`.
+    limits, invalid `joint_direction` (must be +1/-1), negative `tau_scale`,
+    and invalid `link_radii`, `collision`, `link_inertials`, `gripper`, `motion`,
+    `tool`, and `calibration` parameters.
     """
     if not isinstance(cfg, dict):
         raise ValueError("arm config must be a dict")
@@ -520,24 +537,123 @@ def validate_config(cfg):
             bad = set(sub.keys()) - allowed
             if bad:
                 raise ValueError("unknown arm config %s key(s): %s" % (group, ", ".join(sorted(bad))))
+
+    def _finite_float(val, label):
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError("arm config %s must be a finite number" % label)
+        f = float(val)
+        if not np.isfinite(f):
+            raise ValueError("arm config %s must be finite" % label)
+        return f
+
     if "gravity" in cfg:
-        g = float(cfg["gravity"])
-        if not np.isfinite(g):
-            raise ValueError("arm config gravity must be finite")
+        g = _finite_float(cfg["gravity"], "gravity")
+        if g < 0.0:
+            raise ValueError("arm config gravity must be >= 0")
     if "limits" in cfg:
         lims = cfg["limits"]
-        if len(lims) != DOF:
+        if not isinstance(lims, (list, tuple)) or len(lims) != DOF:
             raise ValueError("arm config limits must have %d pairs" % DOF)
         for j, pair in enumerate(lims):
-            if len(pair) != 2:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
                 raise ValueError("arm config limits[%d] must be [lo, hi]" % j)
-            lo, hi = float(pair[0]), float(pair[1])
-            if not (np.isfinite(lo) and np.isfinite(hi)) or lo > hi:
+            lo = _finite_float(pair[0], "limits[%d][0]" % j)
+            hi = _finite_float(pair[1], "limits[%d][1]" % j)
+            if lo > hi:
                 raise ValueError("arm config limits[%d] invalid: [%r, %r]" % (j, lo, hi))
     if "tau_scale" in cfg:
         validate_tau_scale(cfg["tau_scale"])
     if "joint_direction" in cfg:
         validate_joint_direction(cfg["joint_direction"])
+    if "link_radii" in cfg:
+        radii = cfg["link_radii"]
+        if not isinstance(radii, (list, tuple)) or len(radii) != len(LINK_RADII):
+            raise ValueError("arm config link_radii must have %d entries" % len(LINK_RADII))
+        for idx, r in enumerate(radii):
+            rv = _finite_float(r, "link_radii[%d]" % idx)
+            if rv <= 0.0 or rv > 0.5:
+                raise ValueError("arm config link_radii[%d] must be in (0, 0.5] m, got %r" % (idx, rv))
+    if "collision" in cfg:
+        col = cfg["collision"]
+        if "clearance" in col:
+            clr = _finite_float(col["clearance"], "collision.clearance")
+            if clr < 0.0 or clr > 0.5:
+                raise ValueError("arm config collision.clearance must be in [0, 0.5] m, got %r" % clr)
+        if "link_radius_max" in col:
+            lrm = _finite_float(col["link_radius_max"], "collision.link_radius_max")
+            if lrm <= 0.0 or lrm > 3.0:
+                raise ValueError("arm config collision.link_radius_max must be in (0, 3.0] m, got %r" % lrm)
+    if "link_inertials" in cfg:
+        inerts = cfg["link_inertials"]
+        if not isinstance(inerts, (list, tuple)) or len(inerts) != len(LINK_INERTIALS):
+            raise ValueError("arm config link_inertials must have %d entries" % len(LINK_INERTIALS))
+        for idx, entry in enumerate(inerts):
+            if not isinstance(entry, (list, tuple)) or len(entry) != 3:
+                raise ValueError("arm config link_inertials[%d] must be [name, mass, [x,y,z]]" % idx)
+            name, mass, com = entry
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("arm config link_inertials[%d] name must be a non-empty string" % idx)
+            mv = _finite_float(mass, "link_inertials[%d].mass" % idx)
+            if mv < 0.0 or mv > 50.0:
+                raise ValueError("arm config link_inertials[%d].mass out of range [0, 50] kg" % idx)
+            if not isinstance(com, (list, tuple)) or len(com) != 3:
+                raise ValueError("arm config link_inertials[%d].com must have 3 coordinates" % idx)
+            for c_i, cv in enumerate(com):
+                _finite_float(cv, "link_inertials[%d].com[%d]" % (idx, c_i))
+    if "tool" in cfg:
+        tool = cfg["tool"]
+        for key in ("xyz", "rpy"):
+            if key in tool:
+                vec = tool[key]
+                if not isinstance(vec, (list, tuple)) or len(vec) != 3:
+                    raise ValueError("arm config tool.%s must have 3 coordinates" % key)
+                for c_i, cv in enumerate(vec):
+                    _finite_float(cv, "tool.%s[%d]" % (key, c_i))
+    if "gripper" in cfg:
+        grip = cfg["gripper"]
+        for k, v in grip.items():
+            _finite_float(v, "gripper.%s" % k)
+        if "rad_per_mm" in grip:
+            rpm = _finite_float(grip["rad_per_mm"], "gripper.rad_per_mm")
+            if rpm <= 0.0:
+                raise ValueError("arm config gripper.rad_per_mm must be > 0, got %r" % rpm)
+        if "motor7_open" in grip and "motor7_closed" in grip:
+            if float(grip["motor7_open"]) <= float(grip["motor7_closed"]):
+                raise ValueError("arm config gripper.motor7_open must be > motor7_closed")
+    if "motion" in cfg:
+        mot = cfg["motion"]
+        pos_keys = (
+            "peak_speed", "min_cruise_speed", "min_seconds", "max_seconds",
+            "gripper_peak_speed", "default_hz", "max_joint_step", "ramp_s",
+            "chain_line_samples", "chain_fillet_samples",
+        )
+        nonneg_keys = (
+            "default_min_z", "sag_limit_rad", "tau_sag_scale", "vertical_sag_scale",
+            "limit_tol", "corner_radius_rad",
+        )
+        for k, v in mot.items():
+            fv = _finite_float(v, "motion.%s" % k)
+            if k in pos_keys and fv <= 0.0:
+                raise ValueError("arm config motion.%s must be > 0, got %r" % (k, fv))
+            if k in nonneg_keys and fv < 0.0:
+                raise ValueError("arm config motion.%s must be >= 0, got %r" % (k, fv))
+        if "default_hz" in mot and not (5.0 <= float(mot["default_hz"]) <= 200.0):
+            raise ValueError("arm config motion.default_hz must be in [5, 200]")
+        if "max_joint_step" in mot and float(mot["max_joint_step"]) > 1.0:
+            raise ValueError("arm config motion.max_joint_step must be <= 1.0 rad")
+        if "min_seconds" in mot and "max_seconds" in mot:
+            if float(mot["min_seconds"]) > float(mot["max_seconds"]):
+                raise ValueError("arm config motion.min_seconds must be <= max_seconds")
+    if "calibration" in cfg:
+        cal = cfg["calibration"]
+        if "min_poses" in cal:
+            mp = _finite_float(cal["min_poses"], "calibration.min_poses")
+            if mp < 4:
+                raise ValueError("arm config calibration.min_poses must be >= 4")
+        if "max_camera_m" in cal and _finite_float(cal["max_camera_m"], "calibration.max_camera_m") <= 0.0:
+            raise ValueError("arm config calibration.max_camera_m must be > 0")
+        if "max_tip_m" in cal and _finite_float(cal["max_tip_m"], "calibration.max_tip_m") <= 0.0:
+            raise ValueError("arm config calibration.max_tip_m must be > 0")
 
 
 def apply_config(cfg):

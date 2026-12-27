@@ -153,6 +153,10 @@
   button.action.primary { background: var(--accent); border-color: var(--accent); color: #04121f; }
   button.action.primary:disabled { background: #1b2027; color: var(--dim); border-color: var(--line); }
   button.action.stop { border-color: #6b2b2b; color: #ff9b9b; background: #211518; }
+  button.action.estop {
+    position: relative; z-index: 120;
+    border-color: #ff6b6b; color: #fff; background: #7a141c; font-weight: 700;
+  }
   button.action.small { padding: 10px 13px; font-weight: 500; min-width: 0; flex: 0 0 auto; }
   details { color: var(--dim); font-size: 12.5px; }
   summary { cursor: pointer; }
@@ -197,6 +201,7 @@
   </div>
   <div class="row">
     <button class="action primary" id="start">Start streaming</button>
+    <button class="action small estop" id="stopAll" type="button" title="Emergency stop all connected arms">STOP</button>
     <button class="action small" id="moreBtn" type="button" aria-expanded="false">⋯ More</button>
   </div>
   <div class="drawer" id="moreDrawer" hidden>
@@ -249,6 +254,7 @@ const stage = $("#stage");
 const hint = $("#hint");
 const logBox = $("#log");
 const startButton = $("#start");
+const stopAllButton = $("#stopAll");
 const shotButton = $("#shot");
 const undoButton = $("#undo");
 const markerActionsRow = $("#markerActions");
@@ -1101,8 +1107,39 @@ function applySequenceAdvice(advice) {
   return null;
 }
 
+let stopGen = 0;
+
+window.addEventListener("rebot:estop", () => {
+  stopGen += 1;
+});
+
+async function triggerEmergencyStop() {
+  stopGen += 1;
+  log("sending emergency /stop to all arms…", "bad");
+  try {
+    const resp = await api("/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ arm: "all" }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data.ok === false) {
+      log("E-STOP FAILED (" + escapeHtml(data.error || ("HTTP " + resp.status))
+        + ") — CUT POWER / USE PHYSICAL E-STOP!", "bad");
+      return false;
+    }
+    log("emergency stop acknowledged (all arms)", "warn");
+    return true;
+  } catch (err) {
+    log("E-STOP FAILED (" + escapeHtml((err && err.message) || String(err))
+      + ") — CUT POWER / USE PHYSICAL E-STOP!", "bad");
+    return false;
+  }
+}
+
 async function startSequence(options) {
   if (state.busy || !state.track || markersOverlay.count === 0) return;
+  const myStopGen = stopGen;
   const reverse = Boolean(options && options.reverse);
   const targets = reverse ? markersOverlay.reversedTargets : markersOverlay.targets;
   const prefix = reverse ? "undo: " : "";
@@ -1145,6 +1182,10 @@ async function startSequence(options) {
       log("execution is off on the host; the trajectory is written to out/ only", "warn");
       return;
     }
+    if (myStopGen !== stopGen) {
+      log("aborted before /execute: emergency stop was triggered during planning", "bad");
+      return;
+    }
     state.busyText = "Moving...";
     updateStartButton();
     log(prefix + "starting " + plan.id + " on the arm", "warn");
@@ -1170,6 +1211,19 @@ async function startSequence(options) {
     updateStartButton();
   }
 }
+
+if (stopAllButton) {
+  stopAllButton.addEventListener("click", () => {
+    triggerEmergencyStop();
+  });
+}
+window.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && state.busy) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    triggerEmergencyStop();
+  }
+}, true);
 
 startButton.addEventListener("click", () => {
   if (state.busy) {

@@ -27,13 +27,15 @@ from .common import (
     _cam_slot,
     _hook,
     _normalize_cam,
-    _planner_arms,
     _remember_execution,
     _remember_plan,
     _remember_plan_group,
     _resolve_cam_calibration,
+    bump_stop_epoch,
+    get_stop_epoch,
     locate_options,
     materialize_capture_frame,
+    parse_strict_bool,
     planner_call,
     resolve_calibration,
     stream_turn,
@@ -186,12 +188,126 @@ def target_tip(target, index):
     return point
 
 
+DEFAULT_MAX_REACH = 0.75
+DEFAULT_MAX_Z = 0.95
+MAX_IK_POS_TOL = 0.015
+_B601_ALLOWED_OPTIONS = frozenset({
+    "hz", "approach", "approach_s", "slide_s", "grasp_q", "close_width_mm",
+    "open_q", "grasp_s", "hold_s", "lift", "lift_s", "return_s",
+    "tool_axis", "entry", "yaw", "payload", "min_z", "max_z", "max_reach",
+    "no_return", "unpark_j2", "unpark_j3", "unpark_s",
+    "ik_pos_tol", "ik_angle_tol", "quiet", "transit_lift_m",
+})
+_SO101_ALLOWED_OPTIONS = _B601_ALLOWED_OPTIONS | frozenset({
+    "move_s", "gripper_s", "approach_dir", "wrist_roll_rad",
+    "pitch_down_deg", "start_delay_s", "home_q", "return_home_q",
+})
+_DISALLOWED_CLIENT_OPTIONS = frozenset({"urdf", "calib_dir", "extra", "hover", "hover_m", "tip_m"})
+_POSITIVE_DURATIONS = ("approach_s", "slide_s", "grasp_s", "lift_s", "return_s", "unpark_s", "move_s", "gripper_s")
+
+
 def _is_vertical_request(app, body) -> bool:
     opts = body.get("options") if isinstance(body, dict) else None
     opts = opts if isinstance(opts, dict) else {}
-    axis = str(opts.get("tool_axis") or app["tool_axis"])
-    entry = str(opts.get("entry") or ("vertical" if axis == "x+" else "front"))
-    return axis == "x+" or entry == "vertical"
+    axis = str(opts.get("tool_axis") or app["tool_axis"]).strip()
+    raw_entry = opts.get("entry")
+    entry = str(raw_entry).strip().lower() if raw_entry is not None else ""
+    return (axis == "x+") and (entry in ("", "auto", "vertical"))
+
+
+def _sanitize_client_options(
+    raw_opts,
+    *,
+    is_b601: bool,
+    host_floor: float,
+) -> dict:
+    """Validate client-supplied `options` against an allowlist and monotonic safety clamps."""
+    if raw_opts is None:
+        return {}
+    if not isinstance(raw_opts, dict):
+        raise web.HTTPBadRequest(text="'options' must be a JSON object")
+    allowed = _B601_ALLOWED_OPTIONS if is_b601 else _SO101_ALLOWED_OPTIONS
+    cleaned: dict = {}
+    for key, val in raw_opts.items():
+        if key in _DISALLOWED_CLIENT_OPTIONS or key not in allowed:
+            raise web.HTTPBadRequest(text="option %r is not allowed" % key)
+        if key in ("no_return", "quiet"):
+            if not isinstance(val, bool):
+                raise web.HTTPBadRequest(text="option %r must be a boolean" % key)
+            cleaned[key] = val
+            continue
+        if key in ("tool_axis", "entry", "approach_dir"):
+            if not isinstance(val, str):
+                raise web.HTTPBadRequest(text="option %r must be a string" % key)
+            cleaned[key] = val
+            continue
+        if key in ("home_q", "return_home_q"):
+            if not isinstance(val, list) or not all(
+                not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+                for v in val
+            ):
+                raise web.HTTPBadRequest(text="option %r must be a list of finite numbers" % key)
+            cleaned[key] = [float(v) for v in val]
+            continue
+        if key == "close_width_mm" and val is None:
+            cleaned[key] = None
+            continue
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise web.HTTPBadRequest(text="option %r must be a finite number" % key)
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise web.HTTPBadRequest(text="option %r must be finite" % key)
+        if key == "min_z":
+            cleaned[key] = max(fval, float(host_floor))
+        elif key == "max_reach":
+            if fval <= 0.0:
+                raise web.HTTPBadRequest(text="option 'max_reach' must be > 0")
+            cleaned[key] = min(fval, DEFAULT_MAX_REACH)
+        elif key == "max_z":
+            if fval <= 0.0:
+                raise web.HTTPBadRequest(text="option 'max_z' must be > 0")
+            cleaned[key] = min(fval, DEFAULT_MAX_Z)
+        elif key == "ik_pos_tol":
+            if fval <= 0.0:
+                raise web.HTTPBadRequest(text="option 'ik_pos_tol' must be > 0")
+            cleaned[key] = min(fval, MAX_IK_POS_TOL)
+        elif key == "ik_angle_tol":
+            if fval <= 0.0:
+                raise web.HTTPBadRequest(text="option 'ik_angle_tol' must be > 0")
+            cleaned[key] = min(fval, 5.0)
+        elif key in _POSITIVE_DURATIONS:
+            if fval <= 0.0 or fval > 60.0:
+                raise web.HTTPBadRequest(text="option %r must be in (0, 60] seconds" % key)
+            cleaned[key] = fval
+        elif key == "hold_s":
+            if fval < 0.0 or fval > 300.0:
+                raise web.HTTPBadRequest(text="option 'hold_s' must be in [0, 300] seconds")
+            cleaned[key] = fval
+        elif key == "hz":
+            if fval < 10.0 or fval > 250.0:
+                raise web.HTTPBadRequest(text="option 'hz' must be in [10, 250]")
+            cleaned[key] = fval
+        elif key == "approach":
+            if fval < 0.0 or fval > 0.30:
+                raise web.HTTPBadRequest(text="option 'approach' must be in [0, 0.30] m")
+            cleaned[key] = fval
+        elif key == "lift":
+            if fval < 0.0 or fval > 0.40:
+                raise web.HTTPBadRequest(text="option 'lift' must be in [0, 0.40] m")
+            cleaned[key] = fval
+        elif key == "transit_lift_m":
+            if fval < 0.0 or fval > 0.40:
+                raise web.HTTPBadRequest(text="option 'transit_lift_m' must be in [0, 0.40] m")
+            cleaned[key] = fval
+        elif key == "start_delay_s":
+            if fval < 0.0 or fval > 120.0:
+                raise web.HTTPBadRequest(text="option 'start_delay_s' must be in [0, 120] s")
+            cleaned[key] = fval
+        else:
+            cleaned[key] = fval
+    if "max_z" in cleaned and cleaned["max_z"] < cleaned.get("min_z", float(host_floor)):
+        raise web.HTTPBadRequest(text="option 'max_z' must be >= 'min_z'")
+    return cleaned
 
 
 async def _auto_orient_grasp_targets(app, planner_targets, raw_targets, sid=""):
@@ -335,11 +451,17 @@ def _prepare_arm_sequence_body(
         raise web.HTTPBadRequest(text="hover_m is deprecated; send tip points")
 
     is_b601 = (arm_id == "b601" or not arm_id)
+    raw_opts_in = body.get("options")
+    if raw_opts_in is not None and not isinstance(raw_opts_in, dict):
+        raise web.HTTPBadRequest(text="'options' must be a JSON object")
     if is_b601:
-        min_z = app["vertical_min_z"] if _is_vertical_request(app, body) else app["min_z"]
+        host_floor = float(app["vertical_min_z"]) if _is_vertical_request(app, body) else float(app["min_z"])
     else:
-        raw_opt_min = (body.get("options") or {}).get("min_z") if isinstance(body.get("options"), dict) else None
-        min_z = float(raw_opt_min) if raw_opt_min is not None else (float(app["plane_z"]) + 0.005)
+        host_floor = float(app["plane_z"]) + 0.005
+
+    sanitized_opts = _sanitize_client_options(raw_opts_in, is_b601=is_b601, host_floor=host_floor)
+    min_z = float(sanitized_opts.get("min_z", host_floor))
+    min_z = max(min_z, host_floor)
 
     tips = [target_tip(target, index) for index, target in enumerate(targets, start=1)]
     tap_heights = [tip[2] - float(app["plane_z"]) for tip in tips]
@@ -380,13 +502,16 @@ def _prepare_arm_sequence_body(
                              % (index, via_index, point[2], min_z),
                 }
 
+    raw_yaw = body.get("yaw", app["yaw"])
+    if isinstance(raw_yaw, bool) or not isinstance(raw_yaw, (int, float)) or not math.isfinite(float(raw_yaw)):
+        raise web.HTTPBadRequest(text="'yaw' must be a finite number")
     plan_options = {
         "tool_axis": app["tool_axis"],
-        "yaw": float(body.get("yaw", app["yaw"])),
+        "yaw": float(raw_yaw),
         "min_z": min_z,
     }
-    plan_options.update(body.get("options") or {})
-    plan_options["min_z"] = min_z
+    plan_options.update(sanitized_opts)
+    plan_options["min_z"] = max(float(plan_options.get("min_z", min_z)), min_z)
     planner_targets = [compact_target(tip, target)
                        for tip, target in zip(tips, targets)]
 
@@ -396,7 +521,12 @@ def _prepare_arm_sequence_body(
     # `via: []` or `transit_lift_m: 0` to opt out), insert elevated via points.
     raw_lift = body.get("transit_lift_m")
     if raw_lift is None:
-        raw_lift = (body.get("options") or {}).get("transit_lift_m")
+        raw_lift = sanitized_opts.get("transit_lift_m")
+    else:
+        if isinstance(raw_lift, bool) or not isinstance(raw_lift, (int, float)) or not math.isfinite(float(raw_lift)):
+            raise web.HTTPBadRequest(text="'transit_lift_m' must be a finite number")
+        if not (0.0 <= float(raw_lift) <= 0.40):
+            raise web.HTTPBadRequest(text="'transit_lift_m' must be in [0, 0.40] m")
     default_lift = 0.16 if is_b601 else 0.11
     lift_z = default_lift if raw_lift is None else float(raw_lift)
     plan_options.pop("transit_lift_m", None)
@@ -867,13 +997,18 @@ async def handle_plan(request: web.Request) -> web.Response:
             "target": target,
         }, status=422)
 
+    sanitized_opts = _sanitize_client_options(body.get("options"), is_b601=True, host_floor=float(min_z))
+    raw_yaw = body.get("yaw", app["yaw"])
+    if isinstance(raw_yaw, bool) or not isinstance(raw_yaw, (int, float)) or not math.isfinite(float(raw_yaw)):
+        raise web.HTTPBadRequest(text="'yaw' must be a finite number")
     plan_options = {
         "tool_axis": app["tool_axis"],
-        "yaw": float(body.get("yaw", app["yaw"])),
-        "min_z": min_z,
+        "yaw": float(raw_yaw),
+        "min_z": max(float(sanitized_opts.get("min_z", min_z)), float(min_z)),
     }
-    plan_options.update(body.get("options") or {})
-    plan_options["min_z"] = min_z
+    plan_options.update(sanitized_opts)
+    plan_options["min_z"] = max(float(plan_options.get("min_z", min_z)), float(min_z))
+    plan_options.pop("transit_lift_m", None)
 
     status, payload = await _hook("planner_call", planner_call)(app, "/plan", {
         "targets": [compact_target(tip, {"pixel": target.get("pixel"),
@@ -906,6 +1041,44 @@ async def handle_plan(request: web.Request) -> web.Response:
     })
 
 
+def _resolve_plan_arm_for_execute(app, plan_id: str, req_arm: str) -> str:
+    """Resolve the target arm for `/execute` without hardcoding b601 for SO-101 plans (P0-4)."""
+    rec_plan = (app.get("recent_plans") or {}).get(plan_id) or {}
+    rec_arm = str(rec_plan.get("arm_id") or "").strip().lower()
+    if req_arm and rec_arm and req_arm != rec_arm:
+        raise web.HTTPConflict(
+            text="requested arm '%s' disagrees with plan %s arm '%s'" % (req_arm, plan_id, rec_arm)
+        )
+    if req_arm:
+        return req_arm
+    if rec_arm:
+        return rec_arm
+    out_dir = app.get("out_dir")
+    if out_dir is not None and CAPTURE_ID.match(plan_id):
+        out_file = Path(out_dir) / (plan_id + ".json")
+        if out_file.is_file():
+            try:
+                doc = json.loads(out_file.read_text(encoding="utf-8"))
+                doc_arm = str(doc.get("arm_id") or doc.get("arm_kind") or "").strip().lower()
+                if doc_arm:
+                    return doc_arm
+            except (OSError, json.JSONDecodeError):
+                pass
+    store = app.get("pg_store")
+    if store is not None and CAPTURE_ID.match(plan_id) and hasattr(store, "read_execution_summary"):
+        try:
+            summary = store.read_execution_summary(plan_id)
+            if isinstance(summary, dict):
+                prow = summary.get("plan") or {}
+                pdoc = summary.get("plan_doc") or {}
+                pg_arm = str(prow.get("arm_id") or pdoc.get("arm_id") or pdoc.get("arm_kind") or "").strip().lower()
+                if pg_arm:
+                    return pg_arm
+        except Exception:  # noqa: BLE001
+            pass
+    return str(app.get("arm_id") or "b601").strip().lower() or "b601"
+
+
 async def handle_execute(request: web.Request) -> web.Response:
     app = request.app
     if not app["execute"]:
@@ -914,13 +1087,23 @@ async def handle_execute(request: web.Request) -> web.Response:
         body = await request.json()
     except json.JSONDecodeError as exc:
         raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="body must be a JSON object")
+    req_shadow = parse_strict_bool(body, "shadow", default=False)
+    host_shadow = os.environ.get("REBOT_SHADOW", "0") == "1"
+    is_shadow = req_shadow or host_shadow
+    start_epoch = get_stop_epoch(app)
+
     sid = request.headers.get("X-Rebot-Session", "")
     plan_id = str(body.get("id") or "")
+    req_arm = str(body.get("arm") or "").strip().lower()
+    resolved_arm = _resolve_plan_arm_for_execute(app, plan_id, req_arm)
 
     # Durable execute -> oracle (PG mode with an activity service configured).
     # The graph owns the whole chain: claim the play (at-most-once), run the
     # isolated execute/extract/detect activity, then fold the verdict. Capture
     # no longer schedules live hold grabs, so nothing here races playback.
+    # P0-2 / P0-4: Never take the B601 workflow path in shadow mode or for non-B601 arms!
     workflow_url = app.get("workflow_url")
     store = app.get("pg_store")
     has_custom_grip = (
@@ -928,7 +1111,14 @@ async def handle_execute(request: web.Request) -> web.Response:
         or body.get("gripper_max_torque") is not None
         or bool(body.get("probe"))
     )
-    if store is not None and workflow_url and CAPTURE_ID.match(plan_id) and not has_custom_grip:
+    if (
+        store is not None
+        and workflow_url
+        and CAPTURE_ID.match(plan_id)
+        and not has_custom_grip
+        and not is_shadow
+        and resolved_arm == "b601"
+    ):
         pg_bridge.ensure_substrate_path()
         import execute_workflow
         # The recording episode is per execution, not per chat session: the
@@ -936,10 +1126,16 @@ async def handle_execute(request: web.Request) -> web.Response:
         # sidebar conversation triggered it.
         episode = "exec-" + plan_id
         play_timeout_s = int(float(os.environ.get("REBOT_PLAY_TIMEOUT", "900")))
+        if get_stop_epoch(app) != start_epoch:
+            return web.json_response(
+                {"ok": False, "id": plan_id, "executed": False, "stopped": True,
+                 "error": "aborted execution: emergency /stop was triggered before launch"},
+                status=409,
+            )
         try:
             receipt = await asyncio.to_thread(
                 execute_workflow.start_execute_workflow,
-                store, plan_id, plan_id, app.get("arm_id", "b601"), episode,
+                store, plan_id, plan_id, resolved_arm, episode,
                 workflow_url, app.get("pg_workspace", "default"),
                 timeout_s=60,
                 play_timeout_s=play_timeout_s,
@@ -989,8 +1185,14 @@ async def handle_execute(request: web.Request) -> web.Response:
     # are the only camera evidence, and the oracle doc reports the missing
     # holds rather than guessing them.
     prep = None
-    if CAPTURE_ID.match(plan_id):
+    if CAPTURE_ID.match(plan_id) and not is_shadow:
         prep = await _hook("oracle_prepare", oracle_prepare)(app, plan_id)
+    if not is_shadow and get_stop_epoch(app) != start_epoch:
+        return web.json_response(
+            {"ok": False, "id": plan_id, "executed": False, "stopped": True,
+             "error": "aborted execution: emergency /stop was triggered before launch"},
+            status=409,
+        )
     status, payload = await _hook("planner_call", planner_call)(app, "/execute", body, timeout=360, sid=sid)
     if prep is not None and status == 200 and payload.get("ok") and payload.get("executed"):
         gv = await asyncio.to_thread(_verify_execute_effect, app, prep)
@@ -1110,21 +1312,25 @@ async def handle_home(request: web.Request) -> web.Response:
         raw = await request.text()
         if raw.strip():
             parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                body = parsed
+            if not isinstance(parsed, dict):
+                raise web.HTTPBadRequest(text="body must be a JSON object")
+            body = parsed
     except (json.JSONDecodeError, ValueError) as exc:
         raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
+    dry_run = parse_strict_bool(body, "dry_run", default=False)
+    plan_only = parse_strict_bool(body, "plan_only", default=False)
+    parse_strict_bool(body, "shadow", default=False)
+    if not (dry_run or plan_only) and not app["execute"]:
+        raise web.HTTPForbidden(text="execution is disabled on this host (REBOT_EXECUTE=1 to allow it)")
     sid = request.headers.get("X-Rebot-Session", "")
     status, payload = await _hook("planner_call", planner_call)(app, "/home", body, timeout=120, sid=sid)
     return web.json_response(payload, status=status)
 
 
 async def handle_stop(request: web.Request) -> web.Response:
-    """Abort any active library task runner AND forward `/stop` to planner/edge."""
+    """Abort any active library task runner AND forward `/stop` to planner/edge (fail-closed)."""
     app = request.app
-    stop_ev = app.get("task_stop_event")
-    if stop_ev is not None:
-        stop_ev.set()
+    epoch = bump_stop_epoch(app)
     body = {}
     try:
         raw = await request.text()
@@ -1134,12 +1340,41 @@ async def handle_stop(request: web.Request) -> web.Response:
                 body = parsed
     except (json.JSONDecodeError, ValueError):
         body = {}
-    arm = str(body.get("arm") or "").strip()
-    if not arm:
-        arms_cfg = await _planner_arms(app)
-        if len(arms_cfg) > 1:
-            arm = "all"
-    stop_req = {"arm": arm} if arm else {}
+    # P1-5: Default omitted arm directly to "all" — NEVER block on GET /health before stopping.
+    arm = str(body.get("arm") or "").strip() or "all"
+    stop_req = {"arm": arm}
     sid = request.headers.get("X-Rebot-Session", "")
-    status, payload = await _hook("planner_call", planner_call)(app, "/stop", stop_req, timeout=15, sid=sid)
-    return web.json_response({"ok": True, "arm": arm or "b601", "planner_status": status, "planner": payload})
+    try:
+        status, payload = await _hook("planner_call", planner_call)(app, "/stop", stop_req, timeout=10, sid=sid)
+    except Exception as exc:  # noqa: BLE001
+        return web.json_response(
+            {
+                "ok": False,
+                "arm": arm,
+                "stop_epoch": epoch,
+                "planner_status": 502,
+                "error": "emergency /stop failed to reach planner: %s" % exc,
+            },
+            status=502,
+        )
+    pay_dict = payload if isinstance(payload, dict) else {}
+    planner_ok = (status == 200) and (pay_dict.get("ok") is not False)
+    if not planner_ok:
+        return web.json_response(
+            {
+                "ok": False,
+                "arm": arm,
+                "stop_epoch": epoch,
+                "planner_status": status,
+                "planner": payload,
+                "error": str(pay_dict.get("error") or ("planner /stop failed (%s)" % status)),
+            },
+            status=502,
+        )
+    return web.json_response({
+        "ok": True,
+        "arm": arm,
+        "stop_epoch": epoch,
+        "planner_status": status,
+        "planner": payload,
+    })

@@ -156,6 +156,45 @@ def dump_arm_pose(spec: ArmSpec, timeout: float = 20.0) -> dict:
     return payload
 
 
+def _is_db_unavailable_error(exc: Exception) -> bool:
+    """True only for DB connectivity/runtime outage errors that merit capsule fallback."""
+    if isinstance(exc, (ValueError, TypeError, KeyError)):
+        return False
+    if isinstance(exc, (OSError, ConnectionError, TimeoutError)):
+        return True
+    mod = type(exc).__module__ or ""
+    name = type(exc).__name__
+    if mod.startswith("psycopg") and name in (
+        "OperationalError", "InterfaceError", "DatabaseError", "PoolTimeout", "PoolClosed",
+    ):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return any(tok in msg for tok in (
+            "connect", "pool", "closed", "unavailable", "timeout", "socket", "dsn", "extension",
+        ))
+    return False
+
+
+def _validate_traj_waypoints(traj: dict, n_dof: int, label: str) -> None:
+    if not isinstance(traj, dict):
+        raise ValueError(f"{label} trajectory must be a dict")
+    wps = traj.get("waypoints")
+    if not isinstance(wps, list) or not wps:
+        raise ValueError(f"{label} trajectory must contain non-empty waypoints")
+    for idx, wp in enumerate(wps):
+        if not isinstance(wp, dict):
+            raise ValueError(f"{label} waypoint {idx} must be a dict")
+        t_val = float(wp["t"])
+        if not math.isfinite(t_val):
+            raise ValueError(f"{label} waypoint {idx} has non-finite timestamp")
+        q = wp.get("q")
+        if not isinstance(q, (list, tuple)) or len(q) < n_dof:
+            raise ValueError(f"{label} waypoint {idx} requires at least {n_dof} joint angles")
+        if not all(math.isfinite(float(v)) for v in q[:n_dof]):
+            raise ValueError(f"{label} waypoint {idx} has non-finite joint angles")
+
+
 def check_inter_arm_pose(
     b601_q,
     so101_q,
@@ -170,6 +209,10 @@ def check_inter_arm_pose(
         raise ValueError("b601_q needs at least 6 angles")
     if len(sq) < 5:
         raise ValueError("so101_q needs at least 5 angles")
+    if not all(math.isfinite(v) for v in bq):
+        raise ValueError("b601_q must contain finite angles")
+    if not all(math.isfinite(v) for v in sq):
+        raise ValueError("so101_q must contain finite angles")
     b_pose = list(parse_base_pose(b601_base_pose, DEFAULT_B601_BASE_POSE))
     s_pose = list(parse_base_pose(so101_base_pose, DEFAULT_SO101_BASE_POSE))
     b_jaw_m = ((bq[6] / 4.90) if len(bq) >= 7 else 0.0)
@@ -183,9 +226,16 @@ def check_inter_arm_pose(
             )
             if isinstance(val, dict):
                 out = dict(val)
+                clr = out.get("min_clearance_m")
+                if clr is None or not math.isfinite(float(clr)):
+                    out["collision"] = True
+                else:
+                    out["collision"] = bool(out.get("collision")) or (float(clr) <= 0.0)
                 out["backend"] = "parry3d"
                 return out
         except Exception as exc:  # noqa: BLE001
+            if not _is_db_unavailable_error(exc):
+                raise
             logging.warning("PG parry3d inter-arm check unavailable, using fallback: %s", exc)
 
     out = so101_ik.inter_arm_capsule_clearance(bq[:6], b_pose, sq[:5], s_pose)
@@ -204,6 +254,18 @@ def check_inter_arm_trajectories(
     pg_store=None,
 ) -> dict:
     """Time-synchronized B601 <-> SO-101 trajectory collision sweep."""
+    if (
+        isinstance(min_clearance_m, bool)
+        or not isinstance(min_clearance_m, (int, float))
+        or not math.isfinite(float(min_clearance_m))
+        or float(min_clearance_m) < 0.0
+    ):
+        raise ValueError(f"min_clearance_m must be finite and >= 0, got {min_clearance_m!r}")
+    if isinstance(samples, bool) or int(samples) < 2:
+        raise ValueError(f"samples must be >= 2, got {samples!r}")
+    _validate_traj_waypoints(b601_traj, 6, "b601")
+    _validate_traj_waypoints(so101_traj, 5, "so101")
+
     b_pose = list(parse_base_pose(b601_base_pose, DEFAULT_B601_BASE_POSE))
     s_pose = list(parse_base_pose(so101_base_pose, DEFAULT_SO101_BASE_POSE))
 
@@ -211,18 +273,25 @@ def check_inter_arm_trajectories(
         try:
             val = pg_store.check_inter_arm_path_one(
                 b601_traj, b_pose, so101_traj, s_pose,
-                min_clearance_m=min_clearance_m, samples=samples,
+                min_clearance_m=float(min_clearance_m), samples=int(samples),
             )
             if isinstance(val, dict):
                 out = dict(val)
+                clr = out.get("min_clearance_m")
+                if clr is None or not math.isfinite(float(clr)) or float(clr) < float(min_clearance_m):
+                    out["safe"] = False
+                else:
+                    out["safe"] = bool(out.get("safe"))
                 out["backend"] = "parry3d"
                 return out
         except Exception as exc:  # noqa: BLE001
+            if not _is_db_unavailable_error(exc):
+                raise
             logging.warning("PG parry3d inter-arm path check unavailable, using fallback: %s", exc)
 
     out = so101_ik.inter_arm_path_safe_fallback(
         b601_traj, b_pose, so101_traj, s_pose,
-        min_clearance_m=min_clearance_m, samples=samples,
+        min_clearance_m=float(min_clearance_m), samples=int(samples),
     )
     out["backend"] = "capsule"
     return out
@@ -378,35 +447,64 @@ def execute_group_trajectories(
         scheduled_start_ms = int(time.time() * 1000) + int(start_lead_ms)
 
     partner_stopped: dict[str, bool] = {}
+    partner_lock = threading.Lock()
+    abort_event = threading.Event()
 
-    def stop_partners(failed_arm: str) -> None:
-        for other in arm_ids:
-            if other == failed_arm:
-                continue
-            try:
-                st, pay = arm_edge_request(arm_specs[other], "POST", "/stop", timeout=5.0)
-                partner_stopped[other] = (st == 200 and bool(pay.get("ok", True)))
-            except Exception as exc:  # noqa: BLE001
-                logging.warning("partner /stop for %s failed: %s", other, exc)
-                partner_stopped[other] = False
+    def _stop_one(other: str) -> None:
+        try:
+            st, pay = arm_edge_request(arm_specs[other], "POST", "/stop", timeout=5.0)
+            ok = (st == 200 and bool(pay.get("ok", True)))
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("partner /stop for %s failed: %s", other, exc)
+            ok = False
+        with partner_lock:
+            # Preserve True if an earlier stop succeeded; otherwise record latest status.
+            partner_stopped[other] = bool(partner_stopped.get(other) or ok)
+
+    def stop_partners(failed_arm: str | None) -> None:
+        targets = [other for other in arm_ids if other != failed_arm]
+        if not targets:
+            return
+        if len(targets) == 1:
+            _stop_one(targets[0])
+            return
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets)) as sp:
+            list(sp.map(_stop_one, targets))
 
     def run_one(arm_id: str, barrier: threading.Barrier | None = None) -> dict:
         spec = arm_specs[arm_id]
         traj = arm_trajectories[arm_id]
-        query = play_query_for(spec)
-        if scheduled_start_ms is not None:
-            extra = f"start_at_ms={scheduled_start_ms}"
-            query = f"{query}&{extra}" if query else extra
-        path = "/play" + (("?" + query) if query else "")
-        if barrier is not None:
-            barrier.wait(timeout=15.0)
+        try:
+            query = play_query_for(spec)
+            if scheduled_start_ms is not None:
+                extra = f"start_at_ms={scheduled_start_ms}"
+                query = f"{query}&{extra}" if query else extra
+            path = "/play" + (("?" + query) if query else "")
+            if barrier is not None:
+                barrier.wait(timeout=15.0)
+        except Exception as exc:  # noqa: BLE001
+            abort_event.set()
+            if barrier is not None:
+                try:
+                    barrier.abort()
+                except Exception:  # noqa: BLE001
+                    pass
+            stop_partners(arm_id)
+            return {"ok": False, "executed": False, "error": str(exc)}
+
+        if abort_event.is_set():
+            return {"ok": False, "executed": False, "stopped": True,
+                    "error": "aborted before /play dispatch due to partner fault"}
+
         try:
             st, pay = arm_edge_request(spec, "POST", path, body=traj, timeout=play_timeout)
         except Exception as exc:  # noqa: BLE001
+            abort_event.set()
             stop_partners(arm_id)
             return {"ok": False, "executed": False, "error": str(exc)}
         aborted = (st != 200) or (not pay.get("ok", False)) or bool(pay.get("stopped")) or bool(pay.get("grasp_missed"))
         if aborted:
+            abort_event.set()
             stop_partners(arm_id)
             return {
                 "ok": False,
@@ -452,7 +550,20 @@ def execute_group_trajectories(
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(arm_ids)) as pool:
             futs = {arm_id: pool.submit(run_one, arm_id, barrier) for arm_id in arm_ids}
             for arm_id, fut in futs.items():
-                results[arm_id] = fut.result()
+                try:
+                    results[arm_id] = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    abort_event.set()
+                    results[arm_id] = {"ok": False, "executed": False, "error": str(exc)}
+        # Post-join sweep: if any arm aborted/failed, send /stop to every other arm
+        # in case a partner started playing right after the first /stop arrived.
+        if abort_event.is_set() or any(not r.get("ok") for r in results.values()):
+            failed_arms = {a for a, r in results.items() if not r.get("ok")}
+            partners_to_sweep = [a for a in arm_ids if a not in failed_arms]
+            if not partners_to_sweep:
+                partners_to_sweep = list(arm_ids)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(partners_to_sweep)) as sp:
+                list(sp.map(_stop_one, partners_to_sweep))
 
     all_ok = all(r.get("ok") for r in results.values()) and len(results) == len(arm_ids)
     out = {
@@ -471,8 +582,9 @@ def execute_group_trajectories(
     ]
     if len(started_stamps) >= 2:
         out["sync_offset_ms"] = max(started_stamps) - min(started_stamps)
-    if partner_stopped:
-        out["partner_stopped"] = partner_stopped
+    with partner_lock:
+        if partner_stopped:
+            out["partner_stopped"] = dict(partner_stopped)
     if rendezvous_states:
         out["rendezvous_states"] = rendezvous_states
     if not all_ok:
