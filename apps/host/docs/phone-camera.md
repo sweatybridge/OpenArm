@@ -87,7 +87,7 @@ container (certificates, calibration, tags).
 cd apps/host
 cp .env.example .env            # REBOT_HOST_IP, REBOT_EDGE_URL, camera, tag
 docker compose up -d --build
-docker compose --profile tools run --rm tools app/make_cert.py --host rebot-host
+docker compose --profile tools run --rm tools cli/make_cert.py --host rebot-host
 docker compose restart capture
 ```
 
@@ -101,7 +101,7 @@ docker compose restart capture
 Everything after that is a tap or a command:
 
 ```bash
-docker compose --profile tools run --rm tools app/calibrate_intrinsics.py
+docker compose --profile tools run --rm tools cli/calibrate_intrinsics.py
 docker compose --profile tools run --rm tools tests/selftest.py
 ```
 
@@ -126,7 +126,7 @@ gateway needs `REBOT_EDGE_URL` to point at the board's `rebot-edge serve`;
 without a reachable edge the stack still plans from taps but every plan fails at
 the pose, which is what the panel will say.
 
-In the commands that follow, `python apps/host/app/<script>.py` is either
+In the commands that follow, `python apps/host/<cli|gateway|lib>/<script>.py` is either
 the venv form or, in containers,
 `docker compose --profile tools run --rm tools app/<script>.py`.
 
@@ -155,11 +155,11 @@ mediamtx apps/host/deploy/mediamtx.yml
 
 ```bash
 # compose: REBOT_HOST_IP from .env becomes the certificate's IP
-docker compose --profile tools run --rm tools app/make_cert.py --host rebot-host
+docker compose --profile tools run --rm tools cli/make_cert.py --host rebot-host
 docker compose restart capture
 
 # host venv
-python apps/host/app/make_cert.py --host rebot-host --ip 192.168.1.23
+python apps/host/cli/make_cert.py --host rebot-host --ip 192.168.1.23
 ```
 
 Install `tls/ca.pem` on the phone once:
@@ -174,7 +174,7 @@ Install `tls/ca.pem` on the phone once:
 it is:
 
 ```bash
-python apps/host/app/capture_server.py \
+python apps/host/gateway/capture_server.py \
     --cert apps/host/config/tls/cert.pem \
     --key  apps/host/config/tls/key.pem \
     --token pick-something
@@ -240,13 +240,13 @@ sweep does the rest:
 
 ```bash
 # 1. one still, with the pose the arm actually had
-docker compose --profile tools run --rm tools app/calibrate_extrinsics.py \
+docker compose --profile tools run --rm tools cli/calibrate_extrinsics.py \
     --capture-pose --camera rtsp://mediamtx:8554/phone
 # 2. open the frame it names, read the tool tip's pixel, then sweep and fit
-... app/calibrate_extrinsics.py --auto --camera rtsp://mediamtx:8554/phone \
+... cli/calibrate_extrinsics.py --auto --camera rtsp://mediamtx:8554/phone \
     --from /app/work/captures/<id> --uv 812 455
 # 3. audit it: residuals, leave-one-out, the error a tap costs
-... app/calibrate_extrinsics.py --check
+... cli/calibrate_extrinsics.py --check
 ```
 
 The sweep moves the arm through the eight checked poses in `sweep.py`, takes a
@@ -446,7 +446,7 @@ Take 15-20 shots of a printed checkerboard with **Calibration mode** on: tilt it
 put it in the corners, fill the frame, then pull back. Then:
 
 ```bash
-python apps/host/app/calibrate_intrinsics.py \
+python apps/host/cli/calibrate_intrinsics.py \
     --captures apps/host/work/captures --cols 9 --rows 6 --square 0.025
 ```
 
@@ -711,13 +711,13 @@ commands:
 
 ```bash
 # 1. capture -> base-frame point, with a picture of what it believed
-docker compose --profile tools run --rm tools app/locate_target.py \
+docker compose --profile tools run --rm tools lib/locate_target.py \
     --capture /app/work/captures/<id> --calib /app/work/calib/<device>.json \
     --tag-size 0.080 --tag-x 0.35 --tag-y -0.20 --tag-yaw 15 \
     --annotate /app/work/captures/<id>/annotated.jpg
 
 # 2. point -> trajectory, through the same code the gateway runs
-docker compose run --rm --entrypoint python planner /app/app/plan_to_target.py \
+docker compose run --rm --entrypoint python planner /app/lib/plan_to_target.py \
     --joints /app/work/current.json \
     --target /app/work/captures/<id>/target.json \
     --out /app/work/out/seq.json --tool-axis z-
@@ -734,7 +734,7 @@ the arm is known to reach from. A top-down grasp needs the local axis that point
 out of the gripper. Ask the model instead of guessing:
 
 ```bash
-docker compose run --rm --entrypoint python planner /app/app/plan_to_target.py \
+docker compose run --rm --entrypoint python planner /app/lib/plan_to_target.py \
     --joints /app/work/current.json --inspect
 ```
 

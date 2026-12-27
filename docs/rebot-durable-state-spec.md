@@ -1247,7 +1247,7 @@ workdir on container-local storage. Two environment traps found: (1) the selftes
 `O_APPEND` event log is unreliable on the Windows Docker bind mount (spurious empty
 lines / partial appends) — run it with `--workdir /tmp/...` (container-local fs);
 (2) the CAD-mesh and commissioned-rig tests need gitignored assets provisioned
-(`app/cad/meshes/`, a fitted rig in the default calib dir). Live PG-mode dry checks
+(`lib/cad/meshes/`, a fitted rig in the default calib dir). Live PG-mode dry checks
 passed: synthetic-pose `/plan` persisted to `evidence.plan` (no file written), capture
 upload/serving/list PG-only (bit-identical frame, no scratch file), `/trace` →
 `evidence.event`, rig + witness schema seeded into `world.shared_rig`.
@@ -1344,7 +1344,7 @@ docker exec rebot-substrate psql -U postgres --single-transaction -v ON_ERROR_ST
 **Tests:**
 ```
 docker exec rebot-substrate psql -U postgres -v ON_ERROR_STOP=1 -f /tests/mechanism_tests.sql
-docker cp ../app/cad/ReBot_Arm_RS.urdf rebot-substrate:/tmp/rebot.urdf
+docker cp ../lib/cad/ReBot_Arm_RS.urdf rebot-substrate:/tmp/rebot.urdf
 docker exec rebot-substrate psql -U postgres -v ON_ERROR_STOP=1 -f /tests/kinematics_tests.sql
 docker exec rebot-substrate psql -U postgres -v ON_ERROR_STOP=1 -f /tests/gravity_collision_tests.sql
 docker exec rebot-substrate psql -U postgres -v ON_ERROR_STOP=1 -f /tests/df_workflow.sql

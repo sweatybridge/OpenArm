@@ -2,7 +2,7 @@
 
 SO-101 edge trajectory player and HTTP service backed by [`hebbian-so101`](https://github.com/Hebbian-Robotics/so101).
 
-It speaks the same HTTP contract as [`apps/edge-b601`](../edge-b601/) (`GET /health`, `GET /pose`, `POST /play`, `POST /stop`) so the host planner (`apps/host/app/planner_server.py`) can coordinate a B601-RS and an SO-101 as heterogeneous arms in a single workspace.
+It speaks the same HTTP contract as [`apps/edge-b601`](../edge-b601/) (`GET /health`, `GET /pose`, `POST /play`, `POST /stop`) so the host planner (`apps/host/gateway/planner_server.py`) can coordinate a B601-RS and an SO-101 as heterogeneous arms in a single workspace.
 
 ## Offline / Mock Testing
 

@@ -89,7 +89,7 @@ Rules:
 
 ## 4. Phase 1 — Session trace collector
 
-### 4.1 New module: `apps/host/app/trace.py`
+### 4.1 New module: `apps/host/gateway/trace.py`
 
 ```python
 class TraceRecorder:

@@ -5,7 +5,7 @@
 Tests whether the `/live` chat model selects the right physical probe, force
 profile, and dry-run-before-execute discipline purely from natural-language
 task descriptions, using the authoritative `RUNTIME_PROTOCOL_LINES` and tool
-schemas from `apps/host/app/runtime_tools.py` with deterministic mocked tool
+schemas from `apps/host/gateway/runtime_tools.py` with deterministic mocked tool
 execution (no physical hardware or cameras required).
 
 Usage:

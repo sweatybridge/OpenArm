@@ -7,7 +7,7 @@ Thank you for your interest in contributing. Because this repository controls ph
 Any pull request touching actuators, kinematics, teleoperation, or edge control must respect the four-tier trust boundary defined in [`AGENTS.md`](AGENTS.md) and [`skills/robot-safety-review/SKILL.md`](skills/robot-safety-review/SKILL.md):
 
 - **T0 — Safety Kernel (`apps/edge-b601/`, `apps/edge-so101/`):** Hardware limits, torque/slew ceilings, dry-run default, E-Stop (`/stop`), and single-writer bus locking. T0 must protect hardware unconditionally regardless of upstream bugs.
-- **T1 — Control Proxy & Planner (`apps/host/app/`, `apps/teleop/app/`):** Deadman gating, IK/worktop/inter-arm collision sweeps (`parry3d`), calibration gates, and lease liveness.
+- **T1 — Control Proxy & Planner (`apps/host/gateway/`, `apps/host/lib/`, `apps/teleop/app/`):** Deadman gating, IK/worktop/inter-arm collision sweeps (`parry3d`), calibration gates, and lease liveness.
 - **T2 — Operator UI (`apps/host/web/`, `apps/teleop/web/`):** Untrusted browser clients; fail-closed clutch and reachable E-Stop.
 - **T3 — Media, Simulation & Tooling:** Must never block, crash, or starve T0/T1.
 
@@ -39,7 +39,7 @@ node apps/mobile/tools/gen_fixtures.js /tmp/fixtures . && (cd apps/mobile/RebotC
 - Keep PRs focused and include unit tests covering both normal operation and failure/boundary cases (e.g., `NaN`/out-of-bounds inputs, watchdog expiry, or disconnect races for T0/T1 changes).
 - Do not commit local secrets, `.env` files, TLS private keys, or Pi tokens (`/etc/rebot-edge.token`).
 - Ensure relative links across Markdown documentation remain valid.
-- For hardware URDF/CAD updates, follow [`apps/host/app/cad/SOURCES.md`](apps/host/app/cad/SOURCES.md) to preserve upstream commit hashes and SHA-256 verification.
+- For hardware URDF/CAD updates, follow [`apps/host/lib/cad/SOURCES.md`](apps/host/lib/cad/SOURCES.md) to preserve upstream commit hashes and SHA-256 verification.
 
 ## Licensing
 

@@ -15,7 +15,7 @@ placement (`--marker-at`/`REBOT_MARKER_AT`), because the browser locator reads
 `/reach.json` and this check stubs the tag solve.
 
     # terminal 1
-    python apps/host/app/capture_server.py --token test-token
+    python apps/host/gateway/capture_server.py --token test-token
     # terminal 2
     python apps/host/tests/browser_check.py --url "https://127.0.0.1:8443/?token=test-token"
 

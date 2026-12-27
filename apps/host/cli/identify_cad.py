@@ -49,12 +49,12 @@ commit; the running rig stays untouched until then.
 Run inside the capture container (it has the planner, the recorder and the
 camera on its network):
 
-    docker compose exec -T capture python app/identify_cad.py --dry-run
-    docker compose exec -T capture python app/identify_cad.py --confirm --rounds 4
+    docker compose exec -T capture python cli/identify_cad.py --dry-run
+    docker compose exec -T capture python cli/identify_cad.py --confirm --rounds 4
 
 The chart is rendered on the host from the trace (matplotlib lives there):
 
-    python apps/host/app/identify_cad.py --chart <trace.json> --out chart.png
+    python apps/host/cli/identify_cad.py --chart <trace.json> --out chart.png
 """
 
 from __future__ import annotations

@@ -1,5 +1,5 @@
 /* Arm kinematics and the reach band, ported 1:1 from web/b601-model.js
- * (which is itself transcribed from app/b601_ik.py / the Seeed URDF).
+ * (which is itself transcribed from apps/host/lib/b601_ik.py / the Seeed URDF).
  */
 import Foundation
 

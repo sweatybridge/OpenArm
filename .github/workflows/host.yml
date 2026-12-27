@@ -103,6 +103,8 @@ jobs:
           assert loaded.fingerprint == loaded_rig.calib_fingerprint
           print("ok  synthetic rig fixture -> %s" % calib_dir)
           PY
+      - name: Run host layer boundary unit tests
+        run: python -m unittest tests/test_layer_boundaries.py -v
       - name: Run chat-context JS unit tests
         run: node tests/test_chat_context.mjs
       - name: Run multi-arm UI JS unit tests

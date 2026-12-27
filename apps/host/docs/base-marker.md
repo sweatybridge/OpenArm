@@ -96,7 +96,7 @@ The same path is available without the page:
 
 ```bash
 # one still; with the tag visible and REBOT_MARKER_AT set, this writes the rig
-python app/calibrate_extrinsics.py --capture-pose --camera rtsp://...
+python cli/calibrate_extrinsics.py --capture-pose --camera rtsp://...
 ```
 
 `POST /capture/pose` does the same over HTTP: the response carries `marker`,

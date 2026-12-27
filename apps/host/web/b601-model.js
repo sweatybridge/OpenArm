@@ -18,7 +18,7 @@
 
   /* ------------------------------------------------------------- arm model
    *
-   * Transcribed from `app/b601_ik.py`, which is itself the Seeed URDF:
+   * Transcribed from `lib/b601_ik.py`, which is itself the Seeed URDF:
    * (origin xyz, origin rpy, joint axis, lower, upper). Keep the two in sync;
    * the reach band is only as good as this chain.
    */

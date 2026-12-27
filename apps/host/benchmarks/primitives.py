@@ -4,7 +4,7 @@
 
 Bridges X-Harness's ManiSkill3 / SimplerEnv / RoboCasa365 / Kitchen primitive
 actions (`move`, `pick`, `place`, `push`, `wipe`, `gripper`) onto the pure-numpy
-reBot B601-RS kinematic model (`apps/host/app/b601_ik.py`) and produces
+reBot B601-RS kinematic model (`apps/host/lib/b601_ik.py`) and produces
 `rebot-joint-trajectory` JSON waypoints with Pinocchio/URDF gravity feedforward
 torques (`tau`), validated against `rebot-edge` safety limits.
 """

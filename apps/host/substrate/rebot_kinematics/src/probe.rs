@@ -2,7 +2,7 @@
 //! classifiers (`rebot_summarize_grasp_telemetry`, `rebot_detect_probe_plan`,
 //! `rebot_evaluate_probe`).
 //!
-//! Parity port of `apps/host/app/probe_telemetry.py`, `apps/host/app/uncap_probe.py`,
+//! Parity port of `apps/host/lib/probe_telemetry.py`, `apps/host/lib/uncap_probe.py`,
 //! and `planner_server.summarize_grasp_telemetry`, executing directly inside
 //! Postgres on `evidence.plan` + `evidence.telemetry` JSONB documents.
 

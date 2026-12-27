@@ -5,18 +5,18 @@
 One process:
 
     1. take a still, with the pose the arm actually had
-       python app/calibrate_extrinsics.py --capture-pose --camera rtsp://...
+       python cli/calibrate_extrinsics.py --capture-pose --camera rtsp://...
 
        If the base tag is in that still and REBOT_MARKER_AT (or --marker-at) is
        set, the camera pose is solved on the spot and the rig is written: no
        sweep, no tap. A still without the tag falls through to step 2.
 
     2. look at it, read the tool tip's pixel, then let the arm sweep
-       python app/calibrate_extrinsics.py --auto --camera rtsp://... \\
+       python cli/calibrate_extrinsics.py --auto --camera rtsp://... \\
            --from work/captures/<id> --uv 812 455
 
     3. audit the result
-       python app/calibrate_extrinsics.py --check
+       python cli/calibrate_extrinsics.py --check
 
 Step 2 moves the arm through the eight checked poses in `sweep.py`, takes a
 still at each with the joint angles attached, and fits `T_base<-cam`.

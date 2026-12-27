@@ -82,7 +82,7 @@ Migrations are squashed into **4 idempotent domain files** (`0001_schema.sql`,
 in `substrate_migrations` and applied via `migrate.py` (safe on both fresh databases and
 existing clusters).
 
-Needs the gitignored assets provisioned: `app/cad/meshes/` (app/cad/fetch.py) and a
+Needs the gitignored assets provisioned: `lib/cad/meshes/` (lib/cad/fetch.py) and a
 fitted rig in the default calib dir for the environment-dependent Bench tests.
 
 All pass on PG 18.7: schema mechanisms, FK/IK round-trip on the real 6-DOF arm,
@@ -100,7 +100,7 @@ The trace/evidence pipeline is cut over to the substrate. Run the capture server
 `--pg-dsn` (or `REBOT_PG_DSN`) and traces go to Postgres instead of the file log:
 
 ```bash
-python app/capture_server.py --pg-dsn "postgresql://postgres@localhost:5433/postgres"
+python gateway/capture_server.py --pg-dsn "postgresql://postgres@localhost:5433/postgres"
 ```
 
 - `pg_trace.py:PgTraceRecorder` implements the same async interface as

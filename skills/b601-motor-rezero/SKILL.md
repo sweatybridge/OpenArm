@@ -19,7 +19,7 @@ frames** sent from a stdlib-only Python script on the Pi itself.
 - A joint reads far from its rest reference while the arm is physically at
   rest (e.g. gripper j7 ≈ −0.186 rad when the jaws-closed rest reference is 0).
 - The oracle flags `joint-zeros` (constant per-joint bias across poses,
-  > 30 mrad, spread ≤ 5 mrad — `apps/host/app/oracle.py`).
+  > 30 mrad, spread ≤ 5 mrad — `apps/host/lib/oracle.py`).
 - Spec §7.2: zero drift is a re-zeroing job, never absorbed into the camera
   rig; the tag cannot observe joint zeros.
 
@@ -27,7 +27,7 @@ frames** sent from a stdlib-only Python script on the Pi itself.
 
 - Zero = **jaws fully closed stop**. `MOTOR7_CLOSED = −0.015` rad (close
   margin into the stop), `MOTOR7_OPEN = 4.90` rad
-  (`apps/host/app/plan_to_target.py`). Configured j7 limits: [−0.1, 5.0].
+  (`apps/host/lib/plan_to_target.py`). Configured j7 limits: [−0.1, 5.0].
 - A reading *below* the closed stop at rest cannot be jaw position (rigid
   jaws cannot pass the stop) — it is a zero-reference offset.
 - Arm joints 1–6 rest reference = 0; ≤ ~10 mrad at rest is normal slop, not

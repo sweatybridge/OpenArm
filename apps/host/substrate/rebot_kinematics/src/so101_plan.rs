@@ -2,7 +2,7 @@
 //! and safe return-home planner (`rebot_so101_fk`, `rebot_plan_so101`,
 //! `rebot_plan_so101_home`).
 //!
-//! Parity port of `apps/host/app/so101_ik.py` + `multi_arm.plan_so101_request`
+//! Parity port of `apps/host/lib/so101_ik.py` + `multi_arm.plan_so101_request`
 //! matching `SO101_Arm.urdf` to <1e-12 m.
 
 use nalgebra::{DMatrix, DVector, Matrix3, Matrix4, Vector3};
