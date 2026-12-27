@@ -18,6 +18,9 @@ import argparse
 import copy
 import hashlib
 import json
+import random
+import time
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -80,12 +83,51 @@ def _parse_joints(root) -> list:
     return joints
 
 
+_RETRYABLE_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def _download_bytes(url: str, *, timeout: float = 120.0, attempts: int = 5) -> bytes:
+    """Download URL bytes with exponential backoff on transient CDN/network errors."""
+    last_err: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        req = urllib.request.Request(url, headers={"User-Agent": "OpenArm-CAD-Fetch/1"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as err:
+            last_err = err
+            if err.code not in _RETRYABLE_HTTP_CODES or attempt == attempts:
+                raise
+            retry_after = err.headers.get("Retry-After") if err.headers else None
+            delay = None
+            if retry_after:
+                try:
+                    delay = max(0.5, min(30.0, float(retry_after)))
+                except ValueError:
+                    delay = None
+            if delay is None:
+                delay = min(20.0, (1.5 * (2 ** (attempt - 1))) + random.uniform(0.0, 0.75))
+            time.sleep(delay)
+        except (urllib.error.URLError, TimeoutError, OSError) as err:
+            last_err = err
+            if attempt == attempts:
+                raise
+            delay = min(20.0, (1.5 * (2 ** (attempt - 1))) + random.uniform(0.0, 0.75))
+            time.sleep(delay)
+    raise RuntimeError(f"download failed for {url}: {last_err}")
+
+
+def _write_atomic(dest: Path, data: bytes) -> None:
+    tmp = dest.with_name(dest.name + ".part")
+    tmp.write_bytes(data)
+    tmp.replace(dest)
+
+
 def fetch_b601(dynamics_only: bool = False, allow_unverified: bool = False,
                mesh_dir: Path | None = None, meshes_only: bool = False) -> int:
     urdf = CAD / "ReBot_Arm_RS.urdf"
     if not urdf.exists():
-        with urllib.request.urlopen(BASE + "urdf/ReBot_Arm_RS.urdf", timeout=60) as r:
-            urdf.write_bytes(r.read())
+        _write_atomic(urdf, _download_bytes(BASE + "urdf/ReBot_Arm_RS.urdf", timeout=60))
 
     digest = sha256_lf(urdf)
     if not allow_unverified and digest != URDF_SHA256_LF:
@@ -129,9 +171,8 @@ def fetch_b601(dynamics_only: bool = False, allow_unverified: bool = False,
             ok.append(rel)
             continue
         try:
-            with urllib.request.urlopen(BASE + rel, timeout=120) as r:
-                data = r.read()
-            dest.write_bytes(data)
+            data = _download_bytes(BASE + rel, timeout=120)
+            _write_atomic(dest, data)
             ok.append(rel)
             print("ok  %-60s %8d bytes" % (rel, len(data)))
         except Exception as e:
@@ -186,9 +227,8 @@ def fetch_so101(allow_unverified: bool = False, mesh_dir: Path | None = None,
             ok.append(fname)
             continue
         try:
-            with urllib.request.urlopen(SO101_BASE + fname, timeout=120) as r:
-                data = r.read()
-            dest.write_bytes(data)
+            data = _download_bytes(SO101_BASE + fname, timeout=120)
+            _write_atomic(dest, data)
             ok.append(fname)
             print("ok  so101/%-54s %8d bytes" % (fname, len(data)))
         except Exception as e:

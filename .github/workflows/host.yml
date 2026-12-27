@@ -59,6 +59,11 @@ jobs:
       # and deliberately gitignored (see .gitignore + lib/cad/SOURCES.md).
       # Fetch them from the pinned Seeed commit before the suite runs;
       # fetch.py verifies the URDF checksum and no-ops on files already present.
+      - name: Cache CAD meshes
+        uses: actions/cache@v4
+        with:
+          path: apps/host/lib/cad/meshes
+          key: cad-meshes-${{ hashFiles('apps/host/lib/cad/ReBot_Arm_RS.urdf', 'apps/host/lib/cad/SO101_Arm.urdf', 'apps/host/lib/cad/fetch.py') }}
       - name: Fetch CAD meshes
         run: python lib/cad/fetch.py
       # The selftest's identify_cad plan->execute check builds a Bench, which
