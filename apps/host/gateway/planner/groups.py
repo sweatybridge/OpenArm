@@ -27,6 +27,7 @@ from .state import (
     is_plan_dry_run_only,
     is_plan_rejected,
     mark_plan_dry_run_only,
+    mark_plan_group_member,
     mark_plan_rejected,
     new_id,
     parse_optional_bool,
@@ -239,7 +240,7 @@ def plan_group_request(body):
     planned_summaries = {}
     resolved_base_poses = {}
     intermediate_plan_ids: list[str] = []
-    any_pose_override = False
+    any_pose_override = bool(base_poses_override)
     call_plan_targets = getattr(facade(), "plan_targets", plan_targets)
 
     def _retire_intermediate_plans() -> None:
@@ -260,7 +261,7 @@ def plan_group_request(body):
                                    % (arm_id, ", ".join(sorted(reg))), 404)
             if not isinstance(arm_body, dict):
                 raise GatewayError("arms.%s must be a JSON object" % arm_id)
-            if arm_body.get("pose") is not None:
+            if arm_body.get("pose") is not None or arm_body.get("base_pose") is not None:
                 any_pose_override = True
             spec = reg[arm_id]
             base_pose = multi_arm.parse_base_pose(base_poses_override.get(arm_id), spec.base_pose)
@@ -400,11 +401,11 @@ def plan_group_request(body):
     # Retire intermediate single-arm plans now that final group plans will be saved.
     _retire_intermediate_plans()
 
-    if any_pose_override:
-        for tdoc in planned_trajs.values():
-            tdoc["dry_run_only"] = True
-
     group_id = new_id()
+    for tdoc in planned_trajs.values():
+        tdoc["group_id"] = group_id
+        if any_pose_override:
+            tdoc["dry_run_only"] = True
     plan_ids = {arm_id: new_id() for arm_id in planned_trajs}
     pg_group_saved = False
     rv_id = None
@@ -453,6 +454,8 @@ def plan_group_request(body):
         _persist_group_record(group_id, record)
         rv_id = record.get("rendezvous_id")
 
+    for pid in plan_ids.values():
+        mark_plan_group_member(pid, group_id)
     if any_pose_override:
         mark_plan_dry_run_only(group_id)
         for pid in plan_ids.values():
@@ -580,6 +583,7 @@ def execute_group_request(body):
     b601_query = _b601_play_query(body) if any(s.kind != "so101" for s in arm_specs.values()) else ""
 
     def query_for(spec: multi_arm.ArmSpec) -> str:
+        check_stop_epoch(start_epoch, context="group %s" % group_id)
         if spec.kind == "so101":
             qp = {}
             if so101_fast:
@@ -592,13 +596,16 @@ def execute_group_request(body):
     rv_id = record.get("rendezvous_id")
 
     def on_rv(event: str):
+        check_stop_epoch(start_epoch, context="group %s" % group_id)
         if rv_id is None or mirror is None:
             return event
         try:
-            return mirror.store.rendezvous_transition(rv_id, event)
+            res = mirror.store.rendezvous_transition(rv_id, event)
         except Exception as exc:  # noqa: BLE001
             logging.warning("rendezvous_transition(%s, %s) failed: %s", rv_id, event, exc)
-            return None
+            res = None
+        check_stop_epoch(start_epoch, context="group %s" % group_id)
+        return res
 
     raw_lead = body.get("start_lead_ms", 350)
     if isinstance(raw_lead, bool):
@@ -623,6 +630,7 @@ def execute_group_request(body):
             play_timeout=cfg("PLAY_TIMEOUT"),
             start_lead_ms=start_lead_ms,
             on_rendezvous_event=on_rv,
+            should_abort=lambda: get_stop_epoch() != start_epoch,
         )
     for arm_id, arm_res in result["arms"].items():
         tel = arm_res.get("telemetry")

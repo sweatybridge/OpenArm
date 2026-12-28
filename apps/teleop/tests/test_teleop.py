@@ -2100,6 +2100,103 @@ const { startLeaderControl, WebSerialFeetechBus } = require('./apps/teleop/web/t
         self.assertIn('setStatus("Disconnecting leader...", "warn")', idx_src)
         self.assertIn('if (!hasEstopFailedBanner()) setStatus("idle");', idx_src)
 
+    def test_r4_p1_watchdog_dropout_reanchor_abort_stop_502_origin_csrf_and_banner(self):
+        import asyncio
+        from aiohttp.test_utils import TestClient, TestServer
+        import teleop_server
+
+        # 1. Watchdog dropout gap (> watchdog_ms) while tracking MUST force a re-anchored
+        #    watchdog_hold without surging toward the displaced leader pose (both SO-101 & B601).
+        cfg_so = teleop.TeleopConfig(arm_id="so101", arm_kind="so101", hz=50, watchdog_ms=300)
+        sess_so = teleop.TeleopSession("s-wd-so", cfg_so, [0.0] * 6)
+        r0 = sess_so.process_frame({"seq": 1, "clutch": True, "q": [0.0] * 6}, now_s=10.0)
+        self.assertEqual(r0["state"], "tracking")
+        self.assertTrue(sess_so.matched)
+        sess_so._last_edge_q_cmd = sess_so.q_cmd.copy()
+        # Simulate 500 ms dropout (> 300 ms watchdog) while leader shifts 0.4 rad.
+        r1 = sess_so.process_frame({"seq": 2, "clutch": True, "q": [0.4, 0.0, 0.0, 0.0, 0.0, 0.0]}, now_s=10.5)
+        self.assertEqual(r1["state"], "watchdog_hold")
+        self.assertTrue(r1.get("watchdog_tripped"))
+        self.assertFalse(sess_so.matched)
+        self.assertFalse(sess_so.clutch_active)
+        self.assertEqual(r1["q_cmd"][0], 0.0, "must hold at pre-dropout q_cmd on recovery tick")
+
+        # 2. TeleopManager.start() abort/rollback when edge /teleop/stop fails MUST raise EdgeStopError,
+        #    and handle_teleop_start MUST return HTTP 502 + broadcast stop_failed.
+        arms = {"so101": multi_arm.ArmSpec("so101", "so101", "http://127.0.0.1:8082")}
+        start_entered = threading.Event()
+        release_start = threading.Event()
+
+        def fake_edge_abort_fail(spec, method, path, body=None, timeout=5.0):
+            if path == "/teleop/start":
+                start_entered.set()
+                release_start.wait(timeout=3.0)
+                return 200, {"ok": True, "initial_q": [0.0] * 6}
+            if path == "/teleop/stop":
+                return 500, {"ok": False, "error": "servo bus wedged"}
+            return 200, {"ok": True}
+
+        mgr = teleop.TeleopManager(lambda: arms, lambda: True, edge_request_fn=fake_edge_abort_fail)
+        events: list[dict] = []
+
+        class _FakePeer:
+            def send_event(self, ev):
+                events.append(ev)
+
+        import teleop_video
+
+        async def _run_http():
+            app = teleop_server.create_app(
+                token="",
+                execute=True,
+                arms=arms,
+                manager=mgr,
+                default_video_source=teleop_video.VideoSourceSpec(mode="none"),
+            )
+            app[teleop_server.APP_PEERS]["p1"] = _FakePeer()
+            async with TestClient(TestServer(app)) as client:
+                # 3. Cross-origin POST CSRF must be rejected with 403 even when token == ""
+                r_csrf_start = await client.post(
+                    "/teleop/start",
+                    data='{"arm":"so101"}',
+                    headers={"Content-Type": "text/plain", "Origin": "https://evil.example"},
+                )
+                self.assertEqual(r_csrf_start.status, 403)
+                r_csrf_null = await client.post(
+                    "/teleop/stop",
+                    data="{}",
+                    headers={"Content-Type": "text/plain", "Origin": "null"},
+                )
+                self.assertEqual(r_csrf_null.status, 403)
+
+                # Same-origin POST with matching host+port is allowed.
+                same_origin = f"http://{client.host}:{client.port}"
+                start_task = asyncio.create_task(
+                    client.post(
+                        "/teleop/start",
+                        json={"arm": "so101", "peer_id": "p1"},
+                        headers={"Origin": same_origin},
+                    )
+                )
+                await asyncio.to_thread(start_entered.wait, 2.0)
+                # Abort in-flight start via owner stop (can_abort_start bumps _start_gen).
+                mgr.stop(owner_peer_id="p1")
+                release_start.set()
+                resp = await start_task
+                self.assertEqual(resp.status, 502)
+                data = await resp.json()
+                self.assertFalse(data["ok"])
+                self.assertIs(data.get("edge_ok"), False)
+                self.assertTrue(any(e.get("reason") == "stop_failed" for e in events))
+
+        asyncio.run(_run_http())
+
+        # 4. Verify index.html guards onClose and pollHealth against erasing E-Stop failure banner.
+        repo_root = Path(__file__).resolve().parents[3]
+        idx_src = (repo_root / "apps" / "teleop" / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('if (!hasEstopFailedBanner()) {\n            hudState.textContent = "state: idle";', idx_src)
+        self.assertIn('if (!h.execute && !activeControl && !activePeer && !hasEstopFailedBanner())', idx_src)
+
 
 if __name__ == "__main__":
     unittest.main()

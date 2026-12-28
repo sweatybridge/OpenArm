@@ -24,6 +24,7 @@ import os
 import secrets
 import ssl
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -80,7 +81,37 @@ def _extract_token(request: web.Request) -> str:
     return ""
 
 
+def _check_origin(request: web.Request) -> web.Response | None:
+    """Block cross-origin browser CSRF on mutating endpoints (including loopback without token)."""
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return None
+    origin = request.headers.get("Origin", "").strip()
+    if not origin:
+        return None
+    parsed = urllib.parse.urlsplit(origin)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return web.json_response({"ok": False, "error": "forbidden cross-origin request"}, status=403)
+    host_header = (request.host or "").strip()
+    if not host_header:
+        return web.json_response({"ok": False, "error": "forbidden cross-origin request"}, status=403)
+    req_parsed = urllib.parse.urlsplit(f"{request.scheme}://{host_header}")
+    try:
+        orig_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        req_port = req_parsed.port or (443 if request.scheme == "https" else 80)
+    except ValueError:
+        return web.json_response({"ok": False, "error": "forbidden cross-origin request"}, status=403)
+    if (
+        (parsed.hostname or "").lower() != (req_parsed.hostname or "").lower()
+        or orig_port != req_port
+    ):
+        return web.json_response({"ok": False, "error": "forbidden cross-origin request"}, status=403)
+    return None
+
+
 def _check_auth(request: web.Request) -> web.Response | None:
+    origin_denied = _check_origin(request)
+    if origin_denied is not None:
+        return origin_denied
     expected: str = request.app[APP_TOKEN]
     if not expected:
         return None
@@ -225,6 +256,9 @@ async def handle_teleop_start(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
     except RuntimeError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=409)
+    except teleop.EdgeStopError as exc:
+        _broadcast_control_status(request.app, reason="stop_failed", detail=str(exc))
+        return web.json_response({"ok": False, "edge_ok": False, "error": str(exc)}, status=502)
     except ConnectionError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=502)
 

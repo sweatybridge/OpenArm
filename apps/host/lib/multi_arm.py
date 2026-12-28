@@ -437,6 +437,7 @@ def execute_group_trajectories(
     play_timeout: float = 900.0,
     start_lead_ms: int = 350,
     on_rendezvous_event: Callable[[str], str | None] | None = None,
+    should_abort: Callable[[], bool] | None = None,
 ) -> dict:
     """Execute a multi-arm plan group with synchronized `start_at_ms` and partner-abort `/stop`.
 
@@ -458,6 +459,19 @@ def execute_group_trajectories(
     partner_stopped: dict[str, bool] = {}
     partner_lock = threading.Lock()
     abort_event = threading.Event()
+
+    def _check_should_abort() -> bool:
+        if abort_event.is_set():
+            return True
+        if should_abort is not None:
+            try:
+                if should_abort():
+                    abort_event.set()
+                    return True
+            except Exception:  # noqa: BLE001
+                abort_event.set()
+                return True
+        return False
 
     def _stop_one(other: str) -> None:
         try:
@@ -484,6 +498,10 @@ def execute_group_trajectories(
         spec = arm_specs[arm_id]
         traj = arm_trajectories[arm_id]
         try:
+            if _check_should_abort():
+                stop_partners(arm_id)
+                return {"ok": False, "executed": False, "stopped": True,
+                        "error": "aborted before /play dispatch due to emergency /stop"}
             query = play_query_for(spec)
             if scheduled_start_ms is not None:
                 extra = f"start_at_ms={scheduled_start_ms}"
@@ -499,11 +517,12 @@ def execute_group_trajectories(
                 except Exception:  # noqa: BLE001
                     pass
             stop_partners(arm_id)
-            return {"ok": False, "executed": False, "error": str(exc)}
+            return {"ok": False, "executed": False, "stopped": bool(getattr(exc, "extra", None) and exc.extra.get("stopped")), "error": str(exc)}
 
-        if abort_event.is_set():
+        if _check_should_abort():
+            stop_partners(arm_id)
             return {"ok": False, "executed": False, "stopped": True,
-                    "error": "aborted before /play dispatch due to partner fault"}
+                    "error": "aborted before /play dispatch due to stop or partner fault"}
 
         try:
             st, pay = arm_edge_request(spec, "POST", path, body=traj, timeout=play_timeout)
@@ -537,23 +556,57 @@ def execute_group_trajectories(
         events = ["a_arrived", "b_arrived"]
         failed = False
         for idx, arm_id in enumerate(arm_ids):
+            if _check_should_abort():
+                failed = True
+                results[arm_id] = {
+                    "ok": False,
+                    "executed": False,
+                    "stopped": True,
+                    "error": "aborted before rendezvous arm %s due to emergency /stop" % arm_id,
+                }
+                if on_rendezvous_event:
+                    try:
+                        st = on_rendezvous_event("fault")
+                        if st:
+                            rendezvous_states.append(st)
+                    except Exception:  # noqa: BLE001
+                        pass
+                break
             res = run_one(arm_id, barrier=None)
             results[arm_id] = res
             if not res["ok"]:
                 failed = True
                 if on_rendezvous_event:
-                    st = on_rendezvous_event("fault")
-                    if st:
-                        rendezvous_states.append(st)
+                    try:
+                        st = on_rendezvous_event("fault")
+                        if st:
+                            rendezvous_states.append(st)
+                    except Exception:  # noqa: BLE001
+                        pass
                 break
             if on_rendezvous_event and idx < len(events):
-                st = on_rendezvous_event(events[idx])
+                try:
+                    st = on_rendezvous_event(events[idx])
+                    if st:
+                        rendezvous_states.append(st)
+                except Exception as exc:  # noqa: BLE001
+                    abort_event.set()
+                    failed = True
+                    results[arm_id] = {
+                        **res,
+                        "ok": False,
+                        "stopped": True,
+                        "error": str(exc),
+                    }
+                    break
+        if not failed and on_rendezvous_event:
+            try:
+                st = on_rendezvous_event("release")
                 if st:
                     rendezvous_states.append(st)
-        if not failed and on_rendezvous_event:
-            st = on_rendezvous_event("release")
-            if st:
-                rendezvous_states.append(st)
+            except Exception:  # noqa: BLE001
+                abort_event.set()
+                failed = True
     else:
         barrier = threading.Barrier(len(arm_ids))
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(arm_ids)) as pool:
@@ -580,16 +633,18 @@ def execute_group_trajectories(
                     results[aid] = res
                     if not res.get("ok"):
                         abort_event.set()
-                if abort_event.is_set() and pending:
+                if (_check_should_abort() or abort_event.is_set()) and pending:
                     now_m = time.monotonic()
                     if now_m - last_stop_sweep >= 0.20:
                         last_stop_sweep = now_m
                         _stop_all_arms()
-        # Post-join sweep: if any arm aborted/failed (including client-side timeout),
-        # send /stop to EVERY arm so no timed-out or racing edge keeps moving.
-        if abort_event.is_set() or any(not r.get("ok") for r in results.values()):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(arm_ids))) as sp:
-                list(sp.map(_stop_one, arm_ids))
+
+    # Post-execution sweep (both rendezvous and simultaneous): if any arm aborted/failed
+    # (including client-side timeout or E-Stop), send /stop to EVERY arm so no timed-out
+    # or racing edge keeps moving.
+    if abort_event.is_set() or any(not r.get("ok") for r in results.values()):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(arm_ids))) as sp:
+            list(sp.map(_stop_one, arm_ids))
 
     all_ok = all(r.get("ok") for r in results.values()) and len(results) == len(arm_ids)
     out = {
@@ -597,6 +652,7 @@ def execute_group_trajectories(
         "group_id": group_id,
         "sync": sync_mode,
         "executed": all_ok and all(r.get("executed") for r in results.values()),
+        "stopped": any(bool(r.get("stopped")) for r in results.values()),
         "arms": results,
     }
     if scheduled_start_ms is not None:

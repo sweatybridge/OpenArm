@@ -84,6 +84,15 @@ def make_handler():
             self.end_headers()
             self.wfile.write(body)
 
+        def _check_csrf(self) -> bool:
+            sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+                return False
+            # Backend-only pg_durable activity worker: reject any browser Origin header.
+            if (self.headers.get("Origin") or "").strip():
+                return False
+            return True
+
         def _authorized(self) -> bool:
             if not CFG.activity_token:
                 return True
@@ -119,6 +128,9 @@ def make_handler():
                 self._send(404, {"error": "not found"})
 
         def do_POST(self):
+            if not self._check_csrf():
+                self._send(403, {"error": "forbidden cross-origin request"})
+                return
             if not self._authorized():
                 self._send(401, {"error": "unauthorized"})
                 return

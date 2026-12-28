@@ -374,7 +374,7 @@ def marker_reprojection(T_base_cam, corners, K, dist, marker):
     import cv2
 
     T_base_marker = base_marker.base_from_marker(
-        marker["at"], float(marker.get("yaw", 0.0)), mode="vertical")
+        marker["at"], float(marker.get("yaw", 0.0)), mode=str(marker.get("mode") or "vertical"))
     T_cam_marker = ex.invert(np.asarray(T_base_cam, dtype=float)) @ T_base_marker
     rvec, _jacobian = cv2.Rodrigues(T_cam_marker[:3, :3])
     points = base_marker.object_points(float(marker.get("size_m", base_marker.SIZE_M)))
@@ -459,7 +459,7 @@ def refit_session(eye, calibration, marker, calib_dir, plane_z=0.0, mount="fixed
                             "rig to average" % (spread, MARKER_SPREAD_MAX_MM))
 
     T_base_marker = base_marker.base_from_marker(
-        marker["at"], float(marker.get("yaw", 0.0)), mode="vertical")
+        marker["at"], float(marker.get("yaw", 0.0)), mode=str(marker.get("mode") or "vertical"))
     T_base_cam = T_base_marker @ np.linalg.inv(average_pnp(matrices))
     if float(np.linalg.norm(T_base_cam[:3, 3])) > ex.MAX_CAMERA_M:
         raise IdentifyError("the averaged solve put the camera %.1f m from the base (limit %.0f)"

@@ -473,9 +473,11 @@
             c.stop({ notifyServer: false });
           }
           resetVideoUI();
-          hudState.textContent = "state: idle";
-          hudState.className = "pill mono";
-          setStatus("disconnected");
+          if (!hasEstopFailedBanner()) {
+            hudState.textContent = "state: idle";
+            hudState.className = "pill mono";
+            setStatus("disconnected");
+          }
           renderControls();
         },
       });
@@ -487,7 +489,7 @@
       videoConnectedAt = isVideoExpected() ? performance.now() : 0;
       remoteActiveArm = peer.active ? peer.activeArm : null;
       remoteOwnerPeerId = peer.active ? peer.ownerPeerId : null;
-      if (!activeControl) {
+      if (!activeControl && !hasEstopFailedBanner()) {
         setStatus(
           isHeldByOther() ? `watching · controlled (${remoteActiveArm})` : "watching video",
           isHeldByOther() ? "warn" : "ok"
@@ -710,9 +712,11 @@
           activeControl = null;
           disengageTracking();
           c.stop({ notifyServer: false });
-          hudState.textContent = "state: idle";
-          hudState.className = "pill mono";
-          setStatus(activePeer ? "watching video" : "idle", activePeer ? "ok" : "");
+          if (!hasEstopFailedBanner()) {
+            hudState.textContent = "state: idle";
+            hudState.className = "pill mono";
+            setStatus(activePeer ? "watching video" : "idle", activePeer ? "ok" : "");
+          }
         }
       }
       if (Array.isArray(h.arms) && h.arms.length > 0 && !activeControl && !controlConnecting) {
@@ -729,7 +733,7 @@
       const vidSummary = h.video ? `${h.video.mode}${h.video.detail ? " " + h.video.detail : ""}` : "none";
       const viewers = typeof h.viewers === "number" ? ` · viewers=${h.viewers}` : "";
       footerServer.textContent = `server: v${h.version || "?"} · execute=${h.execute ? "ON" : "OFF"} · video=${vidSummary}${viewers}`;
-      if (!h.execute && !activeControl && !activePeer) {
+      if (!h.execute && !activeControl && !activePeer && !hasEstopFailedBanner()) {
         setStatus("REBOT_EXECUTE=0 (view-only)", "warn");
       }
       // Auto-connect shared video stream when no token is required (or token already stored).

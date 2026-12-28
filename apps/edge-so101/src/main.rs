@@ -1444,6 +1444,7 @@ struct SessionLifecycle {
     stop_requested_gen: Option<u64>,
     torque_may_be_enabled: bool,
     torque_release_failed: Option<String>,
+    last_torque_confirmed_off_gen: Option<u64>,
     teleop_thread: Option<thread::JoinHandle<()>>,
     shutting_down: bool,
 }
@@ -1457,6 +1458,7 @@ impl Default for SessionLifecycle {
             stop_requested_gen: None,
             torque_may_be_enabled: false,
             torque_release_failed: None,
+            last_torque_confirmed_off_gen: None,
             teleop_thread: None,
             shutting_down: false,
         }
@@ -1628,11 +1630,14 @@ impl SessionGuard {
         if let Some(err) = release_err {
             lc.torque_release_failed = Some(err);
             lc.torque_may_be_enabled = true;
+            lc.last_torque_confirmed_off_gen = None;
         } else if self.keep_torque_enabled {
             lc.torque_may_be_enabled = true;
+            lc.last_torque_confirmed_off_gen = None;
         } else if self.torque_confirmed_released {
             lc.torque_may_be_enabled = false;
             lc.torque_release_failed = None;
+            lc.last_torque_confirmed_off_gen = Some(self.generation);
         }
         if lc.generation == self.generation {
             lc.phase = SessionPhase::Idle;
@@ -2180,12 +2185,13 @@ fn perform_stop(state: &ServerState, allow_without_execute_flag: bool) -> (u16, 
             }
 
             // Re-check lifecycle state after the stopped session reached Idle.
-            let (release_failed, still_may_be_enabled, still_busy) = {
+            let (release_failed, still_may_be_enabled, still_busy, torque_confirmed_off) = {
                 let lc = state.sessions.state.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     lc.torque_release_failed.clone(),
                     lc.torque_may_be_enabled,
                     lc.phase != SessionPhase::Idle,
+                    lc.last_torque_confirmed_off_gen == Some(session_gen),
                 )
             };
             // Read-only `Pose` never attempts `servos.release()`; when `torque_release_failed`
@@ -2207,7 +2213,7 @@ fn perform_stop(state: &ServerState, allow_without_execute_flag: bool) -> (u16, 
                 // Another session started concurrently; keep stopping until Idle.
                 continue;
             }
-            if kind != SessionKind::Pose
+            if torque_confirmed_off
                 && !state.args.hw.stay_enabled
                 && !still_may_be_enabled
                 && release_failed.is_none()
@@ -2221,8 +2227,9 @@ fn perform_stop(state: &ServerState, allow_without_execute_flag: bool) -> (u16, 
                     }),
                 );
             }
-            // Fall through to idle release if torque may still be energized (e.g. --stay-enabled,
-            // read-only Pose never touched torque, or a latched fault needs active recovery).
+            // Fall through to idle release if the stopped generation did not explicitly
+            // confirm torque_enable == 0 (e.g. --stay-enabled, Pose, failed open/preflight,
+            // or a latched fault needing active recovery).
         }
 
         // Now `Idle` — check whether torque might be enabled (or needs recovery release).
@@ -4853,6 +4860,41 @@ mod tests {
             assert!(
                 gap >= Duration::from_millis(32),
                 "waypoint {i} compressed to {gap:?} (< 32ms for eff_dt=40ms) after serial stall"
+            );
+        }
+    }
+
+    #[test]
+    fn r4_p0_so101_stop_overlapping_failed_play_and_teleop_startup() {
+        let mut hw = HardwareArgs::default();
+        hw.mock = true;
+        let cfg = build_feetech_config(&hw).unwrap();
+
+        for kind in [SessionKind::Play, SessionKind::Teleop] {
+            let mut bus = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            bus.force_torque_enabled(true);
+            let state = Arc::new(mock_state_with_hw(true, "tok", hw.clone(), bus));
+            assert!(mock_torque_states(&state).iter().all(|(_, on)| *on));
+
+            // Simulate Play/Teleop in Starting phase (e.g. open/preflight failing before TorqueGuard)
+            let (guard, _) = state
+                .sessions
+                .try_start(kind, true, None)
+                .expect("session starts");
+            let state_bg = Arc::clone(&state);
+            let h_stop = thread::spawn(move || perform_stop(&state_bg, false));
+            thread::sleep(Duration::from_millis(20));
+            // Finish without confirming torque release (simulating failed open/preflight or unwind).
+            guard.finish();
+            let (st, body) = h_stop.join().unwrap();
+            assert_eq!(
+                st, 200,
+                "POST /stop overlapping failed {kind:?} startup must succeed via IdleRelease: {body}"
+            );
+            assert_eq!(body["torque_released"], true);
+            assert!(
+                mock_torque_states(&state).iter().all(|(_, on)| !*on),
+                "POST /stop overlapping failed {kind:?} startup must actively de-energize all servos"
             );
         }
     }

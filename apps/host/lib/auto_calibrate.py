@@ -193,6 +193,10 @@ class ArmGateway:
             raise AutoError(payload.get("error", "the gateway refused to build the trajectory"))
         return payload
 
+    def stop(self, arm="all", timeout=5.0):
+        """Send emergency POST /stop to the arm gateway."""
+        return self._call("POST", "/stop", {"arm": str(arm or "all")}, timeout=float(timeout))
+
 
 # --------------------------------------------------------------------------- #
 # Finding the tip
@@ -978,15 +982,26 @@ def run(arm, eye, calibration, options: Options, captures_dir, recorder, mount="
         failure = None
         ticker = None
         stop_ticker = threading.Event()
+        move_dispatched = False
+        move_returned = False
         try:
             recorder.enable()
             ticker = threading.Thread(target=_tick_progress,
                                       args=(note, seconds, stop_ticker), daemon=True)
             ticker.start()
+            move_dispatched = True
             arm.move_sequence(targets, seconds, hold=sweep.HOLD_SECONDS)
-        except Exception as error:      # noqa: BLE001 - carried past the cleanup
+            move_returned = True
+        except BaseException as error:  # noqa: BLE001 - carried past cleanup (including KeyboardInterrupt)
             failure = error
         finally:
+            if move_dispatched and not move_returned:
+                stop_fn = getattr(arm, "stop", None)
+                if callable(stop_fn):
+                    try:
+                        stop_fn()
+                    except Exception:  # noqa: BLE001 - best-effort emergency stop
+                        pass
             stop_ticker.set()
             if ticker is not None:
                 ticker.join(timeout=2.0)

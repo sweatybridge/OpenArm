@@ -379,7 +379,14 @@ def plan_targets(body):
     if not isinstance(body, dict):
         raise GatewayError("body must be a JSON object", 400)
     execute_flag = cfg("EXECUTE")
-    has_pose_override = body.get("pose") is not None
+    has_pose_override = (
+        body.get("pose") is not None
+        or body.get("base_pose") is not None
+        or (
+            isinstance(body.get("partner_static_q"), dict)
+            and bool(body["partner_static_q"].get("base_poses"))
+        )
+    )
     arm_id = str(body.get("arm") or "").strip()
     if arm_id:
         spec = get_arm_spec(arm_id)
@@ -905,9 +912,19 @@ def home_arm_request(body):
     dry_run = parse_optional_bool(body, "dry_run", default=False)
     plan_only = parse_optional_bool(body, "plan_only", default=False)
     shadow = parse_shadow_flag(body)
-    has_pose_override = body.get("pose") is not None
+    has_pose_override = (
+        body.get("pose") is not None
+        or body.get("base_pose") is not None
+        or (
+            isinstance(body.get("partner_static_q"), dict)
+            and bool(body["partner_static_q"].get("base_poses"))
+        )
+    )
     if has_pose_override and not (dry_run or plan_only or shadow):
-        raise GatewayError("'pose' override is only allowed for dry-run homing (dry_run=true)", 409)
+        raise GatewayError(
+            "'pose' / 'base_pose' / 'base_poses' override is only allowed for dry-run homing (dry_run=true)",
+            409,
+        )
 
     execute_flag = cfg("EXECUTE")
     if not (dry_run or plan_only or shadow) and not execute_flag:

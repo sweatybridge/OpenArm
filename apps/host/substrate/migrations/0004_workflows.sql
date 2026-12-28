@@ -197,13 +197,22 @@ DECLARE
   sha text;
   kp text;
   tout int;
+  play_dl timestamptz;
 BEGIN
   SELECT * INTO ex FROM evidence.execution WHERE exec_id = p_exec_id FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'unknown execution %', p_exec_id; END IF;
   tout := greatest(1, COALESCE(ex.record_timeout_s, 120));
+  play_dl := COALESCE(
+    ex.play_deadline,
+    CASE WHEN ex.play_started_at IS NOT NULL
+         THEN ex.play_started_at + make_interval(secs => greatest(30, COALESCE(ex.play_timeout_s, 900)))
+         ELSE NULL
+    END
+  );
 
   -- Replay after claim: never auto-replay; if telemetry already landed recover
-  -- playing -> played, otherwise ensure record_deadline is bounded (no infinite loop).
+  -- playing -> played, otherwise hold the fail-closed 'playing' lock until
+  -- play_deadline expires so a concurrent workflow cannot dispatch colliding motion.
   IF p_response IS NOT NULL AND p_response ? 'claimed'
      AND COALESCE((p_response->>'claimed')::boolean, true) = false THEN
     IF ex.status = 'playing' THEN
@@ -213,10 +222,16 @@ BEGIN
         UPDATE evidence.execution
            SET record_deadline = now() + make_interval(secs => tout), updated_at = now()
          WHERE exec_id = p_exec_id;
+      ELSIF play_dl IS NOT NULL AND play_dl > now() THEN
+        UPDATE evidence.execution
+           SET error = COALESCE(NULLIF(error, ''), 'unverified play lock held until play_deadline'),
+               record_deadline = GREATEST(COALESCE(record_deadline, play_dl), play_dl),
+               updated_at = now()
+         WHERE exec_id = p_exec_id;
       ELSE
         UPDATE evidence.execution
            SET status = 'dead',
-               error = COALESCE(error, 'activity crashed after play claim with no telemetry'),
+               error = COALESCE(NULLIF(error, ''), 'activity crashed after play claim with no telemetry'),
                updated_at = now()
          WHERE exec_id = p_exec_id;
       END IF;
@@ -225,9 +240,17 @@ BEGIN
   END IF;
 
   IF p_response IS NULL THEN
-    UPDATE evidence.execution
-       SET status = 'dead', error = 'no play response', updated_at = now()
-     WHERE exec_id = p_exec_id AND status IN ('pending','playing');
+    IF ex.status = 'playing' AND play_dl IS NOT NULL AND play_dl > now() THEN
+      UPDATE evidence.execution
+         SET error = COALESCE(NULLIF(error, ''), 'no play response; play lock held until play_deadline'),
+             record_deadline = GREATEST(COALESCE(record_deadline, play_dl), play_dl),
+             updated_at = now()
+       WHERE exec_id = p_exec_id;
+    ELSE
+      UPDATE evidence.execution
+         SET status = 'dead', error = 'no play response', updated_at = now()
+       WHERE exec_id = p_exec_id AND status IN ('pending','playing');
+    END IF;
     RETURN execution_get(p_exec_id);
   END IF;
 

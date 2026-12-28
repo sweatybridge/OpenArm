@@ -1528,5 +1528,209 @@ class TestRound3GatewayAndUISafety(unittest.TestCase):
                 self.assertEqual(played, [], "POST /play must not fire if E-Stop occurred during _check_edge_can_up")
 
 
+# ---------------------------------------------------------------------------
+# Round 4 P1: CSRF, base_poses dry_run_only, group-member 409, stop-epoch race, /run Escape
+# ---------------------------------------------------------------------------
+
+class TestRound4GatewayAndUISafety(unittest.TestCase):
+    def test_r4_p1_1_csrf_and_content_type_blocked_on_planner_and_capture(self):
+        import io
+        from email.message import Message
+
+        # 1. planner_server._check_csrf + _body Content-Type enforcement
+        def _make_handler(headers_dict, body_bytes=b'{"q":[0,0,0,0,0,0]}'):
+            h = planner_server.Handler.__new__(planner_server.Handler)
+            msg = Message()
+            for k, v in headers_dict.items():
+                msg[k] = v
+            if body_bytes and "Content-Length" not in headers_dict:
+                msg["Content-Length"] = str(len(body_bytes))
+            h.headers = msg
+            h.rfile = io.BytesIO(body_bytes)
+            return h
+
+        # Cross-site Sec-Fetch-Site -> 403
+        with self.assertRaises(planner_server.GatewayError) as c1:
+            _make_handler({"Host": "127.0.0.1:8000", "Sec-Fetch-Site": "cross-site"})._check_csrf()
+        self.assertEqual(c1.exception.status, 403)
+
+        # Cross-origin Origin -> 403
+        with self.assertRaises(planner_server.GatewayError) as c2:
+            _make_handler({"Host": "127.0.0.1:8000", "Origin": "https://evil.example"})._check_csrf()
+        self.assertEqual(c2.exception.status, 403)
+
+        # Origin: null -> 403
+        with self.assertRaises(planner_server.GatewayError) as c3:
+            _make_handler({"Host": "127.0.0.1:8000", "Origin": "null"})._check_csrf()
+        self.assertEqual(c3.exception.status, 403)
+
+        # Same-origin Origin + Host -> allowed
+        _make_handler({"Host": "127.0.0.1:8000", "Origin": "http://127.0.0.1:8000", "Sec-Fetch-Site": "same-origin"})._check_csrf()
+
+        # Non-empty body with text/plain -> 415
+        with self.assertRaises(planner_server.GatewayError) as c4:
+            _make_handler({"Host": "127.0.0.1:8000", "Content-Type": "text/plain"})._body()
+        self.assertEqual(c4.exception.status, 415)
+
+        # Valid application/json body -> parsed
+        parsed = _make_handler({"Host": "127.0.0.1:8000", "Content-Type": "application/json; charset=utf-8"})._body()
+        self.assertIn("q", parsed)
+
+        # 2. capture_server token_middleware CSRF + Content-Type enforcement even when token == ""
+        from capture import common as capture_common
+
+        async def _run_capture_csrf():
+            mw = capture_common.token_middleware("")
+
+            class _Req:
+                def __init__(self, method="POST", path="/home", headers=None, host="127.0.0.1:8443", content_length=12, content_type="application/json"):
+                    self.method = method
+                    self.path = path
+                    self.headers = headers or {}
+                    self.host = host
+                    self.scheme = "http"
+                    self.content_length = content_length
+                    self.content_type = content_type
+
+            async def _ok_handler(_req):
+                return capture_common.web.json_response({"ok": True})
+
+            r_xsite = await mw(_Req(headers={"Sec-Fetch-Site": "cross-site"}), _ok_handler)
+            self.assertEqual(r_xsite.status, 403)
+            r_xorig = await mw(_Req(headers={"Origin": "https://evil.example"}), _ok_handler)
+            self.assertEqual(r_xorig.status, 403)
+            r_txt = await mw(_Req(content_type="text/plain"), _ok_handler)
+            self.assertEqual(r_txt.status, 415)
+            # Non-JSON upload /capture with multipart is allowed when same-origin
+            r_cap = await mw(_Req(path="/capture", content_type="multipart/form-data"), _ok_handler)
+            self.assertEqual(r_cap.status, 200)
+            # Same-origin application/json passes
+            r_ok = await mw(_Req(headers={"Origin": "http://127.0.0.1:8443", "Sec-Fetch-Site": "same-origin"}), _ok_handler)
+            self.assertEqual(r_ok.status, 200)
+
+        asyncio.run(_run_capture_csrf())
+
+    def test_r4_p1_2_and_3_base_poses_dry_run_only_and_standalone_group_member_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            # 1. Live /home with partner_static_q.base_poses override must fail closed with 409
+            with (
+                mock.patch.object(planner_server, "OUT_DIR", out_dir),
+                mock.patch.object(planner_server, "EXECUTE", True),
+                mock.patch.object(planner_server, "SHADOW", False),
+                mock.patch.object(planner_server, "pg_mirror", return_value=None),
+            ):
+                with self.assertRaises(planner_server.GatewayError) as ctx_home:
+                    planner_server.home_arm_request({
+                        "arm": "so101",
+                        "partner_static_q": {
+                            "arm": "b601",
+                            "q": [0.0] * 7,
+                            "base_poses": {"b601": [0, 0, 0, 0, 0, 0], "so101": [5.0, 5.0, 0, 0, 0, 0]},
+                        },
+                    })
+                self.assertEqual(ctx_home.exception.status, 409)
+
+            # 2. plan_group_request with base_poses override marks group and member plans dry_run_only,
+            #    and normal group member plan is refused standalone via POST /execute (409).
+            fake_b = _sample_b601_traj()
+            fake_s = _sample_so101_traj()
+            fake_s_summary = {"arm": "so101", "duration_s": 1.0, "waypoints": 2}
+
+            def _fake_plan_targets(body):
+                pid = planner_server.new_id()
+                (out_dir / f"{pid}.json").write_text(json.dumps(fake_b), encoding="utf-8")
+                return {"ok": True, "id": pid, "summary": {"duration_s": 1.0, "waypoints": 2}}
+
+            with (
+                mock.patch.object(planner_server, "OUT_DIR", out_dir),
+                mock.patch.object(planner_server, "EXECUTE", True),
+                mock.patch.object(planner_server, "SHADOW", False),
+                mock.patch.object(planner_server, "pg_mirror", return_value=None),
+                mock.patch.object(planner_server, "plan_targets", side_effect=_fake_plan_targets),
+                mock.patch("planner.edge.get_arm_registry", return_value=_two_arm_registry()),
+                mock.patch("planner.groups.get_arm_registry", return_value=_two_arm_registry()),
+                mock.patch.object(multi_arm, "plan_so101_request", side_effect=lambda *_a, **_kw: (dict(fake_s), dict(fake_s_summary))),
+                mock.patch.object(multi_arm, "check_inter_arm_trajectories", return_value={"safe": True, "min_clearance_m": 0.2}),
+            ):
+                grp_override = planner_server.plan_group_request({
+                    "sync": "rendezvous",
+                    "frame": "arm",
+                    "base_poses": {"b601": [0, 0, 0, 0, 0, 0], "so101": [5.0, 5.0, 0, 0, 0, 0]},
+                    "arms": {
+                        "b601": {"targets": [{"tip": [0.3, 0.0, 0.2]}], "gripper": "none"},
+                        "so101": {"targets": [{"tip": [0.2, 0.0, 0.1]}]},
+                    },
+                })
+                self.assertTrue(grp_override.get("dry_run_only"))
+                with self.assertRaises(planner_server.GatewayError) as ctx_g_dry:
+                    planner_server.execute_group_request({"group_id": grp_override["group_id"]})
+                self.assertEqual(ctx_g_dry.exception.status, 409)
+
+                # Normal group (no base_poses override): member plan MUST be refused standalone via execute_one
+                grp_real = planner_server.plan_group_request({
+                    "sync": "rendezvous",
+                    "frame": "arm",
+                    "arms": {
+                        "b601": {"targets": [{"tip": [0.3, 0.0, 0.2]}], "gripper": "none"},
+                        "so101": {"targets": [{"tip": [0.2, 0.0, 0.1]}]},
+                    },
+                })
+                self.assertFalse(grp_real.get("dry_run_only", False))
+                with self.assertRaises(planner_server.GatewayError) as ctx_member:
+                    planner_server.execute_one({"id": grp_real["plans"]["so101"]})
+                self.assertEqual(ctx_member.exception.status, 409)
+                self.assertIn("belongs to multi-arm group", str(ctx_member.exception))
+
+    def test_r4_p1_4_and_5_rendezvous_stop_epoch_abort_and_live_run_escape_estop(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            gid = "20261228T150000Z-abcdef"
+            pid_b = "20261228T150000Z-ab0001"
+            pid_s = "20261228T150000Z-ab0002"
+            (out_dir / f"{pid_b}.json").write_text(json.dumps({**_sample_b601_traj(), "group_id": gid}), encoding="utf-8")
+            (out_dir / f"{pid_s}.json").write_text(json.dumps({**_sample_so101_traj(), "group_id": gid}), encoding="utf-8")
+            (out_dir / f"{gid}.group.json").write_text(json.dumps({
+                "group_id": gid,
+                "sync": "rendezvous",
+                "created_at": time.time(),
+                "plans": {"b601": pid_b, "so101": pid_s},
+            }), encoding="utf-8")
+
+            dispatched = []
+            stopped_arms = []
+
+            def _fake_arm_req(spec, method, path, body=None, timeout=30.0):
+                if path == "/stop":
+                    stopped_arms.append(spec.arm_id)
+                    return 200, {"ok": True}
+                dispatched.append(spec.arm_id)
+                if spec.arm_id == "b601":
+                    # Simulate operator pressing E-Stop right as arm 1 finishes!
+                    planner_server.bump_stop_epoch()
+                    return 200, {"ok": True, "executed": True, "stopped": False}
+                return 200, {"ok": True, "executed": True, "stopped": False}
+
+            with (
+                mock.patch.object(planner_server, "OUT_DIR", out_dir),
+                mock.patch.object(planner_server, "EXECUTE", True),
+                mock.patch.object(planner_server, "SHADOW", False),
+                mock.patch.object(planner_server, "pg_mirror", return_value=None),
+                mock.patch("planner.edge.get_arm_registry", return_value=_two_arm_registry()),
+                mock.patch("planner.groups.get_arm_registry", return_value=_two_arm_registry()),
+                mock.patch.object(multi_arm, "arm_edge_request", side_effect=_fake_arm_req),
+            ):
+                res = planner_server.execute_group_request({"group_id": gid})
+            self.assertFalse(res["ok"])
+            self.assertEqual(dispatched, ["b601"], "so101 MUST NOT be dispatched after E-Stop bumped stop_epoch")
+            self.assertIn("b601", stopped_arms)
+            self.assertIn("so101", stopped_arms)
+
+        # Verify live.html tracks CHAT.toolInFlight in /run slash command AND LIB.runningAbort in toolRunLibraryItem
+        live_html = (Path(__file__).resolve().parents[3] / "apps" / "host" / "web" / "live.html").read_text(encoding="utf-8")
+        self.assertIn('CHAT.toolInFlight = true;\n      let res;\n      try {\n        res = await runToolWithPolicy("run_library_item"', live_html)
+        self.assertIn('const ac = args.execute === true ? new AbortController() : null;\n  if (ac && typeof LIB !== "undefined") LIB.runningAbort = ac;', live_html)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

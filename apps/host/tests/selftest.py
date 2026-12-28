@@ -1970,8 +1970,11 @@ def test_planner_offline(workdir: Path):
 
         def call(method, path, body=None, token="planner-token"):
             data = json.dumps(body).encode() if body is not None else None
+            headers = {"X-Rebot-Token": token} if token else {}
+            if data is not None:
+                headers["Content-Type"] = "application/json"
             request = urllib.request.Request(base + path, data=data, method=method,
-                                             headers={"X-Rebot-Token": token} if token else {})
+                                             headers=headers)
             try:
                 with urllib.request.urlopen(request, timeout=10) as answer:
                     return answer.status, json.loads(answer.read())

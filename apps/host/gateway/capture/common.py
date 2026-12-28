@@ -314,15 +314,63 @@ async def json_errors(request: web.Request, handler):
         return web.json_response({"ok": False, "error": message}, status=error.status)
 
 
+_NON_JSON_MUTATING_PREFIXES = ("/capture", "/whip", "/whep", "/trace")
+
+
+def _check_mutating_csrf(request: web.Request) -> web.Response | None:
+    """Block cross-origin browser CSRF on mutating routes (including loopback without token)."""
+    sec_fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+        return web.json_response({"ok": False, "error": "forbidden cross-origin request"}, status=403)
+    origin = (request.headers.get("Origin") or "").strip()
+    if origin:
+        parsed = urllib.parse.urlsplit(origin)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return web.json_response({"ok": False, "error": "forbidden cross-origin request"}, status=403)
+        host_header = (request.host or "").strip()
+        if not host_header:
+            return web.json_response({"ok": False, "error": "forbidden cross-origin request"}, status=403)
+        req_parsed = urllib.parse.urlsplit(f"{request.scheme}://{host_header}")
+        try:
+            orig_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            req_port = req_parsed.port or (443 if request.scheme == "https" else 80)
+        except ValueError:
+            return web.json_response({"ok": False, "error": "forbidden cross-origin request"}, status=403)
+        if (
+            (parsed.hostname or "").lower() != (req_parsed.hostname or "").lower()
+            or orig_port != req_port
+        ):
+            return web.json_response({"ok": False, "error": "forbidden cross-origin request"}, status=403)
+    path = request.path or ""
+    is_non_json = (
+        path == "/capture"
+        or path == "/trace"
+        or path.startswith("/whip")
+        or path.startswith("/whep")
+    )
+    if not is_non_json:
+        has_body = (
+            (request.content_length is not None and request.content_length > 0)
+            or "chunked" in (request.headers.get("Transfer-Encoding") or "").lower()
+        )
+        if has_body and (request.content_type or "").strip().lower() != "application/json":
+            return web.json_response({"ok": False, "error": "Content-Type must be application/json"}, status=415)
+    return None
+
+
 def token_middleware(token: str):
-    """Reject writes without the shared token; reads stay open on the LAN."""
+    """Reject cross-origin CSRF and writes without the shared token; reads stay open on the LAN."""
     @web.middleware
     async def middleware(request, handler):
-        if token and request.method not in ("GET", "HEAD", "OPTIONS"):
-            provided = request.headers.get("X-Rebot-Token", "")
-            if not hmac.compare_digest(provided, token):
-                return web.json_response({"ok": False, "error": "missing or wrong X-Rebot-Token"},
-                                         status=401)
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            csrf_denied = _check_mutating_csrf(request)
+            if csrf_denied is not None:
+                return csrf_denied
+            if token:
+                provided = request.headers.get("X-Rebot-Token", "")
+                if not hmac.compare_digest(provided, token):
+                    return web.json_response({"ok": False, "error": "missing or wrong X-Rebot-Token"},
+                                             status=401)
         return await handler(request)
     return middleware
 

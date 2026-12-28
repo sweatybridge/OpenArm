@@ -120,15 +120,14 @@ def detect_tag(gray, dictionary, tag_id=None):
     return found[index], np.asarray(corners[index], dtype=np.float64).reshape(-1, 2)
 
 
-def tag_pose(corners, tag_size, K, dist):
+def tag_pose(corners, tag_size, K, dist, T_base_tag=None, min_cam_z=0.0):
     """Pose of the tag in the camera frame, plus its reprojection error in px.
 
-    A planar solve has a mirror twin; the real one sees the printed face (the
-    tag's +z points back at the camera). Take the best front-facing candidate
-    from three independent solvers, exactly as `base_marker.solve` does.
-    Rotating one solution by Rx(pi) to flip its normal is NOT the mirror twin:
-    it breaks the corner correspondence (~80 px reprojection on an exact
-    solution) while looking like a fix.
+    A planar solve has two mirror twins that BOTH satisfy front-facing normal
+    (`R[:, 2] @ (-t) > 0`). Evaluate both branches via `solvePnPGeneric`
+    (`SOLVEPNP_IPPE_SQUARE`) plus `SQPNP`/`ITERATIVE`, and when `T_base_tag`
+    is supplied, prefer candidates placing the camera physically above
+    `min_cam_z` (never silently choosing the underground mirror twin).
     """
     obj = tag_object_points(tag_size)
     img = np.asarray(corners, dtype=np.float64).reshape(-1, 1, 2)
@@ -138,7 +137,41 @@ def tag_pose(corners, tag_size, K, dist):
         errors = np.linalg.norm(projected.reshape(-1, 2) - corners, axis=1)
         return float(np.sqrt(np.mean(errors ** 2)))
 
+    def _add_candidate(rvec, tvec, candidates):
+        rotation = cv2.Rodrigues(rvec)[0]
+        translation = np.asarray(tvec, dtype=float).reshape(3)
+        if not (np.all(np.isfinite(rotation)) and np.all(np.isfinite(translation))):
+            return
+        rms = rms_of(rvec, tvec)
+        if not math.isfinite(rms):
+            return
+        cam_z = None
+        if T_base_tag is not None:
+            T_bc = base_from_camera(rotation, translation, T_base_tag)
+            if np.all(np.isfinite(T_bc)):
+                cam_z = float(T_bc[2, 3])
+        candidates.append({
+            "rvec": np.asarray(rvec, dtype=np.float64).reshape(3, 1),
+            "tvec": translation,
+            "rotation": rotation,
+            "rms": rms,
+            "front": float(rotation[:, 2] @ (-translation)) > 0.0,
+            "above_plane": (cam_z is not None and cam_z > float(min_cam_z)),
+        })
+
     candidates = []
+    # Collect both planar IPPE_SQUARE mirror branches first.
+    if hasattr(cv2, "solvePnPGeneric"):
+        try:
+            n_sol, rvecs, tvecs, _ = cv2.solvePnPGeneric(
+                obj, img, K, dist, flags=cv2.SOLVEPNP_IPPE_SQUARE
+            )
+            if n_sol:
+                for rv, tv in zip(rvecs, tvecs):
+                    _add_candidate(rv, tv, candidates)
+        except cv2.error:
+            pass
+
     solvers = [cv2.SOLVEPNP_IPPE_SQUARE,
                getattr(cv2, "SOLVEPNP_SQPNP", None),
                cv2.SOLVEPNP_ITERATIVE]
@@ -149,20 +182,19 @@ def tag_pose(corners, tag_size, K, dist):
             continue
         if not ok:
             continue
-        rotation = cv2.Rodrigues(rvec)[0]
-        translation = np.asarray(tvec, dtype=float).reshape(3)
-        candidates.append({
-            "rvec": rvec, "tvec": translation, "rotation": rotation,
-            "rms": rms_of(rvec, tvec),
-            "front": float(rotation[:, 2] @ (-translation)) > 0.0,
-        })
+        _add_candidate(rvec, tvec, candidates)
     if not candidates:
         raise LocateError("solvePnP failed on the tag")
     front = [candidate for candidate in candidates if candidate["front"]]
     if not front:
         raise LocateError("the tag solved only from behind: is the printed face toward "
                           "the camera?")
-    best = min(front, key=lambda candidate: candidate["rms"])
+    pool = front
+    if T_base_tag is not None:
+        above = [candidate for candidate in front if candidate["above_plane"]]
+        if above:
+            pool = above
+    best = min(pool, key=lambda candidate: candidate["rms"])
     rvec, tvec, rotation = best["rvec"], best["tvec"], best["rotation"]
     try:
         # LM writes through its inputs; copies keep the candidate intact if the
@@ -171,8 +203,15 @@ def tag_pose(corners, tag_size, K, dist):
                                             rvec.copy(), tvec.reshape(3, 1).copy())
         rotation2 = cv2.Rodrigues(rvec2)[0]
         tvec2 = np.asarray(tvec2, dtype=float).reshape(3)
-        if (rms_of(rvec2, tvec2) <= best["rms"] * 1.05
-                and float(rotation2[:, 2] @ (-tvec2)) > 0.0):
+        rms2 = rms_of(rvec2, tvec2)
+        above_ok = True
+        if T_base_tag is not None and best["above_plane"]:
+            T_bc2 = base_from_camera(rotation2, tvec2, T_base_tag)
+            above_ok = bool(np.all(np.isfinite(T_bc2)) and float(T_bc2[2, 3]) > float(min_cam_z))
+        if (math.isfinite(rms2)
+                and rms2 <= best["rms"] * 1.05
+                and float(rotation2[:, 2] @ (-tvec2)) > 0.0
+                and above_ok):
             rvec, tvec, rotation = rvec2, tvec2, rotation2
     except cv2.error:
         pass  # the solver's answer is already usable; refinement is a bonus
@@ -316,16 +355,32 @@ def locate(image, meta, calibration, options: Options):
             getattr(cv2.aruco, ARUCO_DICTS[options.dictionary]))
         tag_id, corners = detect_tag(gray, dictionary, options.tag_id)
 
-        R_cam_tag, t_cam_tag, reproj = tag_pose(corners, options.tag_size, calibration.K,
-                                                calibration.dist)
-        if reproj > options.max_reproj:
+        T_base_tag = tag_in_base(options.tag_x, options.tag_y, options.tag_z, options.tag_yaw)
+        min_cam_z = max(0.0, float(options.plane_z))
+        R_cam_tag, t_cam_tag, reproj = tag_pose(
+            corners, options.tag_size, calibration.K, calibration.dist,
+            T_base_tag=T_base_tag, min_cam_z=min_cam_z,
+        )
+        if not math.isfinite(reproj) or reproj > options.max_reproj:
             raise LocateError(
                 "tag reprojection %.2f px is above %.2f: the phone may have moved during the "
                 "exposure, or the printed size is not %.1f mm"
                 % (reproj, options.max_reproj, options.tag_size * 1000))
 
-        T_base_tag = tag_in_base(options.tag_x, options.tag_y, options.tag_z, options.tag_yaw)
         T_base_cam = base_from_camera(R_cam_tag, t_cam_tag, T_base_tag)
+        if not np.all(np.isfinite(T_base_cam)):
+            raise LocateError("tag solve produced a non-finite camera pose")
+        if float(T_base_cam[2, 3]) <= min_cam_z:
+            raise LocateError(
+                "tag solve placed camera below the worktop plane (z=%.3f m <= %.3f m; planar mirror branch)"
+                % (float(T_base_cam[2, 3]), min_cam_z)
+            )
+        cam_dist = float(np.linalg.norm(T_base_cam[:3, 3]))
+        if not math.isfinite(cam_dist) or cam_dist > extrinsics.MAX_CAMERA_M:
+            raise LocateError(
+                "tag solve placed camera %.2f m from base (limit %.1f m)"
+                % (cam_dist, extrinsics.MAX_CAMERA_M)
+            )
 
     report = None
     if options.witness is not None:

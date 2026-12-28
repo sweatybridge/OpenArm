@@ -535,6 +535,32 @@ class TeleopSession:
         self.last_leader_q = q_raw.copy()
         # Fail closed: require strict boolean True for "clutch" so strings like "false"/"0" hold still.
         clutch = frame.get("clutch") is True
+
+        # Detect elapsed gap >= watchdog_ms before advancing last_rx_monotonic: real edges clear
+        # s.watchdog_tripped before serializing /teleop/setpoint, so the proxy must itself detect
+        # watchdog dropout and force a re-anchored hold instead of surging toward a displaced leader.
+        watchdog_s = float(self.config.watchdog_ms) / 1000.0
+        rx_gap_exceeded = self.frames_ok > 0 and (t_now - self.last_rx_monotonic) >= watchdog_s
+        send_gap_exceeded = (
+            self._last_edge_send_monotonic is not None
+            and (t_now - self._last_edge_send_monotonic) >= watchdog_s
+        )
+        if clutch and (self.clutch_active or self.matched) and (rx_gap_exceeded or send_gap_exceeded):
+            self.last_seq = seq
+            self.last_rx_monotonic = t_now
+            self.frames_ok += 1
+            self._hold_resend_pending = False
+            if self._last_edge_q_cmd is not None:
+                self._anchor_to_q(self._last_edge_q_cmd)
+            self.filter.reset()
+            self.clutch_active = False
+            self.matched = False
+            self._gripper_matched = False
+            self._leader_ref_T = None
+            self._follower_ref_T = None
+            self.state = "watchdog_hold"
+            return self._hold_reply(seq, t_now, force_send=True, watchdog_tripped=True)
+
         self.last_seq = seq
         self.last_rx_monotonic = t_now
         self.frames_ok += 1
@@ -881,6 +907,10 @@ class TeleopSession:
         }
 
 
+class EdgeStopError(ConnectionError):
+    """Raised when an abort or rollback /teleop/stop call fails to confirm edge stop."""
+
+
 class TeleopManager:
     """Single-operator exclusive control lease coordinator between teleop_server and edge servers."""
 
@@ -948,9 +978,27 @@ class TeleopManager:
             )
         return int(st), payload
 
+    def _abort_edge_stop(self, spec: multi_arm.ArmSpec, context: str) -> None:
+        """Issue /teleop/stop on abort/rollback and raise EdgeStopError if edge fails to confirm."""
+        try:
+            st, resp = self._call_edge(spec, "POST", "/teleop/stop", body={}, timeout=15.0)
+        except Exception as exc:  # noqa: BLE001
+            msg = f"{context}; edge /teleop/stop failed on {spec.arm_id}: {exc}"
+            logging.error("%s", msg)
+            raise EdgeStopError(msg) from exc
+        if st != 200 or resp.get("ok") is not True:
+            detail = resp.get("error") or f"HTTP {st}"
+            msg = f"{context}; edge /teleop/stop failed on {spec.arm_id}: {detail}"
+            logging.error("%s", msg)
+            raise EdgeStopError(msg)
+
     @staticmethod
     def _rollback_session(session: TeleopSession, snap: dict[str, Any], res: dict[str, Any]) -> None:
-        if res.get("clutch_release_hold") or res.get("state") == "disengaged":
+        if (
+            res.get("clutch_release_hold")
+            or res.get("watchdog_tripped")
+            or res.get("state") in ("disengaged", "watchdog_hold")
+        ):
             # Keep session safely disengaged instead of rolling back matched/_gripper_matched to True.
             session.q_cmd = snap["q_cmd"].copy()
             session._last_tau_ff = list(snap["_last_tau_ff"]) if snap["_last_tau_ff"] is not None else None
@@ -961,7 +1009,7 @@ class TeleopManager:
             session._gripper_matched = False
             session._leader_ref_T = None
             session._follower_ref_T = None
-            session.state = "disengaged"
+            session.state = "watchdog_hold" if res.get("watchdog_tripped") else "disengaged"
             if res.get("clutch_release_hold"):
                 session._hold_resend_pending = True
         else:
@@ -1128,10 +1176,7 @@ class TeleopManager:
 
             if aborted:
                 edge_started = False
-                try:
-                    self._call_edge(spec, "POST", "/teleop/stop", body={}, timeout=15.0)
-                except Exception:  # noqa: BLE001
-                    pass
+                self._abort_edge_stop(spec, "teleop start aborted by stop")
                 raise RuntimeError("teleop start aborted by stop")
 
             return {
@@ -1146,12 +1191,9 @@ class TeleopManager:
                 "initial_q": [round(float(v), 5) for v in session.q_cmd],
                 "edge": resp,
             }
-        except Exception:
+        except Exception as exc:
             if edge_started:
-                try:
-                    self._call_edge(spec, "POST", "/teleop/stop", body={}, timeout=15.0)
-                except Exception:  # noqa: BLE001
-                    pass
+                self._abort_edge_stop(spec, f"teleop start failed ({exc})")
             raise
         finally:
             with self._lock:

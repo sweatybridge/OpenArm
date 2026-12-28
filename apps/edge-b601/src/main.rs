@@ -717,8 +717,13 @@ fn check_against_limits(raw: &TrajectoryFile, ids: &[u8]) -> Result<()> {
 /// Refuse any feedforward torque or velocity that exceeds the tighter of the
 /// URDF joint limit and the configured motor model's MIT range — instead of
 /// letting `mit_frame()` silently clip it on the wire.
-fn check_against_models(trajectory: &Trajectory, models: &[Model]) -> Result<()> {
+fn check_against_models(trajectory: &Trajectory, models: &[Model], speed: f64) -> Result<()> {
     debug_assert_eq!(trajectory.ids.len(), models.len());
+    let eff_speed = if speed.is_finite() && speed > 0.0 {
+        speed
+    } else {
+        bail!("{}: non-finite or non-positive playback speed {speed}", trajectory.path.display());
+    };
     for (index, waypoint) in trajectory.raw.waypoints.iter().enumerate() {
         if let Some(tau) = &waypoint.tau {
             for (joint, value) in tau.iter().enumerate() {
@@ -744,14 +749,18 @@ fn check_against_models(trajectory: &Trajectory, models: &[Model]) -> Result<()>
             for (joint, value) in v.iter().enumerate() {
                 let id = trajectory.ids[joint];
                 let limit = urdf_velocity_limit(id).min(models[joint].velocity);
-                if value.abs() > limit + 1e-6 {
+                let scaled_v = value * eff_speed;
+                if value.abs() > limit + 1e-6 || scaled_v.abs() > limit + 1e-6 {
                     bail!(
-                        "{}: joint {} at waypoint {} commands velocity {:+.3} rad/s, \
+                        "{}: joint {} at waypoint {} commands velocity {:+.3} rad/s \
+                         (scaled {:+.3} rad/s at speed {:.2}x), \
                          above the {:.1} rad/s limit (URDF {:.1} rad/s / {} {:.1} rad/s)",
                         trajectory.path.display(),
                         id,
                         index,
                         value,
+                        scaled_v,
+                        eff_speed,
                         limit,
                         urdf_velocity_limit(id),
                         models[joint].name,
@@ -761,8 +770,8 @@ fn check_against_models(trajectory: &Trajectory, models: &[Model]) -> Result<()>
             }
         }
     }
-    // Also check finite-difference |dq|/dt against the tighter model velocity limit
-    // even when explicit `v` feedforward is omitted.
+    // Also check finite-difference |dq|/dt (scaled by playback speed) against the
+    // tighter model velocity limit even when explicit `v` feedforward is omitted.
     for (index, pair) in trajectory.raw.waypoints.windows(2).enumerate() {
         let dt = pair[1].t - pair[0].t;
         if dt < MIN_WAYPOINT_DT_S {
@@ -775,16 +784,17 @@ fn check_against_models(trajectory: &Trajectory, models: &[Model]) -> Result<()>
         }
         for (joint, &id) in trajectory.ids.iter().enumerate() {
             let dq = (pair[1].q[joint] - pair[0].q[joint]).abs();
-            let implied_vel = dq / dt;
+            let implied_vel = (dq / dt) * eff_speed;
             let limit = urdf_velocity_limit(id).min(models[joint].velocity);
             if implied_vel > limit * 1.05 + 1e-6 {
                 bail!(
-                    "{}: joint {} between waypoints {} and {} implies velocity {implied_vel:.2} rad/s, \
-                     above the {:.1} rad/s limit (URDF {:.1} rad/s / {} {:.1} rad/s)",
+                    "{}: joint {} between waypoints {} and {} implies velocity {implied_vel:.2} rad/s \
+                     (at speed {:.2}x), above the {:.1} rad/s limit (URDF {:.1} rad/s / {} {:.1} rad/s)",
                     trajectory.path.display(),
                     id,
                     index,
                     index + 1,
+                    eff_speed,
                     limit,
                     urdf_velocity_limit(id),
                     models[joint].name,
@@ -2072,6 +2082,7 @@ impl<T: Transport> Arm<T> {
                     disabled_ok.push(*id);
                 }
                 Err(error) => {
+                    self.hardware_fault = true;
                     first_error.get_or_insert(error);
                 }
             }
@@ -3594,12 +3605,25 @@ fn resolve_play_gain_spec(
     };
 
     let (req_base, req_overrides) = parse_gain_spec(raw, default_base, ceiling, flag)?;
+    let abs_min_floor = if is_kp { 1.0_f64 } else { 0.1_f64 };
     for (idx, &id) in ids.iter().enumerate() {
         let model_lim = if is_kp { models[idx].kp } else { models[idx].kd };
         let req_val = *req_overrides.get(&id).unwrap_or(&req_base);
         let srv_val = srv_for(id);
+        let min_floor = abs_min_floor.min(srv_val);
         if !req_val.is_finite() || req_val <= 0.0 {
             bail!("{flag}: motor {id} gain {req_val} must be finite and > 0.0");
+        }
+        if req_val < min_floor - 1e-9 {
+            bail!(
+                "{flag}: motor {id} gain {req_val:.4} is below minimum holding floor {min_floor:.3}"
+            );
+        }
+        if clamp_u16_unsigned((req_val / model_lim) * 65535.0) == 0 {
+            bail!(
+                "{flag}: motor {id} gain {req_val:.6} quantizes to 0 on {} (model limit {model_lim:.1})",
+                models[idx].name
+            );
         }
         if req_val > srv_val + 1e-9 {
             bail!(
@@ -3615,8 +3639,14 @@ fn resolve_play_gain_spec(
     }
     for (&id, &req_val) in &req_overrides {
         let srv_val = srv_for(id);
+        let min_floor = abs_min_floor.min(srv_val);
         if !req_val.is_finite() || req_val <= 0.0 {
             bail!("{flag}: motor {id} gain {req_val} must be finite and > 0.0");
+        }
+        if req_val < min_floor - 1e-9 {
+            bail!(
+                "{flag}: motor {id} gain {req_val:.4} is below minimum holding floor {min_floor:.3}"
+            );
         }
         if req_val > srv_val + 1e-9 {
             bail!(
@@ -4706,7 +4736,14 @@ fn play_with_stop<T: Transport>(
                 }
             }
 
-            let mut velocities_buf: Option<Vec<f64>> = None;
+            let mut velocities_buf: Option<Vec<f64>> = if (speed - 1.0).abs() > 1e-9 {
+                waypoint
+                    .v
+                    .as_deref()
+                    .map(|v| v.iter().map(|&x| x * speed).collect())
+            } else {
+                None
+            };
             if let Some(gripper) = gripper {
                 let closing_torque_nm = -held_torque[gripper];
                 if let Some(mut latched_q) = latched_gripper {
@@ -4815,8 +4852,12 @@ fn play_with_stop<T: Transport>(
                             }
                         }
                         targets[gripper] = latched_q;
-                        if let Some(v) = waypoint.v.as_deref() {
-                            let mut v_mod = v.to_vec();
+                        if let Some(v_mod) = velocities_buf.as_mut() {
+                            if gripper < v_mod.len() {
+                                v_mod[gripper] = 0.0;
+                            }
+                        } else if let Some(v) = waypoint.v.as_deref() {
+                            let mut v_mod: Vec<f64> = v.iter().map(|&x| x * speed).collect();
                             if gripper < v_mod.len() {
                                 v_mod[gripper] = 0.0;
                             }
@@ -4905,8 +4946,12 @@ fn play_with_stop<T: Transport>(
                                 gripper_torque_ticks = 0;
                                 gripper_touch_ticks = 0;
                                 targets[gripper] = latched_q;
-                                if let Some(v) = waypoint.v.as_deref() {
-                                    let mut v_mod = v.to_vec();
+                                if let Some(v_mod) = velocities_buf.as_mut() {
+                                    if gripper < v_mod.len() {
+                                        v_mod[gripper] = 0.0;
+                                    }
+                                } else if let Some(v) = waypoint.v.as_deref() {
+                                    let mut v_mod: Vec<f64> = v.iter().map(|&x| x * speed).collect();
                                     if gripper < v_mod.len() {
                                         v_mod[gripper] = 0.0;
                                     }
@@ -4972,8 +5017,12 @@ fn play_with_stop<T: Transport>(
                             gripper_torque_ticks = 0;
                             gripper_touch_ticks = 0;
                             targets[gripper] = latched_q;
-                            if let Some(v) = waypoint.v.as_deref() {
-                                let mut v_mod = v.to_vec();
+                            if let Some(v_mod) = velocities_buf.as_mut() {
+                                if gripper < v_mod.len() {
+                                    v_mod[gripper] = 0.0;
+                                }
+                            } else if let Some(v) = waypoint.v.as_deref() {
+                                let mut v_mod: Vec<f64> = v.iter().map(|&x| x * speed).collect();
                                 if gripper < v_mod.len() {
                                     v_mod[gripper] = 0.0;
                                 }
@@ -7126,7 +7175,7 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
         Ok(models) => models,
         Err(error) => return (400, serde_json::json!({ "ok": false, "error": error.0 })),
     };
-    if let Err(error) = check_against_models(&trajectory, &models) {
+    if let Err(error) = check_against_models(&trajectory, &models, 1.0) {
         return (400, serde_json::json!({ "ok": false, "error": error.0 }));
     }
 
@@ -7761,7 +7810,7 @@ fn run() -> Result<i32> {
 
     let trajectory = load_trajectory(&args.trajectory)?;
     let models = parse_model_spec(&args.model_spec, &args.model, &trajectory.ids)?;
-    check_against_models(&trajectory, &models)?;
+    check_against_models(&trajectory, &models, args.speed.clamp(0.1, 5.0))?;
 
     let (kp_base, kp_overrides) = parse_gain_spec(&args.kp_spec, 50.0, MAX_KP, "kp")?;
     let (kd_base, kd_overrides) = parse_gain_spec(&args.kd_spec, 3.0, MAX_KD, "kd")?;
@@ -10412,7 +10461,7 @@ mod tests {
         }"#;
         let traj = parse_inline(over_urdf_effort).unwrap();
         let models = vec![model("rs-06"), model("rs-00")];
-        let err = check_against_models(&traj, &models).unwrap_err().to_string();
+        let err = check_against_models(&traj, &models, 1.0).unwrap_err().to_string();
         assert!(err.contains("feedforward torque"), "{err}");
         assert!(err.contains("14.0 Nm"), "{err}");
 
@@ -10424,7 +10473,7 @@ mod tests {
             ]
         }"#;
         let traj_v = parse_inline(over_rs06_vel).unwrap();
-        let err_v = check_against_models(&traj_v, &models).unwrap_err().to_string();
+        let err_v = check_against_models(&traj_v, &models, 1.0).unwrap_err().to_string();
         assert!(err_v.contains("velocity"), "{err_v}");
         assert!(err_v.contains("20.0 rad/s"), "{err_v}");
     }
@@ -12775,5 +12824,148 @@ mod tests {
                 "expected disable error in body, got: {body}"
             );
         }
+    }
+
+    #[test]
+    fn r4_p0_b601_sub_lsb_gain_disable_fault_latch_and_speed_vel_limit() {
+        // 1. Sub-LSB positive ?kp=/?kd= gains quantizing to 0x0000 (or below floor) must be rejected.
+        let ids = [1u8, 4u8];
+        let models = [model("rs-06"), model("rs-00")];
+        assert!(
+            resolve_play_gain_spec("50", Some("0.005"), 50.0, MAX_KP, &ids, &models, true).is_err(),
+            "sub-LSB kp=0.005 must be rejected"
+        );
+        assert!(
+            resolve_play_gain_spec("3", Some("0.00005"), 3.0, MAX_KD, &ids, &models, false).is_err(),
+            "sub-LSB kd=0.00005 must be rejected"
+        );
+        // Even if server spec itself were tiny, sub-LSB quantization to 0 must still fail closed.
+        assert!(
+            resolve_play_gain_spec("0.05", Some("0.05"), 50.0, MAX_KP, &ids, &models, true).is_err(),
+            "kp=0.05 quantizes to 0 on rs-06 and must be rejected"
+        );
+        let state = serve_state(true, "sec");
+        let valid_traj = r#"{"format":"rebot-joint-trajectory","ids":[1,4],"control_hz":50,"waypoints":[{"t":0.0,"q":[0.0,0.0]},{"t":0.5,"q":[0.05,0.05]}]}"#;
+        let mut play_req = http_request("POST", "/play", Some("sec"), valid_traj);
+        play_req.query.insert("kp".into(), "0.005".into());
+        play_req.query.insert("kd".into(), "0.00005".into());
+        let (st_kp, _) = route(&state, &play_req);
+        assert_eq!(st_kp, 400, "HTTP /play with sub-LSB kp/kd must return 400");
+
+        // 2. Arm::disable_owned failure must latch hardware_fault=true so shut_down sends zero MIT ramp frames.
+        struct FailOneDisableBus {
+            inner: MockBus,
+            fail_disable_once: std::cell::Cell<bool>,
+            mit_after_fail: std::cell::Cell<usize>,
+            disable_retries: std::cell::Cell<usize>,
+            tracking_shutdown: std::cell::Cell<bool>,
+        }
+        impl Transport for FailOneDisableBus {
+            fn send(&self, id: u32, data: &[u8]) -> Result<()> {
+                let comm = (id >> 24) & 0x1f;
+                let target = (id & 0xff) as u8;
+                if comm == COMM_DISABLE && target == 3 {
+                    if self.fail_disable_once.get() {
+                        self.fail_disable_once.set(false);
+                        bail!("simulated ENOBUFS on disable motor 3");
+                    }
+                    if self.tracking_shutdown.get() {
+                        self.disable_retries.set(self.disable_retries.get() + 1);
+                    }
+                }
+                if comm == COMM_OPERATION_CONTROL && self.tracking_shutdown.get() {
+                    self.mit_after_fail.set(self.mit_after_fail.get() + 1);
+                }
+                self.inner.send(id, data)
+            }
+            fn drain(&self, budget: usize) -> Result<()> {
+                self.inner.drain(budget)
+            }
+            fn read_position(&self, id: u8, timeout: Duration) -> Result<f64> {
+                self.inner.read_position(id, timeout)
+            }
+            fn read_u32_param(&self, id: u8, index: u16, timeout: Duration) -> Result<u32> {
+                self.inner.read_u32_param(id, index, timeout)
+            }
+            fn write_u32_param(&self, id: u8, index: u16, value: u32) -> Result<()> {
+                self.inner.write_u32_param(id, index, value)
+            }
+            fn read_status(&self, model: Model, id: u8, timeout: Duration) -> Result<Option<State>> {
+                self.inner.read_status(model, id, timeout)
+            }
+            fn poll_states(
+                &self,
+                ids: &[u8],
+                models: &[Model],
+                timeout: Duration,
+            ) -> Result<Vec<Option<State>>> {
+                self.inner.poll_states(ids, models, timeout)
+            }
+        }
+
+        let bus = FailOneDisableBus {
+            inner: MockBus::new(&[(1, 0.0), (3, 0.0)]),
+            fail_disable_once: std::cell::Cell::new(true),
+            mit_after_fail: std::cell::Cell::new(0),
+            disable_retries: std::cell::Cell::new(0),
+            tracking_shutdown: std::cell::Cell::new(false),
+        };
+        let mut arm = Arm::new(
+            bus,
+            vec![1, 3],
+            vec![model("rs-06"), model("rs-06")],
+            vec![50.0, 50.0],
+            vec![3.0, 3.0],
+            50,
+        );
+        arm.bring_up().unwrap();
+        assert!(arm.disable_owned().is_err(), "first disable_owned must fail on motor 3");
+        assert!(
+            arm.hardware_fault,
+            "disable_owned failure must latch arm.hardware_fault = true"
+        );
+        assert!(arm.is_enabled(), "motor 3 must remain tracked in enabled_motors");
+        arm.bus.tracking_shutdown.set(true);
+        arm.shut_down(false, false).unwrap();
+        assert_eq!(
+            arm.bus.mit_after_fail.get(),
+            0,
+            "shut_down must send ZERO MIT ramp frames after disable_owned failure"
+        );
+        assert!(
+            arm.bus.disable_retries.get() >= 1,
+            "shut_down must immediately retry COMM_DISABLE on remaining motor 3"
+        );
+
+        // 3. check_against_models must reject --speed > 1.0 velocity overruns (implied dq/dt and explicit v).
+        // 0.36 rad / 0.02 s = 18.0 rad/s (<= 20 rad/s RS-06 limit at 1.0x, but 90.0 rad/s at 5.0x!).
+        let fast_implied = r#"{
+            "format": "rebot-joint-trajectory", "ids": [2, 4], "control_hz": 50,
+            "waypoints": [
+                {"t": 0.0, "q": [0.0, 0.0]},
+                {"t": 0.02, "q": [0.36, 0.02]}
+            ]
+        }"#;
+        let traj_imp = parse_inline(fast_implied).unwrap();
+        let m2 = vec![model("rs-06"), model("rs-00")];
+        assert!(check_against_models(&traj_imp, &m2, 1.0).is_ok());
+        assert!(
+            check_against_models(&traj_imp, &m2, 5.0).is_err(),
+            "5.0x speed must reject implied 90 rad/s > 20 rad/s RS-06 limit"
+        );
+
+        let fast_explicit_v = r#"{
+            "format": "rebot-joint-trajectory", "ids": [2, 4], "control_hz": 50,
+            "waypoints": [
+                {"t": 0.0, "q": [0.0, 0.0], "v": [0.0, 0.0]},
+                {"t": 0.1, "q": [0.1, 0.02], "v": [8.0, 1.0]}
+            ]
+        }"#;
+        let traj_v = parse_inline(fast_explicit_v).unwrap();
+        assert!(check_against_models(&traj_v, &m2, 1.0).is_ok());
+        assert!(
+            check_against_models(&traj_v, &m2, 3.0).is_err(),
+            "3.0x speed must reject scaled explicit v=24 rad/s > 20 rad/s RS-06 limit"
+        );
     }
 }

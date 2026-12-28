@@ -143,6 +143,31 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):  # noqa: A002 - stdlib signature
         logging.info("%s %s", self.address_string(), format % args)
 
+    def _check_csrf(self):
+        """Block cross-origin browser CSRF (including CORS simple text/plain requests on loopback)."""
+        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+            raise GatewayError("forbidden cross-origin request", 403)
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            parsed = urllib.parse.urlsplit(origin)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                raise GatewayError("forbidden cross-origin request", 403)
+            host_header = (self.headers.get("Host") or "").strip()
+            if not host_header:
+                raise GatewayError("forbidden cross-origin request", 403)
+            req_parsed = urllib.parse.urlsplit("http://" + host_header)
+            try:
+                orig_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                req_port = req_parsed.port or (443 if parsed.scheme == "https" else 80)
+            except ValueError as exc:
+                raise GatewayError("forbidden cross-origin request", 403) from exc
+            if (
+                (parsed.hostname or "").lower() != (req_parsed.hostname or "").lower()
+                or orig_port != req_port
+            ):
+                raise GatewayError("forbidden cross-origin request", 403)
+
     def _authorised(self):
         if not TOKEN:
             return True
@@ -156,6 +181,9 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         if length > 1_000_000:
             raise GatewayError("body too large", 413)
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            raise GatewayError("Content-Type must be application/json", 415)
         try:
             return json.loads(self.rfile.read(length).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -235,6 +263,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802 - stdlib signature
         try:
+            self._check_csrf()
             if not self._authorised():
                 raise GatewayError("missing or wrong X-Rebot-Token", 401)
             path = urllib.parse.urlsplit(self.path).path

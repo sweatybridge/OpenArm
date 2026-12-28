@@ -26,6 +26,7 @@ from .state import (
     check_stop_epoch,
     current_pg_mirror,
     facade,
+    get_plan_group_id,
     get_plan_partner_spec,
     get_stop_epoch,
     is_plan_dry_run_only,
@@ -254,10 +255,18 @@ def execute_one(body):
             "log": "shadow mode: trajectory audited without commanding the arm",
         }
 
-    # P1-8: Refuse to execute plans generated from synthetic caller-supplied start poses.
+    # P1-8: Refuse to execute plans generated from synthetic caller-supplied start/base pose overrides.
     if is_plan_dry_run_only(plan_id, trajectory):
         raise GatewayError(
-            "plan %s was created with a synthetic 'pose' override and is dry-run only" % plan_id,
+            "plan %s was created with a synthetic 'pose' or 'base_pose' override and is dry-run only" % plan_id,
+            409,
+        )
+    # Round 4 P1-3: Multi-arm group member plans are verified only under coordinated group execution.
+    member_group_id = get_plan_group_id(plan_id, trajectory)
+    if member_group_id:
+        raise GatewayError(
+            "plan %s belongs to multi-arm group %s; execute via POST /execute_group"
+            % (plan_id, member_group_id),
             409,
         )
 

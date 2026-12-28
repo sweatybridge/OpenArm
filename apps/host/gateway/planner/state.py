@@ -411,6 +411,7 @@ _PLAN_META_LOCK = threading.Lock()
 _CONSUMED_PLANS: dict[str, float] = {}
 _CONSUMED_GROUPS: dict[str, float] = {}
 _DRY_RUN_ONLY_PLANS: dict[str, bool] = {}
+_GROUP_MEMBER_PLANS: dict[str, str] = {}
 _REJECTED_PLANS: dict[str, bool] = {}
 _PLAN_PARTNER_SPEC: dict[str, dict] = {}
 
@@ -580,6 +581,22 @@ def is_plan_dry_run_only(plan_id: str, payload: dict | None = None) -> bool:
         return True
     with _PLAN_META_LOCK:
         return str(plan_id or "") in _DRY_RUN_ONLY_PLANS
+
+
+def mark_plan_group_member(plan_id: str, group_id: str) -> None:
+    if not plan_id or not group_id:
+        return
+    with _PLAN_META_LOCK:
+        _bounded_put(_GROUP_MEMBER_PLANS, str(plan_id), str(group_id))
+
+
+def get_plan_group_id(plan_id: str, payload: dict | None = None) -> str | None:
+    if isinstance(payload, dict):
+        gid = str(payload.get("group_id") or "").strip()
+        if gid:
+            return gid
+    with _PLAN_META_LOCK:
+        return _GROUP_MEMBER_PLANS.get(str(plan_id or ""))
 
 
 def mark_plan_rejected(plan_id: str) -> None:

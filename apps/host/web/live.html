@@ -5450,11 +5450,17 @@ async function runSlashCommand(cmd) {
       const ref = sk ? sk.name : tk.name;
       const line = pushChat("tool", "/run " + kind + " '" + ref + "' ...");
       const t0 = performance.now();
-      const res = await runToolWithPolicy("run_library_item", {
-        kind: kind,
-        id_or_name: ref,
-        execute: true,
-      });
+      CHAT.toolInFlight = true;
+      let res;
+      try {
+        res = await runToolWithPolicy("run_library_item", {
+          kind: kind,
+          id_or_name: ref,
+          execute: true,
+        });
+      } finally {
+        CHAT.toolInFlight = false;
+      }
       setChatText(line, "/run " + kind + " '" + ref + "' → " + summariseResult(res));
       line.classList.toggle("bad", res && res.ok === false);
       if (window.RebotChatContext) {
@@ -6740,14 +6746,22 @@ async function toolRunLibraryItem(args) {
     ? "/library/skills/" + encodeURIComponent(ref) + "/replay"
     : (kind === "task" ? "/library/tasks/" + encodeURIComponent(ref) + "/run" : "");
   if (!url) return { ok: false, error: "kind must be 'skill' or 'task'" };
-  const resp = await api(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ execute: args.execute === true, stream: false }),
-  });
-  const data = await resp.json().catch(() => ({ ok: false, error: "HTTP " + resp.status }));
-  await fetchLibrary();
-  return data;
+  const ac = args.execute === true ? new AbortController() : null;
+  if (ac && typeof LIB !== "undefined") LIB.runningAbort = ac;
+  try {
+    const fetchOpts = {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ execute: args.execute === true, stream: false }),
+    };
+    if (ac) fetchOpts.signal = ac.signal;
+    const resp = await api(url, fetchOpts);
+    const data = await resp.json().catch(() => ({ ok: false, error: "HTTP " + resp.status }));
+    await fetchLibrary();
+    return data;
+  } finally {
+    if (ac && typeof LIB !== "undefined" && LIB.runningAbort === ac) LIB.runningAbort = null;
+  }
 }
 
 const LIB_DRAFT_STORAGE_KEY = "rebot.library.draft.v1";

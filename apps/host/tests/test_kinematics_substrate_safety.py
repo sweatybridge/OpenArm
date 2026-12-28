@@ -662,6 +662,147 @@ class TestKinematicsAndSubstrateSafety(unittest.TestCase):
         model_rs = (SUBSTRATE / "rebot_kinematics" / "src" / "model.rs").read_text(encoding="utf-8")
         self.assertIn("if cur_mesh_low || prev_mesh_low", model_rs)
 
+    # Round 4 P1-1 & P1-5: SQL execution_after_play play_deadline retention + workflow_service CSRF 403
+    def test_r4_p1_1_and_5_sql_playing_lock_retention_and_workflow_service_csrf(self):
+        sql = (SUBSTRATE / "migrations" / "0004_workflows.sql").read_text(encoding="utf-8")
+        self.assertIn("unverified play lock held until play_deadline", sql)
+        self.assertIn("no play response; play lock held until play_deadline", sql)
+
+        # workflow_service Handler._check_csrf must reject browser Origin or cross-site Sec-Fetch-Site
+        from email.message import Message
+
+        handler_cls = workflow_service.make_handler()
+
+        def _h(hdrs):
+            h = handler_cls.__new__(handler_cls)
+            m = Message()
+            for k, v in hdrs.items():
+                m[k] = v
+            h.headers = m
+            return h
+
+        self.assertFalse(_h({"Origin": "https://evil.example"})._check_csrf())
+        self.assertFalse(_h({"Origin": "http://127.0.0.1:8766"})._check_csrf())
+        self.assertFalse(_h({"Sec-Fetch-Site": "cross-site"})._check_csrf())
+        self.assertTrue(_h({})._check_csrf())
+        self.assertTrue(_h({"Sec-Fetch-Site": "none"})._check_csrf())
+
+    # Round 4 P1-2: multi_arm.execute_group_trajectories rendezvous mode stops timed-out arm itself
+    def test_r4_p1_2_rendezvous_timeout_sends_stop_to_timed_out_arm(self):
+        stop_calls = []
+
+        def fake_req(spec, method, path, body=None, timeout=30.0):
+            if path == "/stop":
+                stop_calls.append(spec.arm_id)
+                return 200, {"ok": True}
+            if spec.arm_id == "b601":
+                raise TimeoutError("b601 /play timed out mid-motion")
+            return 200, {"ok": True, "executed": True}
+
+        specs = {
+            "b601": multi_arm.ArmSpec(arm_id="b601", kind="b601", edge_url="http://127.0.0.1:18081", edge_token="", base_pose=(0.0, 0.0, 0.0, 0.0)),
+            "so101": multi_arm.ArmSpec(arm_id="so101", kind="so101", edge_url="http://127.0.0.1:18082", edge_token="", base_pose=(0.5, 0.0, 0.0, 0.0)),
+        }
+        trajs = {
+            "b601": {"waypoints": [{"t": 0.0, "q": [0.0] * 7}]},
+            "so101": {"waypoints": [{"t": 0.0, "q": [0.0] * 6}]},
+        }
+        with mock.patch.object(multi_arm, "arm_edge_request", side_effect=fake_req):
+            res = multi_arm.execute_group_trajectories(
+                "grp-r4-rv", "rendezvous", specs, trajs, play_query_for=lambda _s: ""
+            )
+        self.assertFalse(res["ok"])
+        self.assertIn("b601", stop_calls, "timed-out rendezvous arm itself MUST receive POST /stop")
+        self.assertIn("so101", stop_calls)
+
+    # Round 4 P1-3, P1-4, P1-6: locate_target mirror branch, identify flat mode, auto_calibrate E-Stop
+    def test_r4_p1_3_4_6_locate_mirror_identify_flat_and_calibrate_stop(self):
+        import cv2
+        import tempfile
+        import base_marker
+        import identify
+        import locate_target
+
+        # 1. locate_target.tag_pose must prefer above-plane branch over underground mirror branch
+        K = np.array([[900.0, 0.0, 640.0], [0.0, 900.0, 360.0], [0.0, 0.0, 1.0]], dtype=float)
+        dist = np.zeros(5, dtype=float)
+        T_base_tag = locate_target.tag_in_base(0.05, 0.0, 0.08, 0.0)
+        # Camera at (0.65, 0.10, 0.55) looking at the tag
+        cam_pos = np.array([0.65, 0.10, 0.55])
+        target_pt = np.array([0.05, 0.0, 0.08])
+        z_cam = (target_pt - cam_pos) / np.linalg.norm(target_pt - cam_pos)
+        x_cam = np.cross(z_cam, np.array([0.0, 0.0, 1.0]))
+        x_cam /= np.linalg.norm(x_cam)
+        y_cam = np.cross(z_cam, x_cam)
+        T_base_cam_true = np.eye(4)
+        T_base_cam_true[:3, 0] = x_cam
+        T_base_cam_true[:3, 1] = y_cam
+        T_base_cam_true[:3, 2] = z_cam
+        T_base_cam_true[:3, 3] = cam_pos
+        T_cam_tag_true = np.linalg.inv(T_base_cam_true) @ T_base_tag
+        rvec_true, _ = cv2.Rodrigues(T_cam_tag_true[:3, :3])
+        obj = locate_target.tag_object_points(0.04)
+        proj, _ = cv2.projectPoints(obj, rvec_true, T_cam_tag_true[:3, 3], K, dist)
+        corners = proj.reshape(-1, 2)
+        R_s, t_s, _reproj = locate_target.tag_pose(corners, 0.04, K, dist, T_base_tag=T_base_tag, min_cam_z=0.0)
+        T_bc_solved = locate_target.base_from_camera(R_s, t_s, T_base_tag)
+        self.assertGreater(float(T_bc_solved[2, 3]), 0.1, "solved camera must stay above worktop plane")
+
+        # 2. identify.marker_reprojection must respect mode='flat' (not hardcode 'vertical')
+        flat_marker = {"at": [0.1, 0.0, 0.0], "yaw": 0.0, "size_m": 0.04, "mode": "flat"}
+        T_bm_flat = base_marker.base_from_marker(flat_marker["at"], 0.0, mode="flat")
+        T_cm_flat = np.linalg.inv(T_base_cam_true) @ T_bm_flat
+        rv_f, _ = cv2.Rodrigues(T_cm_flat[:3, :3])
+        pts_f = base_marker.object_points(0.04)
+        corners_f, _ = cv2.projectPoints(pts_f, rv_f, T_cm_flat[:3, 3], K, dist)
+        reproj_flat = identify.marker_reprojection(T_base_cam_true, corners_f.reshape(-1, 2), K, dist, flat_marker)
+        self.assertLess(reproj_flat["rms_px"], 0.5, f"flat marker reprojection should be ~0px, got {reproj_flat}")
+
+        # 3. auto_calibrate.ArmGateway.stop exists and run() calls arm.stop() on move_sequence KeyboardInterrupt
+        self.assertTrue(callable(getattr(auto_calibrate.ArmGateway, "stop", None)))
+        stopped = []
+
+        class _FakeArm:
+            def pose(self):
+                return {"q": list(sweep.HOME) + [1.0]}
+
+            def move_sequence(self, targets, seconds, hold=0.0):
+                raise KeyboardInterrupt("operator ctrl-c mid sweep")
+
+            def stop(self):
+                stopped.append(True)
+
+        class _FakeRec:
+            def enable(self): pass
+            def disable(self): pass
+
+        class _FakeEye:
+            def read(self): return np.zeros((16, 16, 3), dtype=np.uint8)
+
+        class _FakeLog:
+            def start(self): pass
+            def stop(self): pass
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.object(auto_calibrate.sweep_video, "PoseLog", return_value=_FakeLog()),
+                mock.patch.object(auto_calibrate.sweep, "within_limits", return_value=True),
+                mock.patch.object(auto_calibrate.sweep, "pose_safe", return_value=True),
+                mock.patch.object(auto_calibrate.sweep, "path_safe", return_value=True),
+                mock.patch.object(auto_calibrate.sweep, "seconds_for", return_value=1.0),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    auto_calibrate.run(
+                        _FakeArm(),
+                        _FakeEye(),
+                        mock.MagicMock(K=K, dist=dist, width=16, height=16),
+                        auto_calibrate.Options(background="median"),
+                        td,
+                        _FakeRec(),
+                        poses=[np.asarray(sweep.HOME, dtype=float)],
+                    )
+        self.assertEqual(stopped, [True], "auto_calibrate.run MUST call arm.stop() on interrupted move_sequence")
+
 
 if __name__ == "__main__":
     unittest.main()
