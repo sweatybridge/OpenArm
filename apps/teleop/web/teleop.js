@@ -615,9 +615,9 @@
           };
         },
         async releaseControl({ sessionId = "", emergency = false } = {}) {
-          if (channel.readyState === "open") {
+          if (emergency && channel.readyState === "open") {
             try {
-              channel.send(JSON.stringify({ type: "stop", emergency: Boolean(emergency) }));
+              channel.send(JSON.stringify({ type: "stop", emergency: true }));
             } catch {
               // ignore UDP send failure; HTTP stop below is reliable
             }

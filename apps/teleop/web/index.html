@@ -510,7 +510,9 @@
     hudState.className = "pill mono";
     if (emergency) {
       setStatus("Sending E-Stop...", "bad");
-    } else {
+    } else if (c) {
+      setStatus("Disconnecting leader...", "warn");
+    } else if (!hasEstopFailedBanner()) {
       setStatus(activePeer ? "watching video" : "idle", activePeer ? "ok" : "");
     }
     renderControls();
@@ -526,7 +528,16 @@
       } else {
         showEstopFailed(stopResult && stopResult.error ? stopResult.error : "");
       }
+    } else if (c) {
+      if (stopResult && stopResult.ok) {
+        if (!hasEstopFailedBanner()) {
+          setStatus(activePeer ? "watching video" : "idle", activePeer ? "ok" : "");
+        }
+      } else {
+        showEstopFailed(stopResult && stopResult.error ? stopResult.error : "edge stop failed");
+      }
     }
+    return stopResult;
   }
 
   async function disconnectPeer() {
@@ -536,7 +547,7 @@
     activePeer = null;
     if (p) p.stop();
     resetVideoUI();
-    setStatus("idle");
+    if (!hasEstopFailedBanner()) setStatus("idle");
     renderControls();
   }
 

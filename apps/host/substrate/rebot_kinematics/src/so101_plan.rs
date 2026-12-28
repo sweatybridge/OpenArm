@@ -340,6 +340,7 @@ fn seg_seg_dist3(a0: [f64; 3], a1: [f64; 3], b0: [f64; 3], b1: [f64; 3]) -> f64 
 
 const SO101_HOME_MIN_TIP_Z_M: f64 = -0.016;
 const SO101_MAX_BODY_BELOW_DRAG_M: f64 = 0.025;
+const SO101_MAX_TIP_BELOW_DRAG_M: f64 = 0.040;
 
 fn validate_home_q6(q_home: [f64; 6], label: &str) -> [f64; 6] {
     if !q_home.iter().all(|v| v.is_finite()) {
@@ -373,10 +374,12 @@ fn check_so101_waypoints_safe(
     if waypoints.is_empty() {
         return;
     }
-    let mut prev_body_z: Option<f64> = None;
+    let mut prev_body_zs: Option<[f64; 4]> = None;
     let mut prev_tip_z: Option<f64> = None;
     let mut prev_body_xy: Option<[[f64; 2]; 4]> = None;
+    let mut prev_tip_xy: Option<[f64; 2]> = None;
     let mut body_below_xy_drag = 0.0_f64;
+    let mut tip_below_xy_drag = 0.0_f64;
     for (idx, &(_, q)) in waypoints.iter().enumerate() {
         let q5 = [q[0], q[1], q[2], q[3], q[4]];
         if !q5.iter().all(|v| v.is_finite()) {
@@ -393,10 +396,13 @@ fn check_so101_waypoints_safe(
                 );
             }
         }
-        let body_z = pts[2..=5]
-            .iter()
-            .map(|p| p[2] - SO101_BODY_RADIUS_M)
-            .fold(f64::INFINITY, f64::min);
+        let cur_body_zs = [
+            pts[2][2] - SO101_BODY_RADIUS_M,
+            pts[3][2] - SO101_BODY_RADIUS_M,
+            pts[4][2] - SO101_BODY_RADIUS_M,
+            pts[5][2] - SO101_BODY_RADIUS_M,
+        ];
+        let body_z = cur_body_zs.iter().copied().fold(f64::INFINITY, f64::min);
         let tip_z = pts[6][2];
         let cur_body_xy = [
             [pts[2][0], pts[2][1]],
@@ -404,17 +410,25 @@ fn check_so101_waypoints_safe(
             [pts[4][0], pts[4][1]],
             [pts[5][0], pts[5][1]],
         ];
-        if !body_z.is_finite() || !tip_z.is_finite() {
+        let cur_tip_xy = [pts[6][0], pts[6][1]];
+        if !cur_body_zs.iter().all(|z| z.is_finite())
+            || !tip_z.is_finite()
+            || !cur_tip_xy[0].is_finite()
+            || !cur_tip_xy[1].is_finite()
+        {
             panic!("SO-101 {context} waypoint {idx} produced non-finite link heights");
         }
-        if let Some(pb) = prev_body_z {
-            if body_z < 0.0 {
-                if body_z < pb - SO101_DESCENT_TOL_M {
+        if let Some(pzs) = prev_body_zs {
+            for k in 0..4 {
+                if cur_body_zs[k] < 0.0 && cur_body_zs[k] < pzs[k] - SO101_DESCENT_TOL_M {
                     panic!(
-                        "SO-101 {context} waypoint {idx} dips arm body below worktop ({:.1} mm)",
-                        body_z * 1000.0
+                        "SO-101 {context} waypoint {idx} dips arm link {} below worktop ({:.1} mm)",
+                        k + 2,
+                        cur_body_zs[k] * 1000.0
                     );
                 }
+            }
+            if body_z < 0.0 {
                 if let Some(pxy) = prev_body_xy {
                     let step_xy = (0..4)
                         .map(|k| (cur_body_xy[k][0] - pxy[k][0]).hypot(cur_body_xy[k][1] - pxy[k][1]))
@@ -431,19 +445,33 @@ fn check_so101_waypoints_safe(
             }
         }
         if let Some(pt) = prev_tip_z {
-            if tip_z < tip_floor_z && tip_z < pt - SO101_DESCENT_TOL_M {
-                panic!(
-                    "SO-101 {context} waypoint {idx} descends tip below worktop/min_z floor ({:.1} mm < {:.1} mm)",
-                    tip_z * 1000.0,
-                    tip_floor_z * 1000.0
-                );
+            if tip_z < tip_floor_z {
+                if tip_z < pt - SO101_DESCENT_TOL_M {
+                    panic!(
+                        "SO-101 {context} waypoint {idx} descends tip below worktop/min_z floor ({:.1} mm < {:.1} mm)",
+                        tip_z * 1000.0,
+                        tip_floor_z * 1000.0
+                    );
+                }
+                if let Some(ptxy) = prev_tip_xy {
+                    tip_below_xy_drag += (cur_tip_xy[0] - ptxy[0]).hypot(cur_tip_xy[1] - ptxy[1]);
+                    if tip_below_xy_drag > SO101_MAX_TIP_BELOW_DRAG_M {
+                        panic!(
+                            "SO-101 {context} waypoint {idx} drags tip horizontally below worktop/min_z floor ({:.1} mm > {:.1} mm)",
+                            tip_below_xy_drag * 1000.0,
+                            SO101_MAX_TIP_BELOW_DRAG_M * 1000.0
+                        );
+                    }
+                }
             }
         }
-        prev_body_z = Some(body_z);
+        prev_body_zs = Some(cur_body_zs);
         prev_tip_z = Some(tip_z);
         prev_body_xy = Some(cur_body_xy);
+        prev_tip_xy = Some(cur_tip_xy);
     }
-    if let Some(end_body) = prev_body_z {
+    if let Some(end_zs) = prev_body_zs {
+        let end_body = end_zs.iter().copied().fold(f64::INFINITY, f64::min);
         if end_body < -SO101_DESCENT_TOL_M {
             panic!(
                 "SO-101 {context} ends with arm body below worktop ({:.1} mm)",

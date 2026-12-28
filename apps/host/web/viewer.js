@@ -740,11 +740,13 @@
         }, 5200);
         return;
       }
+      if (busy) return;
       armedUntil = 0;
       if (resultStopGen !== tapStopGen) {
         status("aborted before /execute: emergency stop was triggered", "bad");
         return;
       }
+      busy = true;
       button.disabled = true;
       button.textContent = "Moving...";
       status("executing " + result.plan.id + " on the arm", "warn");
@@ -764,6 +766,8 @@
         button.disabled = false;
         button.textContent = "Move the arm";
         showError(error.message);
+      } finally {
+        busy = false;
       }
     }
 

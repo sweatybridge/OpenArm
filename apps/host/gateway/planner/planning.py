@@ -45,6 +45,7 @@ from .state import (
     parse_shadow_flag,
     remember_plan_partner_spec,
     save_telemetry,
+    try_consume_plan,
 )
 
 # P1-10: Strict HTTP option allowlist and monotonic safety ceilings for B601 planning.
@@ -748,8 +749,10 @@ def move_one(body):
                                         "kd": str(body.get("kd") or kd_default)})
         total = sum(seconds) + hold * len(targets)
         with acquire_arm_locks([arm_lock_id]):
-            check_stop_epoch(start_epoch, context="move %s" % move_id)
             _check_edge_can_up(arm=arm_lock_id)
+            check_stop_epoch(start_epoch, context="move %s" % move_id)
+            if not try_consume_plan(move_id):
+                raise GatewayError("move %s has already been executed; plan again" % move_id, 409)
             status, payload = _call_edge_request(
                 "POST", "/play?" + query, body=trajectory,
                 timeout=max(play_timeout, 4.0 * total), arm=arm_lock_id
@@ -871,8 +874,10 @@ def move_one(body):
     })
     total = sum(seconds) + hold * len(targets)
     with acquire_arm_locks([arm_lock_id]):
-        check_stop_epoch(start_epoch, context="move %s" % move_id)
         _check_edge_can_up(arm=arm_lock_id)
+        check_stop_epoch(start_epoch, context="move %s" % move_id)
+        if not try_consume_plan(move_id):
+            raise GatewayError("move %s has already been executed; plan again" % move_id, 409)
         status, payload = _call_edge_request(
             "POST", "/play?" + query, body=trajectory,
             timeout=max(play_timeout, 4.0 * total), arm=arm_lock_id

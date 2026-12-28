@@ -4662,18 +4662,9 @@ fn play_with_stop<T: Transport>(
                             }
                         }
                     }
-                } else if let Some(states) = arm.bus.latest_states() {
-                    let now_rx = Instant::now();
-                    for (joint, state) in states.iter().enumerate() {
-                        if let Some(state) = state {
-                            held[joint] = state.position;
-                            held_velocity[joint] = state.velocity;
-                            held_torque[joint] = state.torque;
-                            rx_seq[joint] = rx_seq[joint].saturating_add(1);
-                            rx_at[joint] = now_rx;
-                        }
-                    }
                 }
+                // On lock contention (latest_telemetry() == None), leave held/rx_seq/rx_at
+                // untouched rather than reading sticky latest_states() and forging fresh rx_at.
             } else {
                 let states = match arm.bus.poll_available(&arm.ids, &arm.models) {
                     Ok(states) => states,
@@ -5802,18 +5793,9 @@ fn run_teleop_loop<T: Transport>(
                 }
                 Ok(snap.states)
             } else {
-                let states = arm
-                    .bus
-                    .latest_states()
-                    .unwrap_or_else(|| vec![None; arm.ids.len()]);
-                let now_rx = Instant::now();
-                for (joint, st) in states.iter().enumerate() {
-                    if st.is_some() {
-                        rx_seq[joint] = rx_seq[joint].saturating_add(1);
-                        rx_at[joint] = now_rx;
-                    }
-                }
-                Ok(states)
+                // On lock contention (latest_telemetry() == None), never fabricate fresh
+                // rx_at/rx_seq from sticky cached latest_states().
+                Ok(vec![None; arm.ids.len()])
             }
         } else {
             match arm.bus.poll_available(&arm.ids, &arm.models) {
@@ -7624,14 +7606,30 @@ fn stop_inner(state: &ServerState, check_allow_execute: bool) -> (u16, serde_jso
             state.teleop_wake.notify_all();
             active
         };
-        let leftover = lc.teleop_thread.take().map(|(_, h)| h);
-        drop(lc);
-        let joined = if let Some(h) = leftover {
-            let _ = h.join();
-            true
-        } else {
-            false
+        let (leftover_err, leftover) = match lc.teleop_thread.take() {
+            Some((gen, h)) => (lc.finished_errors.get(&gen).cloned(), Some(h)),
+            None => (None, None),
         };
+        drop(lc);
+        let (joined, panicked) = if let Some(h) = leftover {
+            (true, h.join().is_err())
+        } else {
+            (false, false)
+        };
+        if let Some(err) = leftover_err {
+            return (500, serde_json::json!({
+                "ok": false,
+                "stopping": true,
+                "error": err,
+            }));
+        }
+        if panicked {
+            return (500, serde_json::json!({
+                "ok": false,
+                "stopping": true,
+                "error": "teleop worker panicked before torque disable could be verified",
+            }));
+        }
         if was_teleop || joined {
             return (200, serde_json::json!({
                 "ok": true,
@@ -12608,5 +12606,174 @@ mod tests {
             "held gripper must stay at 1.2 rad instead of reopening to start[g]={GRIPPER_OPEN_RAD}, got {}",
             arm_grip.last[1]
         );
+    }
+
+    #[test]
+    fn r3_p0_b601_stale_feedback_contention_and_idle_stop_error() {
+        // 1. Telemetry lock contention (latest_telemetry() == None) must NOT fall back to
+        // sticky latest_states() and fabricate fresh rx_at/rx_seq for a silent motor.
+        struct ContendedBus {
+            inner: MockBus,
+            ids: Vec<u8>,
+        }
+        impl Transport for ContendedBus {
+            fn send(&self, id: u32, data: &[u8]) -> Result<()> {
+                self.inner.send(id, data)
+            }
+            fn drain(&self, budget: usize) -> Result<()> {
+                self.inner.drain(budget)
+            }
+            fn read_position(&self, id: u8, timeout: Duration) -> Result<f64> {
+                self.inner.read_position(id, timeout)
+            }
+            fn read_u32_param(&self, id: u8, index: u16, timeout: Duration) -> Result<u32> {
+                self.inner.read_u32_param(id, index, timeout)
+            }
+            fn write_u32_param(&self, id: u8, index: u16, value: u32) -> Result<()> {
+                self.inner.write_u32_param(id, index, value)
+            }
+            fn read_status(&self, model: Model, id: u8, timeout: Duration) -> Result<Option<State>> {
+                self.inner.read_status(model, id, timeout)
+            }
+            fn poll_states(
+                &self,
+                ids: &[u8],
+                models: &[Model],
+                timeout: Duration,
+            ) -> Result<Vec<Option<State>>> {
+                self.inner.poll_states(ids, models, timeout)
+            }
+            fn start_reader(&mut self, ids: &[u8], models: &[Model]) -> Result<bool> {
+                self.ids = ids.to_vec();
+                let _ = self.inner.start_reader(ids, models)?;
+                Ok(true)
+            }
+            fn stop_reader(&mut self) {
+                self.inner.stop_reader();
+            }
+            fn latest_states(&self) -> Option<Vec<Option<State>>> {
+                Some(self.ids.iter().map(|id| Some(self.inner.state(*id))).collect())
+            }
+            fn latest_telemetry(&self) -> Option<TelemetrySnapshot> {
+                None
+            }
+            fn reader_fault(&self) -> Option<String> {
+                self.inner.reader_fault()
+            }
+            fn set_active_report(&mut self, id: u8, enabled: bool) -> Result<()> {
+                self.inner.set_active_report(id, enabled)
+            }
+        }
+
+        // 1a. play_with_stop must abort on stale feedback even when latest_states() is sticky Some(...)
+        let bus_play = ContendedBus {
+            inner: MockBus::new(&[(1, 0.0)]),
+            ids: vec![1],
+        };
+        let mut arm = Arm::new(
+            bus_play,
+            vec![1],
+            vec![model("rs-00")],
+            vec![50.0],
+            vec![3.0],
+            50,
+        );
+        arm.bring_up().unwrap();
+        arm.telemetry_active = true;
+        let wps_json: Vec<String> = (0..25)
+            .map(|i| format!(r#"{{"t":{:.3},"q":[0.0]}}"#, i as f64 * 0.05))
+            .collect();
+        let traj_json = format!(
+            r#"{{"format":"rebot-joint-trajectory","ids":[1],"control_hz":20,"waypoints":[{}]}}"#,
+            wps_json.join(",")
+        );
+        let traj = parse_inline(&traj_json).unwrap();
+        let mut args = Args::default();
+        args.execute = true;
+        args.feedback_timeout = 0.08;
+        let mut logged = Vec::new();
+        let mut notes = LogNotes::default();
+        let stop_flag = AtomicBool::new(false);
+        let code = play_with_stop(&mut arm, &traj, &args, &mut logged, &mut notes, &stop_flag)
+            .unwrap();
+        assert_eq!(code, 1, "play_with_stop must return exit code 1 on stale feedback");
+        let abort_reason = notes
+            .abort
+            .as_ref()
+            .map(|a| a.reason.as_str())
+            .unwrap_or("");
+        assert!(
+            abort_reason.contains("feedback stale"),
+            "play_with_stop must abort on stale feedback when latest_telemetry() is None, got: {abort_reason:?}"
+        );
+        assert!(arm.hardware_fault, "stale feedback must latch arm.hardware_fault");
+
+        // 1b. run_teleop_loop must abort on stale feedback even when latest_states() is sticky Some(...)
+        let bus_teleop = ContendedBus {
+            inner: MockBus::new(&[(1, 0.0)]),
+            ids: vec![1],
+        };
+        let slot = Arc::new(Mutex::new(TeleopSlot {
+            hz: 50,
+            watchdog_ms: 500,
+            max_step_rad: 0.05,
+            feedback_timeout_s: 0.08,
+            ..TeleopSlot::default()
+        }));
+        let wake = Arc::new(Condvar::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _ = run_teleop_loop(
+            bus_teleop,
+            vec![1],
+            vec![model("rs-00")],
+            vec![50.0],
+            vec![3.0],
+            0,
+            0,
+            &slot,
+            &wake,
+            &cancel,
+            None,
+            None,
+        );
+        let s_teleop = slot.lock().unwrap();
+        assert!(!s_teleop.active, "teleop must stop on stale feedback");
+        assert!(
+            s_teleop.fault.as_deref().unwrap_or("").contains("feedback stale"),
+            "run_teleop_loop must abort on stale feedback when latest_telemetry() is None, got: {:?}",
+            s_teleop.fault
+        );
+
+        // 2. stop_inner / shutdown_server_state Idle path must surface finished_errors for an
+        // unjoined teleop_thread generation instead of masking disable failure with HTTP 200.
+        for use_shutdown in [false, true] {
+            let state = serve_state(true, "sec");
+            let done_handle = thread::spawn(|| {});
+            {
+                let mut lc = state.lifecycle.lock().unwrap();
+                lc.phase = ControlPhase::Idle;
+                lc.generation = 42;
+                lc.finished_errors
+                    .insert(42, "motor 1 failed to disable torque".into());
+                lc.teleop_thread = Some((42, done_handle));
+            }
+            let (status, body) = if use_shutdown {
+                shutdown_server_state(&state)
+            } else {
+                route(&state, &http_request("POST", "/stop", Some("sec"), ""))
+            };
+            assert_eq!(
+                status, 500,
+                "Idle-phase stop (use_shutdown={use_shutdown}) must surface leftover teleop disable error as 500, got {status}: {body}"
+            );
+            assert_eq!(body["ok"], false);
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("failed to disable torque"),
+                "expected disable error in body, got: {body}"
+            );
+        }
     }
 }

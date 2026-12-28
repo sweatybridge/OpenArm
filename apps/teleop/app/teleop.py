@@ -1052,21 +1052,24 @@ class TeleopManager:
                         )
                     break
 
-            # Re-check cancellation right before energizing the edge.
-            with self._lock:
-                if self._start_gen != my_gen:
-                    raise RuntimeError("teleop start aborted by stop")
+            # Serialize edge /teleop/start behind _frame_lock (preserving _frame_lock -> _lock
+            # ordering) so any delayed in-flight /teleop/setpoint from a stopped session drains
+            # before energizing a new session, while keeping /teleop/stop (E-Stop) non-blocking.
+            with self._frame_lock:
+                with self._lock:
+                    if self._start_gen != my_gen:
+                        raise RuntimeError("teleop start aborted by stop")
 
-            start_payload: dict[str, Any] = {
-                "hz": cfg.hz,
-                "watchdog_ms": cfg.watchdog_ms,
-                "max_step_rad": cfg.max_step_rad,
-            }
+                start_payload: dict[str, Any] = {
+                    "hz": cfg.hz,
+                    "watchdog_ms": cfg.watchdog_ms,
+                    "max_step_rad": cfg.max_step_rad,
+                }
 
-            st, resp = self._call_edge(spec, "POST", "/teleop/start", body=start_payload, timeout=10.0)
-            if st != 200 or not resp.get("ok", False):
-                raise RuntimeError(resp.get("error") or f"{spec.arm_id} edge refused /teleop/start ({st})")
-            edge_started = True
+                st, resp = self._call_edge(spec, "POST", "/teleop/start", body=start_payload, timeout=10.0)
+                if st != 200 or not resp.get("ok", False):
+                    raise RuntimeError(resp.get("error") or f"{spec.arm_id} edge refused /teleop/start ({st})")
+                edge_started = True
 
             raw_initial_q = resp.get("initial_q")
             if isinstance(raw_initial_q, list) and raw_initial_q:
@@ -1345,9 +1348,10 @@ class TeleopManager:
             def _stop_one(arm_spec: multi_arm.ArmSpec) -> tuple[str, bool, str | None]:
                 try:
                     st, resp = self._call_edge(arm_spec, "POST", "/teleop/stop", body={}, timeout=15.0)
-                    if st == 200 and resp.get("ok", True):
+                    if st == 200 and isinstance(resp, dict) and resp.get("ok") is True:
                         return arm_spec.arm_id, bool(resp.get("stopping") or resp.get("stopped")), None
-                    return arm_spec.arm_id, False, resp.get("error") or f"edge returned {st}"
+                    err_msg = (resp.get("error") if isinstance(resp, dict) else None) or f"edge returned {st}"
+                    return arm_spec.arm_id, False, str(err_msg)
                 except Exception as exc:  # noqa: BLE001
                     return arm_spec.arm_id, False, str(exc)
 
@@ -1364,7 +1368,7 @@ class TeleopManager:
                     self._stopping_count -= 1
 
             out: dict[str, Any] = {
-                "ok": True,
+                "ok": not errors,
                 "stopped": any_stopped or had_session or aborted_start,
                 "emergency_fanout": True,
                 "edge_ok": not errors,
@@ -1383,9 +1387,9 @@ class TeleopManager:
         edge_err = None
         try:
             st, resp = self._call_edge(spec, "POST", "/teleop/stop", body={}, timeout=15.0)
-            edge_ok = st == 200 and bool(resp.get("ok", True))
+            edge_ok = st == 200 and isinstance(resp, dict) and resp.get("ok") is True
             if not edge_ok:
-                edge_err = resp.get("error") or f"edge returned {st}"
+                edge_err = str((resp.get("error") if isinstance(resp, dict) else None) or f"edge returned {st}")
         except Exception as exc:  # noqa: BLE001
             edge_err = str(exc)
             logging.warning("edge /teleop/stop for %s failed: %s", spec.arm_id, exc)
@@ -1393,7 +1397,7 @@ class TeleopManager:
             with self._lock:
                 self._stopping_count -= 1
         return {
-            "ok": True,
+            "ok": edge_ok,
             "stopped": True,
             "session": summary,
             "edge_ok": edge_ok,

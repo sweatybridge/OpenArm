@@ -491,7 +491,7 @@ class TestKinematicsAndSubstrateSafety(unittest.TestCase):
 
         sql = (SUBSTRATE / "migrations" / "0004_workflows.sql").read_text(encoding="utf-8")
         self.assertIn("plan_arm_id <> p_arm_id", sql)
-        self.assertIn("reaped stale playing lock past record_deadline", sql)
+        self.assertIn("reaped stale playing lock past play_deadline", sql)
 
     # Round 2 P1-6: pinocchio_plan strict start-pose excursion and workspace bounds
     def test_r2_p1_6_pinocchio_common_start_pose_and_workspace_bounds(self):
@@ -551,6 +551,116 @@ class TestKinematicsAndSubstrateSafety(unittest.TestCase):
         ])
         with self.assertRaises(ValueError):
             traj.validate(dup_t)
+
+    # Round 3 P1-2: SO-101 per-link plunge and tip horizontal drag below tip_floor_z rejected
+    def test_r3_p1_2_so101_per_link_plunge_and_tip_horizontal_drag_rejected(self):
+        # 1. Sweeping shoulder_pan across [-0.8, +0.8] at HOME_Q6 (tip_z < 0) then lifting drags tip > 150mm
+        base = list(so101_ik.HOME_Q6)
+        drag_wps = []
+        for idx, pan in enumerate(np.linspace(-0.8, 0.8, 12)):
+            q = list(base)
+            q[0] = float(pan)
+            drag_wps.append({"t": idx * 0.05, "q": q})
+        lifted = list(drag_wps[-1]["q"])
+        lifted[2] -= 0.5
+        drag_wps.append({"t": 12 * 0.05, "q": lifted})
+        with self.assertRaises(ValueError) as ctx_drag:
+            so101_ik.check_so101_waypoints_safe(drag_wps, tip_floor_z=0.0, require_exit_floor=True)
+        self.assertIn("drags tip horizontally", str(ctx_drag.exception))
+
+        # 2. Per-link plunge below worktop while scalar min(body_z) rises must be rejected
+        q_a = [0.0, 0.971, 0.457, -0.914, 0.0, 0.0]
+        q_b = [0.0, 1.171, 0.207, -1.314, 0.0, 0.0]
+        plunge_wps = [{"t": 0.0, "q": q_a}, {"t": 0.2, "q": q_b}]
+        with self.assertRaises(ValueError) as ctx_plunge:
+            so101_ik.check_so101_waypoints_safe(plunge_wps, tip_floor_z=-0.1, require_exit_floor=False)
+        self.assertIn("dips arm link", str(ctx_plunge.exception))
+
+    # Round 3 P1-3: retime_trajectory scales grasp_checks, hold_windows, capture.targets and rejects NaN/bool
+    def test_r3_p1_3_retime_trajectory_scales_metadata_and_validates_duration(self):
+        sample = {
+            "waypoints": [
+                {"t": 0.0, "q": [0.0] * 7, "v": [0.0] * 7},
+                {"t": 2.0, "q": [0.2] * 7, "v": [0.2] * 7},
+            ],
+            "duration_s": 2.0,
+            "grasp_checks": [{"t_start": 0.5, "t_end": 1.0, "close_end_t": 0.8}],
+            "hold_windows": [{"t_start": 1.0, "t_end": 1.5}],
+            "capture": {"targets": [{"hold_t_start": 1.0, "hold_t_end": 1.5}]},
+        }
+        retimed = so101_ik.retime_trajectory(sample, 4.0)
+        self.assertAlmostEqual(retimed["duration_s"], 4.0)
+        self.assertAlmostEqual(retimed["waypoints"][1]["t"], 4.0)
+        self.assertAlmostEqual(retimed["waypoints"][1]["v"][0], 0.1)
+        self.assertAlmostEqual(retimed["grasp_checks"][0]["t_start"], 1.0)
+        self.assertAlmostEqual(retimed["grasp_checks"][0]["t_end"], 2.0)
+        self.assertAlmostEqual(retimed["grasp_checks"][0]["close_end_t"], 1.6)
+        self.assertAlmostEqual(retimed["hold_windows"][0]["t_start"], 2.0)
+        self.assertAlmostEqual(retimed["hold_windows"][0]["t_end"], 3.0)
+        self.assertAlmostEqual(retimed["capture"]["targets"][0]["hold_t_start"], 2.0)
+        self.assertAlmostEqual(retimed["capture"]["targets"][0]["hold_t_end"], 3.0)
+
+        for bad in (float("nan"), float("inf"), -1.0, 0.0, True):
+            with self.assertRaises(ValueError):
+                so101_ik.retime_trajectory(sample, bad)
+
+    # Round 3 P1-1, P1-4, P1-5: Fail-closed playing lock when /stop fails, play_deadline SQL, mesh drag Rust check
+    def test_r3_p1_1_4_5_fail_closed_playing_lock_and_sql_rust_guards(self):
+        cfg = _make_activity_cfg(dry=False, execute=True, planner="http://127.0.0.1:8000")
+        failed = []
+
+        class _Store:
+            def execution_claim_play(self, _eid):
+                return True
+
+            def execution_get(self, _eid):
+                return {"exec_id": "e2", "plan_id": "p2", "arm_id": "b601", "status": "playing"}
+
+            def plan_fetch(self, _pid, _max_age):
+                return {"expired": False, "bytes": b'{"waypoints":[]}'}
+
+            def execution_fail(self, eid, reason):
+                failed.append((eid, reason))
+
+        def _boom_and_bad_stop(url, body, **_kw):
+            if url.endswith("/execute"):
+                raise RuntimeError("planner timeout mid-play")
+            # Simulate E-Stop /stop failing (502)
+            return 502, {"ok": False, "error": "edge unreachable"}
+
+        with (
+            mock.patch.object(act_execute, "http_json", side_effect=_boom_and_bad_stop),
+            mock.patch.object(act_execute, "_plan_grasp_check_spec", return_value=None),
+            mock.patch.object(act_execute, "_start_recorder", return_value=(None, None, None)),
+        ):
+            with self.assertRaises(RuntimeError):
+                act_execute.execute(_Store(), cfg, "e2", threading.Lock())
+        # Playing lock MUST stay held (execution_fail NOT called) when E-Stop failed!
+        self.assertEqual(failed, [], "must not release 'playing' lock when E-Stop /stop failed")
+
+        # workflow_service shutdown must NOT release 'playing' lock when E-Stop fails
+        ws_failed = []
+
+        class _WsStore:
+            def execution_fail(self, eid, reason):
+                ws_failed.append((eid, reason))
+
+        with (
+            mock.patch.object(workflow_service, "CFG", cfg),
+            mock.patch.object(workflow_service, "STORE", _WsStore()),
+            mock.patch.object(act_execute, "active_execution_id", return_value="e3"),
+            mock.patch.object(act_execute, "stop_active_execution", return_value=False),
+            mock.patch("activities.common.http_json", return_value=(502, {"ok": False})),
+        ):
+            self.assertFalse(workflow_service._stop_planner_on_shutdown())
+        self.assertEqual(ws_failed, [], "shutdown must not call execution_fail when E-Stop failed")
+
+        # Verify SQL play_deadline + play_timeout_s and Rust model.rs prev_mesh_low drag guard
+        sql = (SUBSTRATE / "migrations" / "0004_workflows.sql").read_text(encoding="utf-8")
+        self.assertIn("play_deadline", sql)
+        self.assertIn("play_timeout_s", sql)
+        model_rs = (SUBSTRATE / "rebot_kinematics" / "src" / "model.rs").read_text(encoding="utf-8")
+        self.assertIn("if cur_mesh_low || prev_mesh_low", model_rs)
 
 
 if __name__ == "__main__":

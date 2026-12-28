@@ -454,6 +454,14 @@ impl ArmModel {
                 }
             }
             let cur_mesh_low = matches!(cur.mesh_z, Some(cm) if cm < 0.0);
+            let prev_mesh_low = matches!(prev.mesh_z, Some(pm) if pm < 0.0);
+            if cur_mesh_low || prev_mesh_low {
+                for k in 0..6 {
+                    let dx = cur.link_xy[k][0] - prev.link_xy[k][0];
+                    let dy = cur.link_xy[k][1] - prev.link_xy[k][1];
+                    step_below_xy = step_below_xy.max(dx.hypot(dy));
+                }
+            }
             if let (Some(pm), Some(cm)) = (prev.mesh_z, cur.mesh_z) {
                 if cm < 0.0 && cm < pm - noise {
                     return false;

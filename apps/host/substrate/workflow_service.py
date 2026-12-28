@@ -197,10 +197,17 @@ def _stop_planner_on_shutdown() -> bool:
         except Exception as exc:  # noqa: BLE001
             print(f"workflow_service shutdown: E-Stop error: {exc}", file=sys.stderr, flush=True)
     if active_exec_id and STORE is not None:
-        try:
-            STORE.execution_fail(active_exec_id, "workflow_service shutdown")
-        except Exception:  # noqa: BLE001
-            pass
+        if stopped:
+            try:
+                STORE.execution_fail(active_exec_id, "workflow_service shutdown")
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            print(
+                f"workflow_service shutdown: keeping execution {active_exec_id} locked 'playing' because E-Stop was unverified",
+                file=sys.stderr,
+                flush=True,
+            )
     return stopped
 
 

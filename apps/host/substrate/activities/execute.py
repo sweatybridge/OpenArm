@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import threading
 import time
@@ -381,20 +382,35 @@ def execute(store, cfg: ActivityConfig, exec_id: str, recorder_lock: threading.L
                     "recording": recording, "recording_error": recording_error,
                     "no_recording": not has_recording}
         except BaseException as exc:
+            stop_ok = False
             if play_dispatched and not play_returned:
                 try:
-                    http_json(
+                    st_stop, pay_stop = http_json(
                         cfg.planner.rstrip("/") + "/stop",
                         {"arm": "all"},
                         timeout=5,
                         token=cfg.planner_token,
                     )
+                    stop_ok = (
+                        st_stop == 200
+                        and isinstance(pay_stop, dict)
+                        and pay_stop.get("ok") is not False
+                    )
+                    if not stop_ok:
+                        logging.error(
+                            "execute %s: E-Stop /stop failed (%s): %s; keeping 'playing' lock held fail-closed",
+                            exec_id, st_stop, pay_stop,
+                        )
+                except Exception as stop_exc:  # noqa: BLE001
+                    logging.error(
+                        "execute %s: E-Stop /stop error (%s); keeping 'playing' lock held fail-closed",
+                        exec_id, stop_exc,
+                    )
+            if (not play_dispatched) or play_returned or stop_ok:
+                try:
+                    store.execution_fail(exec_id, "%s: %s" % (type(exc).__name__, exc))
                 except Exception:  # noqa: BLE001
                     pass
-            try:
-                store.execution_fail(exec_id, "%s: %s" % (type(exc).__name__, exc))
-            except Exception:  # noqa: BLE001
-                pass
             raise
         finally:
             with _ACTIVE_PLAY_LOCK:

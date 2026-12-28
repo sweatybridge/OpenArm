@@ -343,6 +343,7 @@ def execute_one(body):
                         )
                         poll_thread.start()
             try:
+                check_stop_epoch(start_epoch, context="plan %s" % plan_id)
                 status, payload = _call_edge_request(
                     "POST", "/play?" + query, body=trajectory, timeout=play_timeout, arm=spec.arm_id
                 )

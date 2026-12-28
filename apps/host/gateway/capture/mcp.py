@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import urllib.parse
 
 from aiohttp import web
@@ -139,7 +140,11 @@ async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: di
             return False, p_pay
         if not execute:
             return True, {"ok": True, "executed": False, "plan": p_pay}
-        if get_stop_epoch(app) != start_epoch:
+        raw_shadow = args.get("shadow")
+        if raw_shadow is not None and not isinstance(raw_shadow, bool):
+            return False, {"ok": False, "error": "'shadow' must be a boolean (true or false)"}
+        is_shadow = bool(raw_shadow is True or os.environ.get("REBOT_SHADOW", "0") == "1")
+        if not is_shadow and get_stop_epoch(app) != start_epoch:
             return False, {
                 "ok": False,
                 "status": 409,
@@ -149,6 +154,8 @@ async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: di
                 "error": "aborted by E-Stop before /execute dispatch",
             }
         exec_req = {"id": p_pay["id"]}
+        if is_shadow:
+            exec_req["shadow"] = True
         if args.get("gripper_force_profile") is not None:
             exec_req["gripper_force_profile"] = args["gripper_force_profile"]
         if args.get("gripper_max_torque") is not None:
@@ -170,6 +177,10 @@ async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: di
         execute = args["execute"] is True
         if execute and not app["execute"]:
             return False, {"ok": False, "error": "execution is disabled on this host (REBOT_EXECUTE=1 to allow it)"}
+        raw_shadow = args.get("shadow")
+        if raw_shadow is not None and not isinstance(raw_shadow, bool):
+            return False, {"ok": False, "error": "'shadow' must be a boolean (true or false)"}
+        is_shadow = bool(raw_shadow is True or os.environ.get("REBOT_SHADOW", "0") == "1")
         arm_name = str(args.get("arm") or "b601").strip().lower()
         if arm_name not in ("b601", "so101"):
             return False, {"ok": False, "error": f"'arm' must be 'b601' or 'so101' (got {arm_name!r})"}
@@ -217,7 +228,7 @@ async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: di
             return False, p_pay
         if not execute:
             return True, {"ok": True, "executed": False, "plan": p_pay}
-        if get_stop_epoch(app) != start_epoch:
+        if not is_shadow and get_stop_epoch(app) != start_epoch:
             return False, {
                 "ok": False,
                 "status": 409,
@@ -227,6 +238,8 @@ async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: di
                 "error": "aborted by E-Stop before /execute dispatch",
             }
         exec_req = {"id": p_pay["id"]}
+        if is_shadow:
+            exec_req["shadow"] = True
         if args.get("arm"):
             exec_req["arm"] = arm_name
         if args.get("gripper_force_profile") is not None:
@@ -250,10 +263,14 @@ async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: di
         execute = args["execute"] is True
         if execute and not app["execute"]:
             return False, {"ok": False, "error": "execution is disabled on this host (REBOT_EXECUTE=1 to allow it)"}
+        raw_shadow = args.get("shadow")
+        if raw_shadow is not None and not isinstance(raw_shadow, bool):
+            return False, {"ok": False, "error": "'shadow' must be a boolean (true or false)"}
+        is_shadow = bool(raw_shadow is True or os.environ.get("REBOT_SHADOW", "0") == "1")
         home_arm = str(args.get("arm") or "so101").strip().lower()
         if home_arm != "so101":
             return False, {"ok": False, "error": f"home_arm only supports 'so101' (got {home_arm!r})"}
-        if execute and get_stop_epoch(app) != start_epoch:
+        if execute and not is_shadow and get_stop_epoch(app) != start_epoch:
             return False, {
                 "ok": False,
                 "status": 409,
@@ -262,6 +279,8 @@ async def _dispatch_mcp_tool(app: web.Application, sid: str, name: str, args: di
                 "error": "aborted by E-Stop before /home dispatch",
             }
         req_body = {"arm": home_arm, "dry_run": not execute}
+        if is_shadow:
+            req_body["shadow"] = True
         if args.get("partner_static_q") is not None:
             req_body["partner_static_q"] = args["partner_static_q"]
         status, payload = await _hook("planner_call", planner_call)(app, "/home", req_body, timeout=120, sid=sid)

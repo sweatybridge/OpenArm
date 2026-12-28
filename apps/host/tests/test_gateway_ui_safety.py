@@ -1262,5 +1262,271 @@ class TestRound2GatewayAndUISafety(unittest.TestCase):
                 self.assertEqual(calls, [])
 
 
+class TestRound3GatewayAndUISafety(unittest.TestCase):
+    def test_r3_p1_1_shadow_propagation_across_execute_home_mcp_library_and_calibration(self):
+        import os
+        import library as library_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = library_mod.LibraryStore(root / "library")
+            spec = {
+                "arm_id": "b601",
+                "targets": [{"point": [0.35, 0.0, 0.12], "action": "grasp"}],
+                "options": {"min_z": 0.05},
+            }
+            sk = store.create_skill(name="Shadow Skill", spec=spec)
+            task = store.create_task(
+                name="Shadow Seq Task",
+                mode="sequential",
+                steps=[{"skill_id": sk["skill_id"]}],
+            )
+            app = _make_capture_app(root, execute=True)
+            app["library"] = store
+            app["camera"] = "rtsp://127.0.0.1:8554/cam"
+            app["rig"] = SimpleNamespace(fingerprint="rig-a")
+
+            forwarded = []
+
+            async def _fake_planner_call(_app, path, body=None, **_kw):
+                forwarded.append((path, dict(body or {})))
+                if path == "/plan":
+                    return 200, {"ok": True, "id": "20261227T130001Z-abc001", "execute": True, "summary": {}}
+                if path == "/execute":
+                    return 200, {"ok": True, "executed": False, "shadow": bool((body or {}).get("shadow")), "audit": {"ok": True}}
+                if path == "/home":
+                    return 200, {"ok": True, "executed": False, "shadow": bool((body or {}).get("shadow"))}
+                return 200, {"ok": True}
+
+            with (
+                mock.patch.dict(os.environ, {"REBOT_SHADOW": "1"}),
+                mock.patch.object(capture_server, "planner_call", side_effect=_fake_planner_call),
+            ):
+                # 1a. handle_execute must inject shadow=True when REBOT_SHADOW=1
+                st, _ = _resp_json(_run(capture_server.handle_execute(
+                    _FakeRequest(app, {"id": "20261227T130001Z-abc001"})
+                )))
+                self.assertEqual(st, 200)
+                self.assertTrue(forwarded[-1][1].get("shadow"))
+
+                # 1b. handle_home must inject shadow=True when REBOT_SHADOW=1
+                st_h, _ = _resp_json(_run(capture_server.handle_home(
+                    _FakeRequest(app, {"arm": "so101"})
+                )))
+                self.assertEqual(st_h, 200)
+                self.assertTrue(forwarded[-1][1].get("shadow"))
+
+                # 1c. MCP home_arm and plan_and_execute_grasp must inject shadow=True
+                from capture import mcp as capture_mcp
+                ok_home, _ = _run(capture_mcp._dispatch_mcp_tool(
+                    app, "s1", "home_arm", {"arm": "so101", "execute": True}
+                ))
+                self.assertTrue(ok_home)
+                self.assertEqual(forwarded[-1][0], "/home")
+                self.assertTrue(forwarded[-1][1].get("shadow"))
+
+                ok_grasp, _ = _run(capture_mcp._dispatch_mcp_tool(
+                    app,
+                    "s1",
+                    "plan_and_execute_grasp",
+                    {"arm": "b601", "execute": True, "targets": [{"point": [0.35, 0.0, 0.12]}]},
+                ))
+                self.assertTrue(ok_grasp)
+                self.assertEqual(forwarded[-1][0], "/execute")
+                self.assertTrue(forwarded[-1][1].get("shadow"))
+
+                # 1d. handle_calibrate and handle_identify_run(coverage) must be refused (403) in REBOT_SHADOW=1
+                with self.assertRaises(web.HTTPForbidden):
+                    _run(capture_server.handle_calibrate(_FakeRequest(app, {"confirm": True})))
+                with self.assertRaises(web.HTTPForbidden):
+                    _run(capture_server.handle_identify_run(_FakeRequest(app, {"mode": "coverage", "confirm": True})))
+
+            # 1e. Per-request shadow=True on library skill replay & task run (even when REBOT_SHADOW=0)
+            forwarded.clear()
+            with (
+                mock.patch.dict(os.environ, {"REBOT_SHADOW": "0"}),
+                mock.patch.object(capture_server, "planner_call", side_effect=_fake_planner_call),
+            ):
+                st_sk, res_sk = _resp_json(_run(capture_server.handle_library_skill_replay(
+                    _FakeRequest(app, {"execute": True, "shadow": True}, match_info={"id": sk["skill_id"]})
+                )))
+                self.assertEqual(st_sk, 200)
+                self.assertTrue(res_sk.get("shadow"))
+                self.assertFalse(res_sk.get("executed"))
+                exec_calls = [b for p, b in forwarded if p == "/execute"]
+                self.assertTrue(exec_calls and exec_calls[-1].get("shadow") is True)
+
+                forwarded.clear()
+                st_tk, res_tk = _resp_json(_run(capture_server.handle_library_task_run(
+                    _FakeRequest(app, {"execute": True, "shadow": True}, match_info={"id": task["task_id"]})
+                )))
+                self.assertEqual(st_tk, 200)
+                self.assertFalse(res_tk.get("executed"))
+                exec_calls = [b for p, b in forwarded if p == "/execute"]
+                self.assertTrue(exec_calls and exec_calls[-1].get("shadow") is True)
+
+    def test_r3_p1_2_sequential_task_runner_aborts_on_edge_stopped_without_retry_or_skip(self):
+        import library as library_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = library_mod.LibraryStore(root / "library")
+            spec = {
+                "arm_id": "b601",
+                "targets": [{"point": [0.35, 0.0, 0.12], "action": "grasp"}],
+                "options": {"min_z": 0.05},
+            }
+            sk1 = store.create_skill(name="Step1", spec=spec)
+            sk2 = store.create_skill(name="Step2", spec=spec)
+            task = store.create_task(
+                name="Retry Skip Task",
+                mode="sequential",
+                stop_on_error=False,
+                steps=[
+                    {"skill_id": sk1["skill_id"], "on_fail": "retry_once"},
+                    {"skill_id": sk2["skill_id"], "on_fail": "skip"},
+                ],
+            )
+            app = _make_capture_app(root, execute=True)
+            app["library"] = store
+
+            exec_count = 0
+
+            async def _fake_planner_call(_app, path, body=None, **_kw):
+                nonlocal exec_count
+                if path == "/plan":
+                    return 200, {"ok": True, "id": f"20261227T13000{exec_count}Z-abc002", "execute": True, "summary": {}}
+                if path == "/execute":
+                    exec_count += 1
+                    # Simulate direct planner/edge E-Stop (HTTP 200, ok=False, stopped=True)
+                    # without bumping capture_server's stop_epoch!
+                    return 200, {"ok": False, "executed": False, "stopped": True, "error": "halted on edge"}
+                return 200, {"ok": True}
+
+            with mock.patch.object(capture_server, "planner_call", side_effect=_fake_planner_call):
+                st, res = _resp_json(_run(capture_server.handle_library_task_run(
+                    _FakeRequest(app, {"execute": True}, match_info={"id": task["task_id"]})
+                )))
+                self.assertEqual(exec_count, 1, "stopped step must NOT retry or advance to Step2")
+                self.assertTrue(res["stopped"])
+                self.assertFalse(res["ok"])
+                self.assertEqual(len(res["steps"]), 1)
+
+            # Also verify planner check_stop_epoch includes stopped=True in 409 payload
+            ep = planner_server.get_stop_epoch()
+            planner_server.bump_stop_epoch()
+            with self.assertRaises(planner_server.GatewayError) as ctx:
+                planner_server.check_stop_epoch(ep, context="test")
+            self.assertEqual(ctx.exception.status, 409)
+            self.assertTrue(ctx.exception.payload().get("stopped"))
+
+    def test_r3_p1_3_escape_estop_active_during_tap_execute_and_library_skill_replay(self):
+        viewer_js = (WEB_DIR / "viewer.js").read_text(encoding="utf-8")
+        # onExecute must set busy = true and clear it in finally
+        m = re.search(r"async function onExecute\b[\s\S]*?finally\s*\{\s*busy = false;", viewer_js)
+        self.assertIsNotNone(m, "TapPlanner.onExecute must set busy=true and clear it in finally")
+        self.assertIn("busy = true;", m.group(0))
+
+        live_html = (WEB_DIR / "live.html").read_text(encoding="utf-8")
+        m_sk = re.search(r"async function replaySkill\b[\s\S]*?finally\s*\{[\s\S]*?LIB\.runningAbort", live_html)
+        self.assertIsNotNone(m_sk, "live.html replaySkill must track LIB.runningAbort for Escape E-Stop")
+
+    def test_r3_p1_4_strict_min_clearance_and_hover_m_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            app = _make_capture_app(Path(td), execute=True)
+            app["hover_m"] = 0.05
+            app["vertical_hover_m"] = 0.02
+            # handle_sequence_group must reject bool / string min_clearance_m
+            for bad in (False, True, "0.0", "0.02", float("nan"), -0.01):
+                with self.assertRaises(web.HTTPBadRequest):
+                    _run(capture_server.handle_sequence_group(_FakeRequest(app, {
+                        "arms": {"b601": {"targets": [{"point": [0.3, 0.0, 0.1]}]}},
+                        "min_clearance_m": bad,
+                    })))
+
+            # handle_plan must reject bool / string / NaN / Inf / negative hover_m
+            cap_id = "20261227T130005Z-abc005"
+            cap_dir = app["captures"] / cap_id
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            (cap_dir / "frame.jpg").write_bytes(b"fake")
+            fake_calib = SimpleNamespace(K=np.eye(3), dist=np.zeros(5))
+            fake_target = {"T_base_cam": np.eye(4).tolist(), "tap": {"u": 100.0, "v": 100.0}, "image_size": [640, 480]}
+            with (
+                mock.patch("capture.planning.resolve_calibration", return_value=cap_dir / "calib.json"),
+                mock.patch("capture.planning.locate_options", return_value=SimpleNamespace(annotate="")),
+                mock.patch("capture.planning.locator.locate_capture", return_value=dict(fake_target)),
+                mock.patch("capture.planning.calib_mod.load", return_value=fake_calib),
+            ):
+                for bad_h in (False, True, "0.1", float("nan"), float("inf"), -0.05):
+                    with self.assertRaises(web.HTTPBadRequest):
+                        _run(capture_server.handle_plan(_FakeRequest(app, {
+                            "capture": cap_id,
+                            "hover_m": bad_h,
+                        })))
+
+    def test_r3_p1_5_move_one_consumes_move_id_and_rechecks_stop_epoch_after_io(self):
+        # 1. Verify move_one consumes move_id so subsequent execute_one rejects replay with 409,
+        #    and aborts if /stop fires during _check_edge_can_up.
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            plan_id = "20261227T130009Z-abc009"
+            played = []
+
+            def _fake_edge(method, path, body=None, timeout=10.0, arm=None):
+                if path.startswith("/play"):
+                    played.append((method, path))
+                    return 200, {"ok": True, "executed": True, "stopped": False, "telemetry": {}}
+                return 200, {"ok": True}
+
+            fake_pose = {"ids": [1, 2, 3, 4, 5, 6, 7], "q": [0.0] * 7}
+
+            with (
+                mock.patch.object(planner_server, "EXECUTE", True),
+                mock.patch.object(planner_server, "OUT_DIR", out_dir),
+                mock.patch.object(planner_server, "PG_DSN", ""),
+                mock.patch.object(planner_server, "dump_pose", return_value=fake_pose),
+                mock.patch.object(planner_server, "edge_request", side_effect=_fake_edge),
+                mock.patch("planner.planning._check_edge_can_up", return_value=None),
+                mock.patch("planner.planning.sweep.unpark_pose", return_value=np.zeros(6)),
+                mock.patch("planner.planning.sweep.path_safe", return_value=(True, {})),
+                mock.patch("planner.planning.sweep.gravity_sag", return_value=np.zeros(6)),
+                mock.patch("planner.planning.traj.chain_series", return_value={"waypoints": [{"t": 0.0, "q": [0.0] * 7}, {"t": 0.5, "q": [0.05] + [0.0] * 6}]}),
+                mock.patch("planner.planning.traj.validate", return_value={"ok": True}),
+            ):
+                res = planner_server.move_one({"id": plan_id, "targets": [[0.05, 0.0, 0.0, 0.0, 0.0, 0.0]]})
+                self.assertTrue(res["ok"])
+                self.assertEqual(len(played), 1)
+
+                # Replaying the consumed move_id via execute_one must fail with 409
+                with self.assertRaises(planner_server.GatewayError) as ctx_rep:
+                    planner_server.execute_one({"id": plan_id})
+                self.assertEqual(ctx_rep.exception.status, 409)
+
+            # E-Stop firing inside _check_edge_can_up must abort move_one before POST /play
+            played.clear()
+            plan_id2 = "20261227T130010Z-abc010"
+
+            def _can_up_then_stop(arm=None):
+                planner_server.bump_stop_epoch()
+
+            with (
+                mock.patch.object(planner_server, "EXECUTE", True),
+                mock.patch.object(planner_server, "OUT_DIR", out_dir),
+                mock.patch.object(planner_server, "PG_DSN", ""),
+                mock.patch.object(planner_server, "dump_pose", return_value=fake_pose),
+                mock.patch.object(planner_server, "edge_request", side_effect=_fake_edge),
+                mock.patch("planner.planning._check_edge_can_up", side_effect=_can_up_then_stop),
+                mock.patch("planner.planning.sweep.unpark_pose", return_value=np.zeros(6)),
+                mock.patch("planner.planning.sweep.path_safe", return_value=(True, {})),
+                mock.patch("planner.planning.sweep.gravity_sag", return_value=np.zeros(6)),
+                mock.patch("planner.planning.traj.chain_series", return_value={"waypoints": [{"t": 0.0, "q": [0.0] * 7}, {"t": 0.5, "q": [0.05] + [0.0] * 6}]}),
+                mock.patch("planner.planning.traj.validate", return_value={"ok": True}),
+            ):
+                with self.assertRaises(planner_server.GatewayError) as ctx_st:
+                    planner_server.move_one({"id": plan_id2, "targets": [[0.05, 0.0, 0.0, 0.0, 0.0, 0.0]]})
+                self.assertEqual(ctx_st.exception.status, 409)
+                self.assertEqual(played, [], "POST /play must not fire if E-Stop occurred during _check_edge_can_up")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

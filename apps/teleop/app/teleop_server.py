@@ -230,8 +230,13 @@ async def handle_teleop_start(request: web.Request) -> web.Response:
 
     # Guard against the owning peer disconnecting right as manager.start() committed.
     if peer_id is not None and peer_id not in peers:
-        await asyncio.to_thread(manager.stop, started["session_id"])
-        _broadcast_control_status(request.app, reason="controller_disconnected")
+        res = await asyncio.to_thread(manager.stop, started["session_id"])
+        edge_failed = (res.get("edge_ok") is False) or bool(res.get("edge_errors"))
+        if edge_failed:
+            detail = str(res.get("edge_error") or res.get("edge_errors") or "edge stop failed")
+            _broadcast_control_status(request.app, reason="stop_failed", detail=detail)
+        else:
+            _broadcast_control_status(request.app, reason="controller_disconnected")
         return web.json_response({"ok": False, "error": "peer disconnected during start"}, status=409)
 
     _broadcast_control_status(request.app, reason="started")
@@ -282,7 +287,7 @@ async def handle_teleop_stop(request: web.Request) -> web.Response:
                 request.app,
                 reason="emergency_stop" if is_estop else "stopped",
             )
-    return web.json_response(result)
+    return web.json_response(result, status=502 if edge_failed else 200)
 
 
 async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
@@ -375,7 +380,11 @@ async def handle_teleop_webrtc_offer(request: web.Request) -> web.Response:
     async def _on_peer_close(pid: str) -> None:
         peers.pop(pid, None)
         res = await asyncio.to_thread(manager.stop, owner_peer_id=pid)
-        if res.get("stopped"):
+        edge_failed = (res.get("edge_ok") is False) or bool(res.get("edge_errors"))
+        if edge_failed:
+            detail = str(res.get("edge_error") or res.get("edge_errors") or "edge stop failed")
+            _broadcast_control_status(request.app, reason="stop_failed", detail=detail)
+        elif res.get("stopped"):
             _broadcast_control_status(request.app, reason="controller_disconnected")
 
     try:
@@ -424,9 +433,15 @@ async def _idle_reaper_loop(app: web.Application) -> None:
             await asyncio.sleep(IDLE_REAPER_INTERVAL_S)
             try:
                 res = await asyncio.to_thread(manager.reap_idle_session)
-                if res and res.get("stopped"):
-                    logging.warning("reaped idle teleop control session")
-                    _broadcast_control_status(app, reason="idle_timeout")
+                if res:
+                    edge_failed = (res.get("edge_ok") is False) or bool(res.get("edge_errors"))
+                    if edge_failed:
+                        detail = str(res.get("edge_error") or res.get("edge_errors") or "edge stop failed")
+                        logging.error("idle reaper stop failed on edge: %s", detail)
+                        _broadcast_control_status(app, reason="stop_failed", detail=detail)
+                    elif res.get("stopped"):
+                        logging.warning("reaped idle teleop control session")
+                        _broadcast_control_status(app, reason="idle_timeout")
             except Exception as exc:  # noqa: BLE001
                 logging.debug("idle reaper check error: %s", exc)
     except asyncio.CancelledError:
@@ -447,7 +462,7 @@ async def _on_shutdown(app: web.Application) -> None:
             pass
     manager: teleop.TeleopManager = app[APP_MANAGER]
     try:
-        await asyncio.to_thread(manager.stop)
+        await asyncio.to_thread(manager.stop, emergency=True)
     except Exception:  # noqa: BLE001
         pass
     peers: dict[str, teleop_webrtc.WebRTCTeleopPeer] = app[APP_PEERS]

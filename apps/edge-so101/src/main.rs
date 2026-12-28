@@ -787,6 +787,7 @@ fn play_trajectory_on_servos_inner<B: ServoBus>(
     let mut follow_err_ticks = [0u32; 6];
     let mut max_err_rad: f64 = 0.0;
     let mut ticks: usize = 0;
+    let mut prev_cmd_at: Option<Instant> = None;
 
     let sample_stride = (traj.raw.waypoints.len() / 120).max(1);
 
@@ -795,10 +796,24 @@ fn play_trajectory_on_servos_inner<B: ServoBus>(
             stopped = true;
             break;
         }
+        let eff_dt = if idx == 0 {
+            0.0
+        } else {
+            ((wp.t - traj.raw.waypoints[idx - 1].t) / speed).max(1e-6)
+        };
         if pace_realtime && idx > 0 {
             let target_elapsed = Duration::try_from_secs_f64(((wp.t - t0) / speed).max(0.0))
                 .with_context(|| format!("invalid target duration at waypoint {idx}"))?;
-            while let Some(rem) = target_elapsed.checked_sub(started.elapsed()) {
+            let step_dur = Duration::try_from_secs_f64(eff_dt)
+                .with_context(|| format!("invalid step duration at waypoint {idx}"))?;
+            let wall_deadline = started + target_elapsed;
+            // Prevent catch-up velocity surges after serial retries or OS scheduling stalls
+            // by enforcing a minimum per-step spacing >= eff_dt from the previous command.
+            let deadline = match prev_cmd_at {
+                Some(prev) => wall_deadline.max(prev + step_dur),
+                None => wall_deadline,
+            };
+            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
                 if stop_flag.load(Ordering::SeqCst) {
                     stopped = true;
                     break;
@@ -814,7 +829,6 @@ fn play_trajectory_on_servos_inner<B: ServoBus>(
         let max_delta = if idx == 0 {
             MAX_START_POSE_ERR_RAD
         } else {
-            let eff_dt = ((wp.t - traj.raw.waypoints[idx - 1].t) / speed).max(1e-6);
             (MAX_PLAY_VEL_RAD_S * eff_dt + 1e-6).min(MAX_JOINT_STEP_RAD)
         };
         let cmd_q = match clamp_play_step(&q_cmd_prev, &wp.q, max_delta) {
@@ -826,6 +840,7 @@ fn play_trajectory_on_servos_inner<B: ServoBus>(
         };
         q_cmd_prev = cmd_q.clone();
 
+        prev_cmd_at = Some(Instant::now());
         if let Err(err) = torque_guard.servos().command(&cmd_q[..5]) {
             abort_reason = Some(format!("command failed at waypoint {idx}: {err:#}"));
             break;
@@ -1176,12 +1191,46 @@ fn teleop_loop_on_servos<B: ServoBus>(
             return Err(final_err);
         }
     };
-    let mut q_seed = [0.0; 6];
-    for (i, v) in initial_fb.positions.iter().take(5).enumerate() {
-        q_seed[i] = *v;
+    let mut init_err: Option<anyhow::Error> = initial_fb
+        .fault
+        .clone()
+        .map(|f| anyhow::anyhow!("SO-101 servo fault immediately after enable: {f}"));
+    if init_err.is_none() && initial_fb.positions.len() < 5 {
+        init_err = Some(anyhow::anyhow!(
+            "SO-101 initial teleop feedback returned {} arm positions (expected 5)",
+            initial_fb.positions.len()
+        ));
     }
-    if let Some(g) = initial_fb.gripper_angle {
-        q_seed[5] = g;
+    let mut q_seed = [0.0; 6];
+    if init_err.is_none() {
+        for (i, v) in initial_fb.positions.iter().take(5).enumerate() {
+            q_seed[i] = *v;
+        }
+        if let Some(g) = initial_fb.gripper_angle {
+            q_seed[5] = g;
+        }
+        for (i, &v) in q_seed.iter().enumerate() {
+            let (lo, hi) = SO101_TELEOP_LIMITS[i];
+            if !v.is_finite() || v < lo || v > hi {
+                init_err = Some(anyhow::anyhow!(
+                    "SO-101 initial teleop pose motor {} ({v:.4} rad) outside safe teleop limits [{lo:.3}, {hi:.3}]",
+                    i + 1
+                ));
+                break;
+            }
+        }
+    }
+    if let Some(err) = init_err {
+        let final_err = match torque_guard.release_now() {
+            Ok(()) => err,
+            Err(rel_err) => {
+                anyhow::anyhow!("{err:#}; AND torque release FAILED: {rel_err:#}")
+            }
+        };
+        if let Some(tx) = ready_tx {
+            let _ = tx.try_send(Err(format!("{final_err:#}")));
+        }
+        return Err(final_err);
     }
     let (hz, watchdog_ms, max_step_rad) = {
         let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -2158,7 +2207,11 @@ fn perform_stop(state: &ServerState, allow_without_execute_flag: bool) -> (u16, 
                 // Another session started concurrently; keep stopping until Idle.
                 continue;
             }
-            if !still_may_be_enabled && release_failed.is_none() {
+            if kind != SessionKind::Pose
+                && !state.args.hw.stay_enabled
+                && !still_may_be_enabled
+                && release_failed.is_none()
+            {
                 return (
                     200,
                     serde_json::json!({
@@ -2168,17 +2221,21 @@ fn perform_stop(state: &ServerState, allow_without_execute_flag: bool) -> (u16, 
                     }),
                 );
             }
-            // Fall through to idle release if torque may still be energized (e.g. --stay-enabled
-            // finished right before stop arrived, or a read-only Pose overlapped a latched fault).
+            // Fall through to idle release if torque may still be energized (e.g. --stay-enabled,
+            // read-only Pose never touched torque, or a latched fault needs active recovery).
         }
 
         // Now `Idle` — check whether torque might be enabled (or needs recovery release).
+        // When `allow_execute` is enabled, unconditionally command & verify torque off on
+        // the bus even if in-memory `torque_may_be_enabled` is false (e.g. post-SIGKILL restart
+        // while servos still hold torque_enable=1 in RAM).
         let need_idle_release = {
             let lc = state.sessions.state.lock().unwrap_or_else(|e| e.into_inner());
             if lc.phase != SessionPhase::Idle {
                 continue;
             }
-            state.args.hw.stay_enabled
+            state.args.allow_execute
+                || state.args.hw.stay_enabled
                 || lc.torque_may_be_enabled
                 || lc.torque_release_failed.is_some()
         };
@@ -4694,5 +4751,109 @@ mod tests {
         assert!(out.stopped);
         assert!(out.torque_released);
         assert!(mock_torque_states(&state3).iter().all(|(_, on)| !*on));
+    }
+
+    #[test]
+    fn r3_p0_so101_stop_idle_release_teleop_init_fault_and_paced_no_surge() {
+        let mut hw = HardwareArgs::default();
+        hw.mock = true;
+        let cfg = build_feetech_config(&hw).unwrap();
+
+        // 1a. POST /stop when Idle with torque_may_be_enabled=false (e.g. post-SIGKILL restart
+        //     while hardware servos still have torque_enable=1) must actively disable all servos.
+        let mut bus1 = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        bus1.force_torque_enabled(true);
+        let state1 = mock_state_with_hw(true, "tok", hw.clone(), bus1);
+        assert!(mock_torque_states(&state1).iter().all(|(_, on)| *on));
+        let (st1, body1) = route(&state1, &req("POST", "/stop", Some("tok"), ""));
+        assert_eq!(st1, 200, "POST /stop idle release must succeed: {body1}");
+        assert_eq!(body1["torque_released"], true);
+        assert!(
+            mock_torque_states(&state1).iter().all(|(_, on)| !*on),
+            "POST /stop must de-energize servos left on from before restart"
+        );
+
+        // 1b. POST /stop overlapping GET /pose before any play must still fall through to
+        //     IdleRelease and de-energize servos.
+        let mut bus1b = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        bus1b.force_torque_enabled(true);
+        let state1b = Arc::new(mock_state_with_hw(true, "tok", hw.clone(), bus1b));
+        let (pose_guard, _) = state1b
+            .sessions
+            .try_start(SessionKind::Pose, true, None)
+            .expect("Pose session starts");
+        let state1b_bg = Arc::clone(&state1b);
+        let h_stop = thread::spawn(move || perform_stop(&state1b_bg, false));
+        thread::sleep(Duration::from_millis(20));
+        pose_guard.finish();
+        let (st1b, body1b) = h_stop.join().unwrap();
+        assert_eq!(st1b, 200, "POST /stop overlapping Pose must succeed: {body1b}");
+        assert_eq!(body1b["torque_released"], true);
+        assert!(
+            mock_torque_states(&state1b).iter().all(|(_, on)| !*on),
+            "POST /stop overlapping Pose must actively release torque"
+        );
+
+        // 2. Post-enable servo alarm in initial_fb.fault must abort POST /teleop/start with
+        //    503 and release torque immediately (never returning 200 OK).
+        let mut bus2 = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        bus2.alarm_after_enable = Some((1, 0x04));
+        let state2 = mock_state_with_hw(true, "tok", hw.clone(), bus2);
+        let (st2, body2) = route(
+            &state2,
+            &req("POST", "/teleop/start", Some("tok"), r#"{"hz":50,"watchdog_ms":500}"#),
+        );
+        assert_eq!(
+            st2, 503,
+            "POST /teleop/start must fail closed with 503 on post-enable initial_fb.fault: {body2}"
+        );
+        assert!(
+            mock_torque_states(&state2).iter().all(|(_, on)| !*on),
+            "failed teleop start must release torque"
+        );
+
+        // 3. Paced playback after a mid-trajectory serial stall must NOT burst fallen-behind
+        //    waypoints back-to-back faster than eff_dt (no catch-up velocity surge).
+        let mut bus3 = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        bus3.one_shot_stall = Some(Duration::from_millis(120));
+        let mut servos3 = Servos::new(bus3, cfg).unwrap();
+        let stop_flag3 = Arc::new(AtomicBool::new(false));
+        let traj3 = trajectory::parse_trajectory(
+            r#"{
+              "format": "rebot-joint-trajectory",
+              "ids": [1, 2, 3, 4, 5, 6],
+              "control_hz": 25,
+              "waypoints": [
+                {"t": 0.00, "q": [0.00, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                {"t": 0.04, "q": [0.04, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                {"t": 0.08, "q": [0.08, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                {"t": 0.12, "q": [0.12, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                {"t": 0.16, "q": [0.16, 0.0, 0.0, 0.0, 0.0, 0.0]}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let out = play_trajectory_on_servos_inner(
+            &mut servos3,
+            &traj3,
+            &hw,
+            &stop_flag3,
+            1.0,
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(out.executed && !out.stopped && out.torque_released);
+        let write_times = &servos3.bus().goal_write_times;
+        assert_eq!(write_times.len(), 5);
+        for i in 1..write_times.len() {
+            let gap = write_times[i].saturating_duration_since(write_times[i - 1]);
+            assert!(
+                gap >= Duration::from_millis(32),
+                "waypoint {i} compressed to {gap:?} (< 32ms for eff_dt=40ms) after serial stall"
+            );
+        }
     }
 }

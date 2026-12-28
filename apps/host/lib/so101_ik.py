@@ -418,6 +418,7 @@ _SO101_DESCENT_TOL_M = 5e-4
 # that drives the gripper tip below this physical floor.
 _SO101_HOME_MIN_TIP_Z_M = -0.016
 _SO101_MAX_BODY_BELOW_DRAG_M = 0.025
+_SO101_MAX_TIP_BELOW_DRAG_M = 0.040
 
 
 def _validate_home_q6(q_target: Iterable[float], label: str = "home pose") -> np.ndarray:
@@ -470,10 +471,12 @@ def check_so101_waypoints_safe(
     """
     if not waypoints:
         return
-    prev_body_z: float | None = None
+    prev_body_zs: list[float] | None = None
     prev_tip_z: float | None = None
     prev_body_xy: list[tuple[float, float]] | None = None
+    prev_tip_xy: tuple[float, float] | None = None
     body_below_xy_drag = 0.0
+    tip_below_xy_drag = 0.0
     for idx, wp in enumerate(waypoints):
         q5 = np.asarray(wp["q"][:5], dtype=float)
         if q5.shape != (5,) or not np.all(np.isfinite(q5)):
@@ -487,17 +490,25 @@ def check_so101_waypoints_safe(
                     f"SO-101 {context} waypoint {idx} self-collision between links {i} and {j} "
                     f"(clearance {clr * 1000.0:.1f} mm)"
                 )
-        body_z = min(float(pts[k][2]) - _SO101_BODY_RADIUS_M for k in range(2, 6))
+        cur_body_zs = [float(pts[k][2]) - _SO101_BODY_RADIUS_M for k in range(2, 6)]
+        body_z = min(cur_body_zs)
         tip_z = float(pts[6][2])
         cur_body_xy = [(float(pts[k][0]), float(pts[k][1])) for k in range(2, 6)]
-        if not (math.isfinite(body_z) and math.isfinite(tip_z)):
+        cur_tip_xy = (float(pts[6][0]), float(pts[6][1]))
+        if not (
+            all(math.isfinite(z) for z in cur_body_zs)
+            and math.isfinite(tip_z)
+            and math.isfinite(cur_tip_xy[0])
+            and math.isfinite(cur_tip_xy[1])
+        ):
             raise ValueError(f"SO-101 {context} waypoint {idx} produced non-finite link heights")
-        if prev_body_z is not None and body_z < 0.0:
-            if body_z < prev_body_z - _SO101_DESCENT_TOL_M:
-                raise ValueError(
-                    f"SO-101 {context} waypoint {idx} dips arm body below worktop ({body_z * 1000.0:.1f} mm)"
-                )
-            if prev_body_xy is not None:
+        if prev_body_zs is not None:
+            for k, (cz, pz) in enumerate(zip(cur_body_zs, prev_body_zs)):
+                if cz < 0.0 and cz < pz - _SO101_DESCENT_TOL_M:
+                    raise ValueError(
+                        f"SO-101 {context} waypoint {idx} dips arm link {k + 2} below worktop ({cz * 1000.0:.1f} mm)"
+                    )
+            if body_z < 0.0 and prev_body_xy is not None:
                 step_xy = max(
                     math.hypot(cur_body_xy[k][0] - prev_body_xy[k][0], cur_body_xy[k][1] - prev_body_xy[k][1])
                     for k in range(len(cur_body_xy))
@@ -508,17 +519,28 @@ def check_so101_waypoints_safe(
                         f"SO-101 {context} waypoint {idx} drags arm body horizontally below worktop "
                         f"({body_below_xy_drag * 1000.0:.1f} mm > {_SO101_MAX_BODY_BELOW_DRAG_M * 1000.0:.1f} mm)"
                     )
-        if prev_tip_z is not None and tip_z < tip_floor_z and tip_z < prev_tip_z - _SO101_DESCENT_TOL_M:
-            raise ValueError(
-                f"SO-101 {context} waypoint {idx} descends tip below worktop/min_z floor "
-                f"({tip_z * 1000.0:.1f} mm < {tip_floor_z * 1000.0:.1f} mm)"
-            )
-        prev_body_z = body_z
+        if prev_tip_z is not None and tip_z < tip_floor_z:
+            if tip_z < prev_tip_z - _SO101_DESCENT_TOL_M:
+                raise ValueError(
+                    f"SO-101 {context} waypoint {idx} descends tip below worktop/min_z floor "
+                    f"({tip_z * 1000.0:.1f} mm < {tip_floor_z * 1000.0:.1f} mm)"
+                )
+            if prev_tip_xy is not None:
+                tip_below_xy_drag += math.hypot(
+                    cur_tip_xy[0] - prev_tip_xy[0], cur_tip_xy[1] - prev_tip_xy[1]
+                )
+                if tip_below_xy_drag > _SO101_MAX_TIP_BELOW_DRAG_M:
+                    raise ValueError(
+                        f"SO-101 {context} waypoint {idx} drags tip horizontally below worktop/min_z floor "
+                        f"({tip_below_xy_drag * 1000.0:.1f} mm > {_SO101_MAX_TIP_BELOW_DRAG_M * 1000.0:.1f} mm)"
+                    )
+        prev_body_zs = cur_body_zs
         prev_tip_z = tip_z
         prev_body_xy = cur_body_xy
-    if prev_body_z is not None and prev_body_z < -_SO101_DESCENT_TOL_M:
+        prev_tip_xy = cur_tip_xy
+    if prev_body_zs is not None and min(prev_body_zs) < -_SO101_DESCENT_TOL_M:
         raise ValueError(
-            f"SO-101 {context} ends with arm body below worktop ({prev_body_z * 1000.0:.1f} mm)"
+            f"SO-101 {context} ends with arm body below worktop ({min(prev_body_zs) * 1000.0:.1f} mm)"
         )
     if require_exit_floor and prev_tip_z is not None and prev_tip_z < tip_floor_z - _SO101_DESCENT_TOL_M:
         raise ValueError(
@@ -1064,13 +1086,23 @@ def insert_dwell_at_grasp(traj: dict, dwell_s: float) -> dict:
 def retime_trajectory(traj: dict, target_duration_s: float) -> dict:
     """Uniformly stretch a slower/faster trajectory's timestamps to `target_duration_s`
     (never speeds up a trajectory above its planned joint velocity)."""
+    if (
+        isinstance(target_duration_s, bool)
+        or not isinstance(target_duration_s, (int, float))
+        or not math.isfinite(float(target_duration_s))
+        or float(target_duration_s) <= 0.0
+    ):
+        raise ValueError(f"target_duration_s must be finite and > 0, got {target_duration_s!r}")
+    target_dur = float(target_duration_s)
     wps = traj.get("waypoints") or []
     if len(wps) < 2:
         return traj
     cur_dur = float(wps[-1]["t"])
-    if cur_dur <= 1e-6 or target_duration_s <= cur_dur + 1e-6:
+    if not math.isfinite(cur_dur):
+        raise ValueError(f"trajectory duration must be finite, got {cur_dur!r}")
+    if cur_dur <= 1e-6 or target_dur <= cur_dur + 1e-6:
         return traj
-    scale = target_duration_s / cur_dur
+    scale = target_dur / cur_dur
     out = dict(traj)
     new_wps = []
     for wp in wps:
@@ -1080,7 +1112,37 @@ def retime_trajectory(traj: dict, target_duration_s: float) -> dict:
             nw["v"] = [round(float(x) / scale, 6) for x in nw["v"]]
         new_wps.append(nw)
     out["waypoints"] = new_wps
-    out["duration_s"] = round(target_duration_s, 4)
+    out["duration_s"] = round(target_dur, 4)
+    if isinstance(out.get("grasp_checks"), list):
+        new_gc = []
+        for gc in out["grasp_checks"]:
+            ng = dict(gc)
+            for k in ("t_start", "t_end", "close_end_t"):
+                if ng.get(k) is not None:
+                    ng[k] = round(float(ng[k]) * scale, 6)
+            new_gc.append(ng)
+        out["grasp_checks"] = new_gc
+    if isinstance(out.get("hold_windows"), list):
+        new_hw = []
+        for hw in out["hold_windows"]:
+            nh = dict(hw)
+            for k in ("t_start", "t_end"):
+                if nh.get(k) is not None:
+                    nh[k] = round(float(nh[k]) * scale, 6)
+            new_hw.append(nh)
+        out["hold_windows"] = new_hw
+    if isinstance(out.get("capture"), dict):
+        new_cap = dict(out["capture"])
+        if isinstance(new_cap.get("targets"), list):
+            new_tgts = []
+            for t in new_cap["targets"]:
+                nt = dict(t)
+                for k in ("hold_t_start", "hold_t_end"):
+                    if nt.get(k) is not None:
+                        nt[k] = round(float(nt[k]) * scale, 6)
+                new_tgts.append(nt)
+            new_cap["targets"] = new_tgts
+        out["capture"] = new_cap
     return out
 
 

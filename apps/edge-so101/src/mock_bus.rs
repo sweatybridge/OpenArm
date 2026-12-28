@@ -92,8 +92,14 @@ pub struct MockServoBus {
     pub fail_release: bool,
     /// Optional fault injection: set `status` alarm bits on `motor_id` once `write_count >= after_writes`.
     pub mid_playback_alarm: Option<(usize, u8, i64)>,
+    /// Optional fault injection: set `status` alarm bits on `motor_id` immediately upon `set_torque(true)`.
+    pub alarm_after_enable: Option<(u8, i64)>,
     /// Optional artificial delay during `read` calls (for concurrency / E-Stop race tests).
     pub read_delay: Option<std::time::Duration>,
+    /// Optional one-shot artificial delay on the next `read_state_block` once `write_count >= 1`.
+    pub one_shot_stall: Option<std::time::Duration>,
+    /// Timestamps of 5-DOF arm `goal_position` writes (for pacing verification).
+    pub goal_write_times: Vec<std::time::Instant>,
 }
 
 impl MockServoBus {
@@ -128,7 +134,10 @@ impl MockServoBus {
             fail_enable_at: None,
             fail_release: false,
             mid_playback_alarm: None,
+            alarm_after_enable: None,
             read_delay: None,
+            one_shot_stall: None,
+            goal_write_times: Vec::new(),
         }
     }
 
@@ -183,6 +192,14 @@ impl MockServoBus {
             .collect()
     }
 
+    #[cfg(test)]
+    pub fn force_torque_enabled(&mut self, on: bool) {
+        let v = if on { 1 } else { 0 };
+        for m in self.motors.values_mut() {
+            m.torque_enable = v;
+        }
+    }
+
     fn motor(&self, id: u8) -> anyhow::Result<&MockMotor> {
         self.motors
             .get(&id)
@@ -198,6 +215,11 @@ impl MockServoBus {
 
 impl ServoBus for MockServoBus {
     fn read_state_block(&mut self, ids: &[u8]) -> anyhow::Result<Vec<StateBlock>> {
+        if self.write_count >= 1
+            && let Some(delay) = self.one_shot_stall.take()
+        {
+            std::thread::sleep(delay);
+        }
         let mut out = Vec::with_capacity(ids.len());
         for &id in ids {
             let m = self.motor(id)?;
@@ -254,6 +276,9 @@ impl ServoBus for MockServoBus {
                 ids.len(),
                 values.len()
             );
+        }
+        if register == "goal_position" && ids.len() == 5 {
+            self.goal_write_times.push(std::time::Instant::now());
         }
         let alpha = self.tracking_alpha.clamp(0.05, 1.0);
         for (&id, &val) in ids.iter().zip(values) {
@@ -318,6 +343,12 @@ impl ServoBus for MockServoBus {
             if !enabled {
                 m.present_load = 0;
             }
+        }
+        if enabled
+            && let Some((motor_id, status_bits)) = self.alarm_after_enable
+            && let Some(m) = self.motors.get_mut(&motor_id)
+        {
+            m.status = status_bits;
         }
         Ok(())
     }

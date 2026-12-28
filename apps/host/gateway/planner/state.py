@@ -443,6 +443,7 @@ def check_stop_epoch(expected_epoch: int | None, context: str = "execution") -> 
         raise GatewayError(
             "aborted %s: emergency /stop was triggered before launch" % context,
             409,
+            extra={"stopped": True},
         )
 
 

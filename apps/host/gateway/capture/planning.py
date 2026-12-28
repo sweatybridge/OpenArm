@@ -680,10 +680,9 @@ async def handle_sequence_group(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="'frame' must be 'world' or 'arm'")
 
     raw_clearance = body.get("min_clearance_m", 0.015)
-    try:
-        min_clearance_m = float(raw_clearance)
-    except (TypeError, ValueError) as exc:
-        raise web.HTTPBadRequest(text="'min_clearance_m' must be a number") from exc
+    if isinstance(raw_clearance, bool) or not isinstance(raw_clearance, (int, float)):
+        raise web.HTTPBadRequest(text="'min_clearance_m' must be a non-negative finite number")
+    min_clearance_m = float(raw_clearance)
     if not math.isfinite(min_clearance_m) or min_clearance_m < 0.0:
         raise web.HTTPBadRequest(text="'min_clearance_m' must be non-negative and finite")
 
@@ -1014,9 +1013,12 @@ async def handle_plan(request: web.Request) -> web.Response:
     is_vertical = _is_vertical_request(app, body)
     default_hover = app["vertical_hover_m"] if is_vertical else app["hover_m"]
     min_z = app["vertical_min_z"] if is_vertical else app["min_z"]
-    tap_height = float(body.get("hover_m", default_hover))
-    if tap_height < 0:
-        raise web.HTTPBadRequest(text="hover_m must be >= 0")
+    raw_hover = body.get("hover_m", default_hover)
+    if isinstance(raw_hover, bool) or not isinstance(raw_hover, (int, float)):
+        raise web.HTTPBadRequest(text="'hover_m' must be a non-negative finite number")
+    tap_height = float(raw_hover)
+    if not math.isfinite(tap_height) or tap_height < 0.0:
+        raise web.HTTPBadRequest(text="'hover_m' must be a non-negative finite number")
     tap = target.get("tap") or {}
     try:
         tip, _distance, _grazing = extrinsics.ray_plane(
@@ -1250,7 +1252,10 @@ async def handle_execute(request: web.Request) -> web.Response:
              "error": "aborted execution: emergency /stop was triggered before launch"},
             status=409,
         )
-    status, payload = await _hook("planner_call", planner_call)(app, "/execute", body, timeout=360, sid=sid)
+    forward_body = dict(body)
+    if is_shadow:
+        forward_body["shadow"] = True
+    status, payload = await _hook("planner_call", planner_call)(app, "/execute", forward_body, timeout=360, sid=sid)
     if prep is not None and status == 200 and payload.get("ok") and payload.get("executed"):
         gv = await asyncio.to_thread(_verify_execute_effect, app, prep)
         effect = oracle_vision.summarize_effect(gv)
@@ -1376,11 +1381,15 @@ async def handle_home(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
     dry_run = parse_strict_bool(body, "dry_run", default=False)
     plan_only = parse_strict_bool(body, "plan_only", default=False)
-    parse_strict_bool(body, "shadow", default=False)
+    req_shadow = parse_strict_bool(body, "shadow", default=False)
+    is_shadow = req_shadow or (os.environ.get("REBOT_SHADOW", "0") == "1")
     if not (dry_run or plan_only) and not app["execute"]:
         raise web.HTTPForbidden(text="execution is disabled on this host (REBOT_EXECUTE=1 to allow it)")
     sid = request.headers.get("X-Rebot-Session", "")
-    status, payload = await _hook("planner_call", planner_call)(app, "/home", body, timeout=120, sid=sid)
+    forward_body = dict(body)
+    if is_shadow:
+        forward_body["shadow"] = True
+    status, payload = await _hook("planner_call", planner_call)(app, "/home", forward_body, timeout=120, sid=sid)
     return web.json_response(payload, status=status)
 
 

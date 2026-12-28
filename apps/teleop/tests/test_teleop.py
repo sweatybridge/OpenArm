@@ -1973,6 +1973,133 @@ const { startLeaderControl, WebSerialFeetechBus } = require('./apps/teleop/web/t
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         self.assertIn("OK", proc.stdout)
 
+    def test_r3_p1_stop_502_serialization_shutdown_and_ui_failure_visibility(self):
+        import asyncio
+        import threading
+        import time
+        import teleop_server
+        import teleop_video
+        from aiohttp.test_utils import TestClient, TestServer
+
+        arms = {
+            "so101": multi_arm.ArmSpec(
+                arm_id="so101", kind="so101", edge_url="http://127.0.0.1:18082",
+                edge_token="tok", base_pose=(0.0, 0.0, 0.0, 0.0),
+            ),
+        }
+
+        # 1. POST /teleop/stop returns HTTP 502 + ok:false when edge stop fails (normal & emergency),
+        #    and _on_shutdown fans out emergency=True even when no session is tracked.
+        stop_calls: list[str] = []
+
+        def fake_edge_fail_stop(spec, method, path, body=None, timeout=5.0):
+            if path == "/teleop/start":
+                return 200, {"ok": True, "initial_q": [0.0] * 6}
+            if path == "/teleop/stop":
+                stop_calls.append(spec.arm_id)
+                return 500, {"ok": False, "error": "motor disable failed"}
+            return 200, {"ok": True}
+
+        async def _run_http():
+            mgr = teleop.TeleopManager(
+                lambda: arms,
+                lambda: True,
+                edge_request_fn=fake_edge_fail_stop,
+            )
+            app = teleop_server.create_app(
+                token="sec",
+                execute=True,
+                arms=arms,
+                manager=mgr,
+                default_video_source=teleop_video.VideoSourceSpec(mode="none"),
+            )
+            async with TestClient(TestServer(app)) as client:
+                headers = {"X-Rebot-Token": "sec"}
+                r_start = await client.post("/teleop/start", headers=headers, json={"arm": "so101"})
+                self.assertEqual(r_start.status, 200)
+                sid = (await r_start.json())["session_id"]
+
+                # Normal stop fails on edge -> 502 + ok=False
+                r_stop = await client.post("/teleop/stop", headers=headers, json={"session_id": sid})
+                self.assertEqual(r_stop.status, 502)
+                b_stop = await r_stop.json()
+                self.assertFalse(b_stop["ok"])
+                self.assertFalse(b_stop["edge_ok"])
+
+                # Emergency stop fails on edge -> 502 + ok=False
+                r_estop = await client.post("/teleop/stop", headers=headers, json={"emergency": True})
+                self.assertEqual(r_estop.status, 502)
+                b_estop = await r_estop.json()
+                self.assertFalse(b_estop["ok"])
+                self.assertFalse(b_estop["edge_ok"])
+
+                # _on_shutdown must call emergency=True even with no active session
+                before = len(stop_calls)
+                await teleop_server._on_shutdown(app)
+                self.assertGreater(len(stop_calls), before)
+
+        asyncio.run(_run_http())
+
+        # 2. TeleopManager.start() must serialize behind _frame_lock so an in-flight setpoint
+        #    from a stopped session completes BEFORE the new /teleop/start reaches the edge.
+        order: list[str] = []
+        setpoint_entered = threading.Event()
+        release_setpoint = threading.Event()
+
+        def fake_edge_ordered(spec, method, path, body=None, timeout=5.0):
+            if path == "/teleop/start":
+                order.append("start")
+                return 200, {"ok": True, "initial_q": [0.0] * 6}
+            if path == "/teleop/setpoint":
+                order.append("setpoint_enter")
+                setpoint_entered.set()
+                release_setpoint.wait(timeout=3.0)
+                order.append("setpoint_exit")
+                return 200, {"ok": True}
+            if path == "/teleop/stop":
+                order.append("stop")
+                return 200, {"ok": True, "stopping": True}
+            return 200, {"ok": True}
+
+        mgr2 = teleop.TeleopManager(
+            lambda: arms,
+            lambda: True,
+            edge_request_fn=fake_edge_ordered,
+        )
+        s1 = mgr2.start({"arm": "so101"})
+        t_frame = threading.Thread(
+            target=lambda: mgr2.frame({
+                "session_id": s1["session_id"],
+                "seq": 1,
+                "clutch": True,
+                "q": [0.0] * 6,
+            })
+        )
+        t_frame.start()
+        self.assertTrue(setpoint_entered.wait(timeout=2.0))
+
+        # Stop session 1 while setpoint is still in flight; then start session 2.
+        mgr2.stop(s1["session_id"])
+        t_start2 = threading.Thread(target=lambda: mgr2.start({"arm": "so101"}))
+        t_start2.start()
+        time.sleep(0.05)
+        # Session 2 MUST NOT have sent /teleop/start while session 1's setpoint is still in flight.
+        self.assertEqual(order.count("start"), 1)
+        release_setpoint.set()
+        t_frame.join(timeout=2.0)
+        t_start2.join(timeout=2.0)
+        self.assertEqual(order.count("start"), 2)
+        self.assertLess(order.index("setpoint_exit"), len(order) - 1)
+        mgr2.stop(emergency=True)
+
+        # 3. Verify teleop.js gates UDP stop on emergency=true and index.html surfaces non-emergency failures.
+        repo_root = Path(__file__).resolve().parents[3]
+        js_src = (repo_root / "apps" / "teleop" / "web" / "teleop.js").read_text(encoding="utf-8")
+        self.assertIn('if (emergency && channel.readyState === "open")', js_src)
+        idx_src = (repo_root / "apps" / "teleop" / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('setStatus("Disconnecting leader...", "warn")', idx_src)
+        self.assertIn('if (!hasEstopFailedBanner()) setStatus("idle");', idx_src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import time
 
 from aiohttp import web
@@ -203,6 +204,8 @@ async def handle_calibrate(request: web.Request) -> web.Response:
     sweep.
     """
     app = request.app
+    if os.environ.get("REBOT_SHADOW", "0") == "1":
+        raise web.HTTPForbidden(text="the calibration sweep moves the arm and is disabled in REBOT_SHADOW=1 mode")
     if not app["execute"]:
         raise web.HTTPForbidden(text="the calibration sweep moves the arm: start the capture "
                                     "server with REBOT_EXECUTE=1 and the edge with "
@@ -588,6 +591,8 @@ async def handle_identify_run(request: web.Request) -> web.Response:
                     if mode in ("coverage", "cartesian")
                     else "refits the camera rig from the base tag"))
     if mode in ("coverage", "cartesian"):
+        if os.environ.get("REBOT_SHADOW", "0") == "1":
+            raise web.HTTPForbidden(text="coverage moves the arm and is disabled in REBOT_SHADOW=1 mode")
         if not app["execute"]:
             raise web.HTTPForbidden(text="coverage moves the arm: start the capture server with "
                                          "REBOT_EXECUTE=1 and the edge with --allow-execute")

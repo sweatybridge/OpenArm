@@ -74,6 +74,12 @@ BEGIN
   RETURN execution_get(p_exec_id) || jsonb_build_object('windows', windows);
 END $$ LANGUAGE plpgsql;
 
+-- Track play lock deadline separately from post-play recording deadline so
+-- execution_claim_play never reaps a live moving arm while honoring play_timeout_s.
+ALTER TABLE evidence.execution
+  ADD COLUMN IF NOT EXISTS play_timeout_s integer NOT NULL DEFAULT 900,
+  ADD COLUMN IF NOT EXISTS play_deadline  timestamptz;
+
 -- Single-writer per-arm exclusion: at most one execution row per arm_id may be
 -- in status = 'playing' at any time across all workflow workers.
 CREATE UNIQUE INDEX IF NOT EXISTS evidence_execution_one_playing_per_arm
@@ -81,10 +87,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS evidence_execution_one_playing_per_arm
   WHERE status = 'playing';
 
 -- AT-MOST-ONCE motion guard: claim pending -> playing before moving the arm.
--- Reaps any stale playing row on the same arm whose record_deadline has expired
--- (preventing permanent arm wedges after worker crashes/OOM), stamps
--- play_started_at and pushes record_deadline out by record_timeout_s, and
--- refuses to claim if another live execution for the same arm_id is playing.
+-- Reaps any stale playing row on the same arm whose play_deadline has expired
+-- (preventing permanent arm wedges after worker crashes/OOM without reaping live
+-- moving arms), stamps play_started_at and advances play_deadline/record_deadline,
+-- and refuses to claim if another live execution for the same arm_id is playing.
 CREATE OR REPLACE FUNCTION execution_claim_play(p_exec_id text) RETURNS boolean AS $$
 DECLARE
   target_arm text;
@@ -94,20 +100,32 @@ BEGIN
   IF target_arm IS NOT NULL THEN
     UPDATE evidence.execution
        SET status = 'dead',
-           error = COALESCE(NULLIF(error, ''), 'reaped stale playing lock past record_deadline'),
+           error = COALESCE(NULLIF(error, ''), 'reaped stale playing lock past play_deadline'),
            updated_at = now()
      WHERE arm_id = target_arm
        AND status = 'playing'
        AND exec_id <> p_exec_id
-       AND record_deadline IS NOT NULL
-       AND record_deadline < now();
+       AND COALESCE(
+             play_deadline,
+             play_started_at + make_interval(secs => greatest(30, COALESCE(play_timeout_s, 900))),
+             record_deadline
+           ) IS NOT NULL
+       AND COALESCE(
+             play_deadline,
+             play_started_at + make_interval(secs => greatest(30, COALESCE(play_timeout_s, 900))),
+             record_deadline
+           ) < now();
   END IF;
 
   UPDATE evidence.execution e
      SET status = 'playing',
          attempts = attempts + 1,
-         play_started_at = COALESCE(play_started_at, now()),
-         record_deadline = COALESCE(record_deadline, now() + make_interval(secs => greatest(1, record_timeout_s))),
+         play_started_at = now(),
+         play_deadline = now() + make_interval(secs => greatest(30, COALESCE(e.play_timeout_s, 900))),
+         record_deadline = GREATEST(
+           COALESCE(e.record_deadline, now()),
+           now() + make_interval(secs => greatest(1, COALESCE(e.record_timeout_s, 120)))
+         ),
          updated_at = now()
    WHERE e.exec_id = p_exec_id
      AND e.status = 'pending'
@@ -1228,13 +1246,14 @@ BEGIN
 
   iid := df.start(df.seq(prep, df.seq(play, df.seq(wait, finish))), p_label);
   INSERT INTO evidence.execution(exec_id, plan_id, arm_id, episode_id,
-                                 workflow_instance, record_timeout_s, record_deadline)
-  VALUES (p_exec_id, p_plan_id, p_arm_id, p_episode_id, iid, tout,
+                                 workflow_instance, record_timeout_s, play_timeout_s, record_deadline)
+  VALUES (p_exec_id, p_plan_id, p_arm_id, p_episode_id, iid, tout, play_tout,
           now() + make_interval(secs => play_tout + tout))
   ON CONFLICT (exec_id) DO UPDATE SET
     workflow_instance = EXCLUDED.workflow_instance,
     record_timeout_s  = EXCLUDED.record_timeout_s,
-    record_deadline   = COALESCE(evidence.execution.record_deadline, EXCLUDED.record_deadline),
+    play_timeout_s    = GREATEST(evidence.execution.play_timeout_s, EXCLUDED.play_timeout_s),
+    record_deadline   = GREATEST(COALESCE(evidence.execution.record_deadline, EXCLUDED.record_deadline), EXCLUDED.record_deadline),
     updated_at        = now();
   RETURN iid;
 END $$ LANGUAGE plpgsql;

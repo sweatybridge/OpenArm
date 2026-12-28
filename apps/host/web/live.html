@@ -6602,10 +6602,17 @@ function previewSteps(steps) {
 }
 
 async function replaySkill(skill, execute) {
+  let ac = null;
+  if (execute) {
+    if (LIB.runningAbort) LIB.runningAbort.abort();
+    ac = new AbortController();
+    LIB.runningAbort = ac;
+  }
   setLibRunStatus((execute ? "Running " : "Planning ") + skill.name + "…", "", Boolean(execute));
   try {
     const resp = await api("/library/skills/" + encodeURIComponent(skill.skill_id) + "/replay", {
       method: "POST",
+      ...(ac ? { signal: ac.signal } : {}),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ execute: Boolean(execute) }),
     });
@@ -6624,6 +6631,8 @@ async function replaySkill(skill, execute) {
   } catch (err) {
     setLibRunStatus(skill.name + " failed: " + err.message, "bad", false);
     throw err;
+  } finally {
+    if (ac && LIB.runningAbort === ac) LIB.runningAbort = null;
   }
 }
 
