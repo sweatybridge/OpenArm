@@ -655,6 +655,7 @@ pub fn plan_so101_home_json(start_q: &[f64], options: &Value) -> Value {
     if waypoints.len() < 2 {
         append_segment(&mut waypoints, q_end, q_end, 0.2, hz);
     }
+    let (t_start, _) = forward_mat(&[q_start[0], q_start[1], q_start[2], q_start[3], q_start[4]]);
     let (t_end, _) = forward_mat(&[q_end[0], q_end[1], q_end[2], q_end[3], q_end[4]]);
     let home_tip_floor = (t_end[(2, 3)].min(0.01) - 0.003).max(SO101_HOME_MIN_TIP_Z_M);
     check_so101_waypoints_safe(&waypoints, home_tip_floor, true, "return-home");
