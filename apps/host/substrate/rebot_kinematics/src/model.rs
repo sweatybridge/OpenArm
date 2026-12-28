@@ -461,6 +461,9 @@ impl ArmModel {
             }
             if cur.cap_min_z < cfg.clearance || cur_mesh_low {
                 below_xy_drag += step_below_xy;
+                if below_xy_drag > MAX_BELOW_CLEARANCE_DRAG_M {
+                    return false;
+                }
                 let flat_cap = cur.cap_min_z < cfg.clearance
                     && cur.cap_min_z <= prev.cap_min_z + noise;
                 let flat_mesh = matches!((prev.mesh_z, cur.mesh_z), (Some(pm), Some(cm)) if cm < 0.0 && cm <= pm + noise);

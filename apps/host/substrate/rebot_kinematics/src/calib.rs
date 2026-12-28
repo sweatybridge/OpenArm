@@ -999,6 +999,12 @@ fn rebot_calibrate_fit(
             cam_dist, max_camera_m
         );
     }
+    if !cam_pos[2].is_finite() || cam_pos[2] < 0.0 {
+        panic!(
+            "the fit put the camera {:.3} m below the base plane: refusing an underground camera pose",
+            cam_pos[2]
+        );
+    }
     let tip_dist = tip_v.norm();
     if !tip_dist.is_finite() || tip_dist > max_tip_m {
         panic!(

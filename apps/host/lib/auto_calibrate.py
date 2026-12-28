@@ -1217,12 +1217,16 @@ def verify_marker(evidence, camera_at=None):
     if camera_at is not None:
         cam_vec = np.asarray(camera_at, dtype=float).reshape(3)
         cam_z = float(cam_vec[2])
-        if not np.all(np.isfinite(cam_vec)):
+        cam_dist = float(np.linalg.norm(cam_vec))
+        if not np.all(np.isfinite(cam_vec)) or not math.isfinite(cam_dist):
             reasons.append("the tag solve produced a non-finite camera position")
         elif cam_z < MARKER_MIN_CAMERA_Z_M:
             reasons.append("the tag solve put the camera %.3f m BELOW the base plane: that is the "
                            "planar PnP's mirror branch, which reprojects the tag identically to the "
                            "real one. Re-shoot with the tag larger or more face-on" % cam_z)
+        elif cam_dist > ex.MAX_CAMERA_M:
+            reasons.append("the tag solve put the camera %.2f m from the base (limit %.1f m): "
+                           "refusing a runaway PnP pose" % (cam_dist, ex.MAX_CAMERA_M))
     if not math.isfinite(grazing) or grazing > MARKER_MAX_GRAZING_DEG:
         reasons.append("the tag is seen at %s deg (limit %.0f): it is nearly edge-on"
                        % ("non-finite" if not math.isfinite(grazing) else "%.0f" % grazing, MARKER_MAX_GRAZING_DEG))

@@ -985,7 +985,8 @@ def _current_rig_fingerprint(app) -> str | None:
     return str(fp) if fp else None
 
 
-def _remember_plan(app, plan_id: str, targets, options, *, arm_id: str | None = None) -> None:
+def _remember_plan(app, plan_id: str, targets, options, *, arm_id: str | None = None,
+                   rig_mismatch: bool = False) -> None:
     cache = app.get("recent_plans")
     if cache is None:
         return
@@ -994,13 +995,15 @@ def _remember_plan(app, plan_id: str, targets, options, *, arm_id: str | None = 
         "options": json.loads(json.dumps(options)),
         "rig_fingerprint": _current_rig_fingerprint(app),
         "arm_id": str(arm_id or app.get("arm_id", "b601")),
+        "rig_mismatch": bool(rig_mismatch),
     }
     while len(cache) > 64:
         cache.pop(next(iter(cache)))
 
 
 def _remember_plan_group(app, group_id: str, sync_mode: str, frame: str,
-                         prepared_by_arm: dict, payload: dict) -> None:
+                         prepared_by_arm: dict, payload: dict, *,
+                         rig_mismatch: bool = False) -> None:
     cache = app.get("recent_plan_groups")
     if cache is None:
         return
@@ -1011,14 +1014,30 @@ def _remember_plan_group(app, group_id: str, sync_mode: str, frame: str,
             "options": json.loads(json.dumps(prep["plan_options"])),
             "gripper": prep["plan_req"].get("gripper", "alternate"),
         }
+    plans_map = dict(payload.get("plans") or {})
     cache[group_id] = {
         "group_id": group_id,
         "sync": sync_mode,
         "frame": frame,
         "arms": arms_spec,
-        "plans": dict(payload.get("plans") or {}),
+        "plans": plans_map,
         "rig_fingerprint": _current_rig_fingerprint(app),
+        "rig_mismatch": bool(rig_mismatch),
     }
+    if rig_mismatch:
+        plan_cache = app.get("recent_plans")
+        if plan_cache is not None:
+            for aid, pid in plans_map.items():
+                if pid:
+                    prep = prepared_by_arm.get(aid) or {}
+                    _remember_plan(
+                        app,
+                        str(pid),
+                        prep.get("planner_targets") or [],
+                        prep.get("plan_options") or {},
+                        arm_id=str(aid),
+                        rig_mismatch=True,
+                    )
     while len(cache) > 64:
         cache.pop(next(iter(cache)))
 

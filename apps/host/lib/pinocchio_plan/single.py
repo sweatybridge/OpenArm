@@ -31,6 +31,7 @@ from .common import (
     _inner_horizontal_pitch_warning,
     _pack_arm_q,
     blend_rotation,
+    clamp_start_pose_strict,
     close_angle,
     compensate_waypoints,
     nominal_pitch_deg,
@@ -44,6 +45,7 @@ from .common import (
     target_tip_offset,
     validate_ik_tolerances,
     validate_target_meta,
+    validate_workspace_bounds,
     work_orientation,
 )
 
@@ -73,7 +75,7 @@ def plan(dump, target, options: Options, log: Callable[[str], None] = print):
     dyn_data = model.createData()
     lower = np.asarray([model.lowerPositionLimit[i] for i in idx_q], dtype=float)
     upper = np.asarray([model.upperPositionLimit[i] for i in idx_q], dtype=float)
-    clamped = np.clip(q_start, lower, upper)
+    clamped = clamp_start_pose_strict(q_start, lower, upper)
     if not np.allclose(clamped, q_start):
         log("  start pose  : clamped to the joint limits: %s -> %s"
             % (np.round(q_start, 4), np.round(clamped, 4)))
@@ -95,21 +97,21 @@ def plan(dump, target, options: Options, log: Callable[[str], None] = print):
     flange_point = tip_point + np.array([0.0, 0.0, tip_offset_m])
     radius = float(np.linalg.norm(point[:2]))
     # Honor the operator's min_z floor in both hover and pick modes (never clamp down to 2 mm).
+    floor, max_z, max_reach = validate_workspace_bounds(options)
     judged = tip_point if options.hover else point
-    floor = float(options.min_z)
     if judged[2] < floor - 1e-9:
         raise PlanError("target z %.4f is below the minimum %.4f: refusing to plan into "
                         "the table" % (judged[2], floor))
-    if judged[2] > options.max_z:
-        raise PlanError("target z %.3f is above --max-z %.3f" % (judged[2], options.max_z))
+    if judged[2] > max_z:
+        raise PlanError("target z %.3f is above --max-z %.3f" % (judged[2], max_z))
     if not options.hover:
         lift_z = float(point[2]) + float(options.lift)
-        if not math.isfinite(lift_z) or lift_z < floor - 1e-9 or lift_z > float(options.max_z) + 1e-9:
+        if not math.isfinite(lift_z) or lift_z < floor - 1e-9 or lift_z > max_z + 1e-9:
             raise PlanError("lift target z %.4f is outside [%.4f, %.4f]"
-                            % (lift_z, floor, float(options.max_z)))
-    if radius > options.max_reach:
+                            % (lift_z, floor, max_z))
+    if radius > max_reach:
         raise PlanError("target is %.3f m from the base axis, above --max-reach %.2f"
-                        % (radius, options.max_reach))
+                        % (radius, max_reach))
 
     R_work = work_orientation(R0, options.tool_axis, options.yaw)
     ik_params = IKParams(max_iter=300, tolerance=1e-6, damping=1e-8, step_size=1.0)

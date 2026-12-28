@@ -139,6 +139,9 @@ fn joint_sequence_impl(
     for index in 1..points.len() {
         let (start, end) = (points[index - 1], points[index]);
         let dur = validate_duration(durations[index - 1], "leg duration");
+        if dur <= 0.0 {
+            panic!("leg duration must be > 0, got {dur}");
+        }
         let count = (dur.max(0.2) * hz).round_ties_even().max(2.0) as usize;
         if wps.len() + count + hold > MAX_WAYPOINTS {
             panic!("joint sequence exceeds {MAX_WAYPOINTS} waypoints");
@@ -232,7 +235,7 @@ fn rebot_joint_sequence(
     let durations: Vec<f64> = match seconds.0.as_array() {
         Some(a) => a.iter().map(|v| json_finite(v, "seconds")).collect(),
         None => {
-            let s = seconds.0.as_f64().unwrap_or(0.2);
+            let s = json_finite(&seconds.0, "seconds");
             vec![s; points.len() - 1]
         }
     };

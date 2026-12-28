@@ -70,12 +70,14 @@ from .state import (
     new_id,
     parse_ik_advice,
     parse_optional_bool,
+    parse_optional_speed,
     parse_shadow_flag,
     pg_mirror,
     read_telemetry,
     remember_plan_partner_spec,
     save_telemetry,
     try_consume_group,
+    try_consume_group_and_plans,
     try_consume_plan,
 )
 
@@ -124,6 +126,7 @@ __all__ = [
     "new_id",
     "parse_ik_advice",
     "parse_optional_bool",
+    "parse_optional_speed",
     "parse_shadow_flag",
     "pg_mirror",
     "plan_group_request",
@@ -138,5 +141,6 @@ __all__ = [
     "stop_playback",
     "summarize_grasp_telemetry",
     "try_consume_group",
+    "try_consume_group_and_plans",
     "try_consume_plan",
 ]

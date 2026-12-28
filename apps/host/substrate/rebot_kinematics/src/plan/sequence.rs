@@ -35,7 +35,20 @@ fn rebot_plan(
     let snap = snap.0;
     let ctx = PlanCtx::new(urdf, cfg.clone());
 
-    let (q_start, gripper_start) = read_posture(&dump, &cfg, true);
+    let (mut q_start, gripper_start) = read_posture(&dump, &cfg, false);
+    for j in 0..6 {
+        let [lo, hi] = cfg.limits[j];
+        let exc = (lo - q_start[j]).max(q_start[j] - hi).max(0.0);
+        if exc > 0.02 {
+            panic!(
+                "start pose motor {} ({:.4} rad) outside joint limits [{lo:.3}, {hi:.3}] by {:.1} mrad (max 20 mrad)",
+                j + 1,
+                q_start[j],
+                exc * 1000.0
+            );
+        }
+        q_start[j] = q_start[j].clamp(lo, hi);
+    }
     let ee_start = ctx.pose(&q_start);
     let p_start = ee_start.translation.vector;
     let mut p0 = p_start;
@@ -56,6 +69,15 @@ fn rebot_plan(
     let min_z = opt_f(&options, "min_z", cfg.default_min_z);
     let max_z = opt_f(&options, "max_z", 0.95);
     let max_reach = opt_f(&options, "max_reach", 0.75);
+    if !min_z.is_finite() || min_z < 0.0 {
+        panic!("min_z must be finite and >= 0, got {min_z}");
+    }
+    if !max_z.is_finite() || max_z < min_z {
+        panic!("max_z must be finite and >= min_z ({min_z}), got {max_z}");
+    }
+    if !max_reach.is_finite() || max_reach <= 0.0 {
+        panic!("max_reach must be finite and > 0, got {max_reach}");
+    }
     let judged = if hover { tip_point } else { point };
     let floor = min_z;
     if judged.z < floor - 1e-9 {
@@ -410,7 +432,20 @@ fn rebot_plan_sequence(
     }
     let ctx = PlanCtx::new(urdf, cfg.clone());
 
-    let (q_start, gripper_start) = read_posture(&dump, &cfg, true);
+    let (mut q_start, gripper_start) = read_posture(&dump, &cfg, false);
+    for j in 0..6 {
+        let [lo, hi] = cfg.limits[j];
+        let exc = (lo - q_start[j]).max(q_start[j] - hi).max(0.0);
+        if exc > 0.02 {
+            panic!(
+                "start pose motor {} ({:.4} rad) outside joint limits [{lo:.3}, {hi:.3}] by {:.1} mrad (max 20 mrad)",
+                j + 1,
+                q_start[j],
+                exc * 1000.0
+            );
+        }
+        q_start[j] = q_start[j].clamp(lo, hi);
+    }
     let ee_start = ctx.pose(&q_start);
     let p_start = ee_start.translation.vector;
     let mut r0 = *ee_start.rotation.to_rotation_matrix().matrix();
@@ -437,6 +472,15 @@ fn rebot_plan_sequence(
     let min_z = opt_f(&options, "min_z", cfg.default_min_z);
     let max_z = opt_f(&options, "max_z", 0.95);
     let max_reach = opt_f(&options, "max_reach", 0.75);
+    if !min_z.is_finite() || min_z < 0.0 {
+        panic!("min_z must be finite and >= 0, got {min_z}");
+    }
+    if !max_z.is_finite() || max_z < min_z {
+        panic!("max_z must be finite and >= min_z ({min_z}), got {max_z}");
+    }
+    if !max_reach.is_finite() || max_reach <= 0.0 {
+        panic!("max_reach must be finite and > 0, got {max_reach}");
+    }
     let kp_spec = opt_s(&options, "kp_spec", KP_DEFAULT).to_string();
     let kp = kp_vector(&kp_spec);
     let sequence_axis = if tool_axis == "current" {

@@ -493,8 +493,43 @@ def posture(dump):
     q = [float(v) for v in dump["q"]]
     if ids[:6] != [1, 2, 3, 4, 5, 6]:
         raise PlanError("expected motor ids 1..6 first, got %s" % (ids,))
-    gripper = q[6] if len(q) >= 7 else MOTOR7_CLOSED
-    return np.array(q[:6], dtype=float), float(gripper)
+    if len(q) < 6:
+        raise PlanError("expected at least 6 joint angles, got %d" % len(q))
+    q_arm = np.array(q[:6], dtype=float)
+    gripper = float(q[6]) if len(q) >= 7 else float(MOTOR7_CLOSED)
+    if not np.all(np.isfinite(q_arm)) or not math.isfinite(gripper):
+        raise PlanError("start pose contains non-finite joint angles")
+    return q_arm, gripper
+
+
+def clamp_start_pose_strict(q_start, lower, upper, *, max_excursion: float = 0.02):
+    """Allow <= 20 mrad park sag outside limits; refuse larger encoder/zeroing faults."""
+    q_arr = np.asarray(q_start, dtype=float).reshape(6)
+    if not np.all(np.isfinite(q_arr)):
+        raise PlanError("start pose contains non-finite joint angles")
+    excursions = np.maximum(lower - q_arr, q_arr - upper)
+    worst = float(np.max(excursions))
+    if worst > max_excursion:
+        j = int(np.argmax(excursions))
+        raise PlanError(
+            "start pose motor %d (%.4f rad) outside joint limits [%.3f, %.3f] by %.1f mrad (max %.0f mrad)"
+            % (j + 1, q_arr[j], float(lower[j]), float(upper[j]), 1000.0 * worst, 1000.0 * max_excursion)
+        )
+    return np.clip(q_arr, lower, upper)
+
+
+def validate_workspace_bounds(options):
+    """Validate finite non-negative min_z <= max_z and positive max_reach."""
+    min_z = float(options.min_z)
+    max_z = float(options.max_z)
+    max_reach = float(options.max_reach)
+    if not math.isfinite(min_z) or min_z < 0.0:
+        raise PlanError("min_z must be finite and >= 0, got %r" % (options.min_z,))
+    if not math.isfinite(max_z) or max_z < min_z:
+        raise PlanError("max_z must be finite and >= min_z (%.4f), got %r" % (min_z, options.max_z))
+    if not math.isfinite(max_reach) or max_reach <= 0.0:
+        raise PlanError("max_reach must be finite and > 0, got %r" % (options.max_reach,))
+    return min_z, max_z, max_reach
 
 
 def validate_target_meta(target):
@@ -503,7 +538,13 @@ def validate_target_meta(target):
     point = target.get("point")
     if not isinstance(point, list) or len(point) != 3:
         raise PlanError("target 'point' must be [x, y, z]")
-    return np.array([float(v) for v in point])
+    try:
+        arr = np.array([float(v) for v in point], dtype=float)
+    except (TypeError, ValueError) as error:
+        raise PlanError("target 'point' must be numeric [x, y, z]") from error
+    if not np.all(np.isfinite(arr)):
+        raise PlanError("target 'point' contains non-finite coordinates")
+    return arr
 
 
 def target_hover(target, default):

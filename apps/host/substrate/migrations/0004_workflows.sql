@@ -32,10 +32,23 @@ CREATE OR REPLACE FUNCTION execution_prepare(
   p_workspace text DEFAULT 'default', p_timeout_s integer DEFAULT 120
 ) RETURNS jsonb AS $$
 DECLARE
+  plan_arm_id text;
   waypoints jsonb;
   windows jsonb;
   tout int := greatest(1, COALESCE(p_timeout_s, 120));
 BEGIN
+  SELECT p.arm_id, convert_from(b.bytes, 'UTF8')::jsonb -> 'waypoints'
+    INTO plan_arm_id, waypoints
+    FROM evidence.plan p JOIN evidence.blob b ON b.sha256 = p.blob_sha
+   WHERE p.plan_id = p_plan_id;
+  IF waypoints IS NULL THEN
+    RAISE EXCEPTION 'execution_prepare: no plan % (or no trajectory blob)', p_plan_id;
+  END IF;
+  IF plan_arm_id IS NOT NULL AND plan_arm_id <> p_arm_id THEN
+    RAISE EXCEPTION 'execution_prepare: arm_id % does not match plan % arm_id %',
+      p_arm_id, p_plan_id, plan_arm_id;
+  END IF;
+
   PERFORM _ensure_workspace_arm(p_workspace, p_arm_id);
   IF p_episode_id IS NOT NULL THEN
     INSERT INTO evidence.episode(episode_id, workspace_id, arm_ids, kind)
@@ -53,13 +66,6 @@ BEGIN
     record_deadline  = COALESCE(evidence.execution.record_deadline, EXCLUDED.record_deadline),
     updated_at       = now();
 
-  SELECT convert_from(b.bytes, 'UTF8')::jsonb -> 'waypoints'
-    INTO waypoints
-    FROM evidence.plan p JOIN evidence.blob b ON b.sha256 = p.blob_sha
-   WHERE p.plan_id = p_plan_id;
-  IF waypoints IS NULL THEN
-    RAISE EXCEPTION 'execution_prepare: no plan % (or no trajectory blob)', p_plan_id;
-  END IF;
   windows := hold_windows(waypoints);
   UPDATE evidence.execution
      SET hold_windows = windows
@@ -75,11 +81,28 @@ CREATE UNIQUE INDEX IF NOT EXISTS evidence_execution_one_playing_per_arm
   WHERE status = 'playing';
 
 -- AT-MOST-ONCE motion guard: claim pending -> playing before moving the arm.
--- Also stamps play_started_at and pushes record_deadline out by record_timeout_s,
--- and refuses to claim if another execution for the same arm_id is already playing.
+-- Reaps any stale playing row on the same arm whose record_deadline has expired
+-- (preventing permanent arm wedges after worker crashes/OOM), stamps
+-- play_started_at and pushes record_deadline out by record_timeout_s, and
+-- refuses to claim if another live execution for the same arm_id is playing.
 CREATE OR REPLACE FUNCTION execution_claim_play(p_exec_id text) RETURNS boolean AS $$
-DECLARE claimed boolean;
+DECLARE
+  target_arm text;
+  claimed boolean;
 BEGIN
+  SELECT arm_id INTO target_arm FROM evidence.execution WHERE exec_id = p_exec_id;
+  IF target_arm IS NOT NULL THEN
+    UPDATE evidence.execution
+       SET status = 'dead',
+           error = COALESCE(NULLIF(error, ''), 'reaped stale playing lock past record_deadline'),
+           updated_at = now()
+     WHERE arm_id = target_arm
+       AND status = 'playing'
+       AND exec_id <> p_exec_id
+       AND record_deadline IS NOT NULL
+       AND record_deadline < now();
+  END IF;
+
   UPDATE evidence.execution e
      SET status = 'playing',
          attempts = attempts + 1,
@@ -1164,6 +1187,7 @@ DECLARE
   body text := jsonb_build_object('exec_id', p_exec_id)::text;
   tout int := greatest(1, COALESCE(p_timeout_s, 120));
   play_tout int := greatest(30, COALESCE(p_play_timeout_s, 900));
+  plan_arm_id text;
   existing evidence.execution%ROWTYPE;
   prep text;
   play text;
@@ -1171,6 +1195,11 @@ DECLARE
   finish text;
   iid text;
 BEGIN
+  SELECT p.arm_id INTO plan_arm_id FROM evidence.plan p WHERE p.plan_id = p_plan_id;
+  IF FOUND AND plan_arm_id IS NOT NULL AND plan_arm_id <> p_arm_id THEN
+    RAISE EXCEPTION 'execute_workflow_start: arm_id % does not match plan % arm_id %',
+      p_arm_id, p_plan_id, plan_arm_id;
+  END IF;
   PERFORM _ensure_workspace_arm(p_workspace, p_arm_id);
   SELECT * INTO existing FROM evidence.execution WHERE exec_id = p_exec_id FOR UPDATE;
   IF FOUND AND existing.workflow_instance IS NOT NULL

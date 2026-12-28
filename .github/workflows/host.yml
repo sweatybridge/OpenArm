@@ -136,6 +136,10 @@ jobs:
         run: python tests/probe_routing_eval.py --offline
       - name: Run multi-arm orchestration unit tests
         run: python -m unittest tests/test_multi_arm_orchestration.py -v
+      - name: Run gateway & UI safety unit tests
+        run: python -m unittest tests/test_gateway_ui_safety.py -v
+      - name: Run kinematics & substrate safety unit tests
+        run: python -m unittest tests/test_kinematics_substrate_safety.py -v
       - name: Run the offline selftest
         run: python tests/selftest.py
 

@@ -354,6 +354,9 @@ pub(super) fn validate_payload(p: &Value, cfg: &Config) -> Value {
                 panic!("joint {} at waypoint {i} outside the MIT range", j + 1);
             }
         }
+        if i == 0 && times[0] < 0.0 {
+            panic!("waypoint 0 time must be >= 0, got {}", times[0]);
+        }
         if i > 0 {
             let step = max_diff(&q, &prev_q);
             if step > cfg.max_joint_step {
@@ -364,8 +367,8 @@ pub(super) fn validate_payload(p: &Value, cfg: &Config) -> Value {
                 );
             }
             max_step = max_step.max(step);
-            if times[i] < times[i - 1] {
-                panic!("waypoint times are not monotonic");
+            if times[i] <= times[i - 1] {
+                panic!("waypoint times must be strictly increasing");
             }
         }
         prev_q = q;

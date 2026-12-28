@@ -182,16 +182,25 @@ def _validate_traj_waypoints(traj: dict, n_dof: int, label: str) -> None:
     wps = traj.get("waypoints")
     if not isinstance(wps, list) or not wps:
         raise ValueError(f"{label} trajectory must contain non-empty waypoints")
+    prev_t: float | None = None
     for idx, wp in enumerate(wps):
         if not isinstance(wp, dict):
             raise ValueError(f"{label} waypoint {idx} must be a dict")
-        t_val = float(wp["t"])
-        if not math.isfinite(t_val):
-            raise ValueError(f"{label} waypoint {idx} has non-finite timestamp")
+        raw_t = wp.get("t")
+        if isinstance(raw_t, bool) or not isinstance(raw_t, (int, float)):
+            raise ValueError(f"{label} waypoint {idx} has non-numeric timestamp")
+        t_val = float(raw_t)
+        if not math.isfinite(t_val) or t_val < 0.0:
+            raise ValueError(f"{label} waypoint {idx} has invalid timestamp {raw_t!r} (must be finite and >= 0)")
+        if prev_t is not None and t_val < prev_t:
+            raise ValueError(
+                f"{label} waypoint {idx} timestamp {t_val} precedes previous timestamp {prev_t}"
+            )
+        prev_t = t_val
         q = wp.get("q")
         if not isinstance(q, (list, tuple)) or len(q) < n_dof:
             raise ValueError(f"{label} waypoint {idx} requires at least {n_dof} joint angles")
-        if not all(math.isfinite(float(v)) for v in q[:n_dof]):
+        if not all(not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)) for v in q[:n_dof]):
             raise ValueError(f"{label} waypoint {idx} has non-finite joint angles")
 
 
@@ -549,21 +558,38 @@ def execute_group_trajectories(
         barrier = threading.Barrier(len(arm_ids))
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(arm_ids)) as pool:
             futs = {arm_id: pool.submit(run_one, arm_id, barrier) for arm_id in arm_ids}
-            for arm_id, fut in futs.items():
-                try:
-                    results[arm_id] = fut.result()
-                except Exception as exc:  # noqa: BLE001
-                    abort_event.set()
-                    results[arm_id] = {"ok": False, "executed": False, "error": str(exc)}
-        # Post-join sweep: if any arm aborted/failed, send /stop to every other arm
-        # in case a partner started playing right after the first /stop arrived.
+            fut_to_arm = {fut: arm_id for arm_id, fut in futs.items()}
+            pending = set(futs.values())
+            last_stop_sweep = 0.0
+
+            def _stop_all_arms() -> None:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(arm_ids))) as sp:
+                    list(sp.map(_stop_one, arm_ids))
+
+            while pending:
+                done, pending = concurrent.futures.wait(
+                    pending, timeout=0.15, return_when=concurrent.futures.FIRST_COMPLETED
+                )
+                for fut in done:
+                    aid = fut_to_arm[fut]
+                    try:
+                        res = fut.result()
+                    except Exception as exc:  # noqa: BLE001
+                        abort_event.set()
+                        res = {"ok": False, "executed": False, "error": str(exc)}
+                    results[aid] = res
+                    if not res.get("ok"):
+                        abort_event.set()
+                if abort_event.is_set() and pending:
+                    now_m = time.monotonic()
+                    if now_m - last_stop_sweep >= 0.20:
+                        last_stop_sweep = now_m
+                        _stop_all_arms()
+        # Post-join sweep: if any arm aborted/failed (including client-side timeout),
+        # send /stop to EVERY arm so no timed-out or racing edge keeps moving.
         if abort_event.is_set() or any(not r.get("ok") for r in results.values()):
-            failed_arms = {a for a, r in results.items() if not r.get("ok")}
-            partners_to_sweep = [a for a in arm_ids if a not in failed_arms]
-            if not partners_to_sweep:
-                partners_to_sweep = list(arm_ids)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(partners_to_sweep)) as sp:
-                list(sp.map(_stop_one, partners_to_sweep))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(arm_ids))) as sp:
+                list(sp.map(_stop_one, arm_ids))
 
     all_ok = all(r.get("ok") for r in results.values()) and len(results) == len(arm_ids)
     out = {

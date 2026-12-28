@@ -393,6 +393,25 @@
       overlay.querySelector('[data-action="close"]').addEventListener("click", hide);
     }
 
+    window.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && (running || posting)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        note = "sending emergency /stop to all arms…";
+        render();
+        sendEmergencyStop(getToken, (ok, msg) => {
+          if (ok) {
+            note = msg;
+            if (status && status.error) status = Object.assign({}, status, { error: null });
+          } else {
+            note = null;
+            status = Object.assign({}, status || {}, { error: msg });
+          }
+          render();
+        });
+      }
+    }, true);
+
     async function refresh() {
       const next = await load();
       if (!next || !next.ok) return;
@@ -547,6 +566,14 @@
         status(msg, ok ? "warn" : "bad");
       });
     }
+
+    window.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && busy) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        onTapEstop();
+      }
+    }, true);
 
     function placeMarker() {
       if (!point || !video.videoWidth) {

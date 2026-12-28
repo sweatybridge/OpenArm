@@ -338,6 +338,32 @@ fn seg_seg_dist3(a0: [f64; 3], a1: [f64; 3], b0: [f64; 3], b1: [f64; 3]) -> f64 
     ((va0 + u * sc) - (vb0 + v * tc)).norm()
 }
 
+const SO101_HOME_MIN_TIP_Z_M: f64 = -0.016;
+const SO101_MAX_BODY_BELOW_DRAG_M: f64 = 0.025;
+
+fn validate_home_q6(q_home: [f64; 6], label: &str) -> [f64; 6] {
+    if !q_home.iter().all(|v| v.is_finite()) {
+        panic!("SO-101 {label} contains non-finite joint angles");
+    }
+    for j in 0..5 {
+        if q_home[j] < JOINTS[j].2[0] - 1e-6 || q_home[j] > JOINTS[j].2[1] + 1e-6 {
+            panic!("SO-101 {label} motor {} ({:.4} rad) outside URDF bounds", j + 1, q_home[j]);
+        }
+    }
+    if q_home[5] < GRIPPER_LOWER - 1e-6 || q_home[5] > GRIPPER_UPPER + 1e-6 {
+        panic!("SO-101 {label} gripper ({:.4} rad) outside bounds", q_home[5]);
+    }
+    let tip_z = forward_mat(&[q_home[0], q_home[1], q_home[2], q_home[3], q_home[4]]).0[(2, 3)];
+    if !tip_z.is_finite() || tip_z < SO101_HOME_MIN_TIP_Z_M {
+        panic!(
+            "SO-101 {label} places gripper tip below physical worktop floor ({:.1} mm < {:.1} mm)",
+            tip_z * 1000.0,
+            SO101_HOME_MIN_TIP_Z_M * 1000.0
+        );
+    }
+    q_home
+}
+
 fn check_so101_waypoints_safe(
     waypoints: &[(f64, [f64; 6])],
     tip_floor_z: f64,
@@ -349,6 +375,8 @@ fn check_so101_waypoints_safe(
     }
     let mut prev_body_z: Option<f64> = None;
     let mut prev_tip_z: Option<f64> = None;
+    let mut prev_body_xy: Option<[[f64; 2]; 4]> = None;
+    let mut body_below_xy_drag = 0.0_f64;
     for (idx, &(_, q)) in waypoints.iter().enumerate() {
         let q5 = [q[0], q[1], q[2], q[3], q[4]];
         if !q5.iter().all(|v| v.is_finite()) {
@@ -370,15 +398,36 @@ fn check_so101_waypoints_safe(
             .map(|p| p[2] - SO101_BODY_RADIUS_M)
             .fold(f64::INFINITY, f64::min);
         let tip_z = pts[6][2];
+        let cur_body_xy = [
+            [pts[2][0], pts[2][1]],
+            [pts[3][0], pts[3][1]],
+            [pts[4][0], pts[4][1]],
+            [pts[5][0], pts[5][1]],
+        ];
         if !body_z.is_finite() || !tip_z.is_finite() {
             panic!("SO-101 {context} waypoint {idx} produced non-finite link heights");
         }
         if let Some(pb) = prev_body_z {
-            if body_z < 0.0 && body_z < pb - SO101_DESCENT_TOL_M {
-                panic!(
-                    "SO-101 {context} waypoint {idx} dips arm body below worktop ({:.1} mm)",
-                    body_z * 1000.0
-                );
+            if body_z < 0.0 {
+                if body_z < pb - SO101_DESCENT_TOL_M {
+                    panic!(
+                        "SO-101 {context} waypoint {idx} dips arm body below worktop ({:.1} mm)",
+                        body_z * 1000.0
+                    );
+                }
+                if let Some(pxy) = prev_body_xy {
+                    let step_xy = (0..4)
+                        .map(|k| (cur_body_xy[k][0] - pxy[k][0]).hypot(cur_body_xy[k][1] - pxy[k][1]))
+                        .fold(0.0_f64, f64::max);
+                    body_below_xy_drag += step_xy;
+                    if body_below_xy_drag > SO101_MAX_BODY_BELOW_DRAG_M {
+                        panic!(
+                            "SO-101 {context} waypoint {idx} drags arm body horizontally below worktop ({:.1} mm > {:.1} mm)",
+                            body_below_xy_drag * 1000.0,
+                            SO101_MAX_BODY_BELOW_DRAG_M * 1000.0
+                        );
+                    }
+                }
             }
         }
         if let Some(pt) = prev_tip_z {
@@ -392,6 +441,15 @@ fn check_so101_waypoints_safe(
         }
         prev_body_z = Some(body_z);
         prev_tip_z = Some(tip_z);
+        prev_body_xy = Some(cur_body_xy);
+    }
+    if let Some(end_body) = prev_body_z {
+        if end_body < -SO101_DESCENT_TOL_M {
+            panic!(
+                "SO-101 {context} ends with arm body below worktop ({:.1} mm)",
+                end_body * 1000.0
+            );
+        }
     }
     if require_exit_floor {
         if let Some(end_tip) = prev_tip_z {
@@ -587,25 +645,19 @@ pub fn plan_so101_home_json(start_q: &[f64], options: &Value) -> Value {
         panic!("SO-101 gripper_s ({gripper_s}) must be finite in [0.2, 15.0] s");
     }
     let start_delay_s = opt_f64(opts, "start_delay_s", 0.0);
-    let q_home = opt_q6(opts.get("home_q").or_else(|| opts.get("return_home_q"))).unwrap_or(HOME_Q6);
-    for j in 0..5 {
-        if q_home[j] < JOINTS[j].2[0] - 1e-6 || q_home[j] > JOINTS[j].2[1] + 1e-6 {
-            panic!("SO-101 home pose motor {} ({:.4} rad) outside URDF bounds", j + 1, q_home[j]);
-        }
-    }
-    if q_home[5] < GRIPPER_LOWER - 1e-6 || q_home[5] > GRIPPER_UPPER + 1e-6 {
-        panic!("SO-101 home gripper ({:.4} rad) outside bounds", q_home[5]);
-    }
+    let q_home = validate_home_q6(
+        opt_q6(opts.get("home_q").or_else(|| opts.get("return_home_q"))).unwrap_or(HOME_Q6),
+        "home pose",
+    );
     let (q_start, limits) = validate_start_q6(start_q);
     let mut waypoints = vec![(0.0_f64, q_start.map(|v| round_n(v, 6)))];
     let q_end = append_return_home(&mut waypoints, q_start, q_home, move_s, gripper_s, hz);
     if waypoints.len() < 2 {
         append_segment(&mut waypoints, q_end, q_end, 0.2, hz);
     }
-    let (t_start, _) = forward_mat(&[q_start[0], q_start[1], q_start[2], q_start[3], q_start[4]]);
     let (t_end, _) = forward_mat(&[q_end[0], q_end[1], q_end[2], q_end[3], q_end[4]]);
-    let home_tip_floor = t_start[(2, 3)].min(t_end[(2, 3)]).min(0.01) - 0.003;
-    check_so101_waypoints_safe(&waypoints, home_tip_floor, false, "return-home");
+    let home_tip_floor = (t_end[(2, 3)].min(0.01) - 0.003).max(SO101_HOME_MIN_TIP_Z_M);
+    check_so101_waypoints_safe(&waypoints, home_tip_floor, true, "return-home");
     let mut hold_windows: Vec<Value> = Vec::new();
     if start_delay_s > 0.0 {
         prepend_dwell(&mut waypoints, &mut hold_windows, start_delay_s, hz);
@@ -936,7 +988,10 @@ pub fn plan_so101_json(start_q: &[f64], targets_val: &Value, options: &Value, gr
     check_so101_waypoints_safe(&waypoints[..work_end_len], min_z - 0.002, true, "working");
 
     if !no_return {
-        let q_ret = return_home_q.unwrap_or(q_start);
+        let q_ret = match return_home_q {
+            Some(custom) => validate_home_q6(custom, "return_home_q"),
+            None => q_start,
+        };
         let ret_start_idx = waypoints.len().saturating_sub(1);
         q_cur = append_return_home(&mut waypoints, q_cur, q_ret, move_s, gripper_s, hz);
         let z_ret_start = forward_mat(&[
@@ -948,8 +1003,13 @@ pub fn plan_so101_json(start_q: &[f64], targets_val: &Value, options: &Value, gr
         ])
         .0[(2, 3)];
         let z_ret_end = forward_mat(&[q_cur[0], q_cur[1], q_cur[2], q_cur[3], q_cur[4]]).0[(2, 3)];
-        let ret_floor = min_z.min(z_ret_start).min(z_ret_end) - 0.003;
-        check_so101_waypoints_safe(&waypoints[ret_start_idx..], ret_floor, false, "return");
+        let ret_floor = (min_z.min(z_ret_start).min(z_ret_end) - 0.003).max(SO101_HOME_MIN_TIP_Z_M);
+        check_so101_waypoints_safe(
+            &waypoints[ret_start_idx..],
+            ret_floor,
+            return_home_q.is_some(),
+            "return",
+        );
     }
     if start_delay_s > 0.0 {
         prepend_dwell(&mut waypoints, &mut hold_windows, start_delay_s, hz);

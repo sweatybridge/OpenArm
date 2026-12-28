@@ -1344,6 +1344,15 @@ impl CanBus {
                     hex(&frame.data)
                 );
             }
+            if (frame.comm() == COMM_OPERATION_STATUS || frame.comm() == COMM_ACTIVE_REPORT)
+                && frame.status_fault_bits() != 0
+            {
+                bail!(
+                    "motor id {} reported status fault bits: {}",
+                    frame.status_device(),
+                    format_fault_bits(frame.status_fault_bits())
+                );
+            }
             if frame.comm() != COMM_READ_PARAMETER || !frame.is_from(id) {
                 continue;
             }
@@ -1506,6 +1515,15 @@ fn decode_position_reply(id: u8, frame: Frame) -> Result<Option<f64>> {
             "motor id {} reported a fault frame: {}",
             frame.status_device(),
             hex(&frame.data)
+        );
+    }
+    if (frame.comm() == COMM_OPERATION_STATUS || frame.comm() == COMM_ACTIVE_REPORT)
+        && frame.status_fault_bits() != 0
+    {
+        bail!(
+            "motor id {} reported status fault bits: {}",
+            frame.status_device(),
+            format_fault_bits(frame.status_fault_bits())
         );
     }
     if frame.comm() != COMM_READ_PARAMETER || !frame.is_from(id) {
@@ -6211,6 +6229,7 @@ fn serve(mut args: ServeArgs) -> Result<i32> {
         }
     }
 
+    drop(listener);
     println!("rebot-edge serve: signal received, shutting down active control...");
     let (status, payload) = shutdown_server_state(&state);
     if status != 200 {
@@ -7579,6 +7598,11 @@ fn stop(state: &ServerState) -> (u16, serde_json::Value) {
 }
 
 fn shutdown_server_state(state: &ServerState) -> (u16, serde_json::Value) {
+    {
+        let mut lc = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        lc.shutting_down = true;
+        state.lifecycle_cv.notify_all();
+    }
     stop_inner(state, false)
 }
 
@@ -7665,7 +7689,7 @@ fn stop_inner(state: &ServerState, check_allow_execute: bool) -> (u16, serde_jso
         })
         .unwrap_or_else(|e| e.into_inner());
 
-    let stop_error = lc.finished_errors.remove(&target_gen);
+    let stop_error = lc.finished_errors.get(&target_gen).cloned();
     let thread_to_join = lc.take_teleop_thread_for(target_gen);
     drop(lc);
 
@@ -7844,6 +7868,25 @@ fn run() -> Result<i32> {
     let mut notes = LogNotes::default();
     let outcome = play(&mut arm, &trajectory, &args, &mut logged, &mut notes);
 
+    let stay_enabled = args.stay_enabled && matches!(outcome, Ok(0));
+    let shutdown = arm.shut_down(stay_enabled, args.track);
+    let expect_stay_enabled = stay_enabled
+        && !arm.hardware_fault
+        && !arm.disable_on_shutdown
+        && !interrupted()
+        && shutdown.is_ok();
+    let disable_failed = shutdown.is_err()
+        || (!expect_stay_enabled && arm.is_enabled())
+        || matches!(&outcome, Err(error) if error.0.contains("torque disable failed"));
+    if let Err(error) = &shutdown {
+        eprintln!("error: cleanup did not finish: {error}");
+        println!("  warning: cleanup did not finish: {error}");
+    }
+    println!("Disconnected.");
+
+    // Write the playback log only AFTER motors have been safely parked/disabled
+    // so slow SD/disk I/O never stalls the process while torque is energized and
+    // risks tripping the 500 ms CAN watchdog.
     if let Some(path) = &args.log {
         if log_has_evidence(&logged, &notes) {
             if let Err(error) = write_log(path, &trajectory, &args, &kp_map, &kd_map, &logged,
@@ -7852,17 +7895,6 @@ fn run() -> Result<i32> {
             }
         }
     }
-
-    let stay_enabled = args.stay_enabled && matches!(outcome, Ok(0));
-    let shutdown = arm.shut_down(stay_enabled, args.track);
-    let disable_failed = shutdown.is_err()
-        || arm.is_enabled()
-        || matches!(&outcome, Err(error) if error.0.contains("torque disable failed"));
-    if let Err(error) = &shutdown {
-        eprintln!("error: cleanup did not finish: {error}");
-        println!("  warning: cleanup did not finish: {error}");
-    }
-    println!("Disconnected.");
 
     // A failed cleanup owns the exit status when playback itself succeeded:
     // systemd/scripting must not see success with torque possibly still on,
@@ -11594,7 +11626,7 @@ mod tests {
             );
             guard.finish(res.err().map(|e| e.0));
         });
-        state.lifecycle.lock().unwrap().teleop_thread = Some((0, worker));
+        state.lifecycle.lock().unwrap().teleop_thread = Some((my_gen, worker));
         ready_rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
         assert_eq!(state.lifecycle.lock().unwrap().phase, ControlPhase::Active);
 
@@ -11653,7 +11685,7 @@ mod tests {
             );
             guard.finish(res.err().map(|e| e.0));
         });
-        state_fail.lifecycle.lock().unwrap().teleop_thread = Some((0, worker_f));
+        state_fail.lifecycle.lock().unwrap().teleop_thread = Some((1, worker_f));
         rrx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
 
         let (st_fail, body_fail) = route(&state_fail, &http_request("POST", "/stop", Some("sec"), ""));
@@ -12028,7 +12060,7 @@ mod tests {
             );
             guard.finish(res.err().map(|e| e.0));
         });
-        state.lifecycle.lock().unwrap().teleop_thread = Some((0, worker));
+        state.lifecycle.lock().unwrap().teleop_thread = Some((1, worker));
         rrx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
 
         let (status, body) = shutdown_server_state(&state);
@@ -12464,5 +12496,117 @@ mod tests {
             data: [0; 8],
         };
         assert!(decode_position_reply(1, fault_frame).is_err());
+
+        // Status frame with non-zero fault bits rejected as Err.
+        let status_fault_id = ext_id(COMM_OPERATION_STATUS, (0x01u16 << 8) | 1u16, HOST_ID);
+        let status_fault_frame = Frame {
+            id: status_fault_id,
+            len: 8,
+            data: [0; 8],
+        };
+        assert!(decode_position_reply(1, status_fault_frame).is_err());
+    }
+
+    #[test]
+    fn r2_p0_p1_b601_edge_safety_invariants() {
+        // 1. shutdown_server_state latches shutting_down=true so subsequent claims return 503.
+        let state = Arc::new(serve_state(true, "sec"));
+        let (st_sd, _) = shutdown_server_state(&state);
+        assert_eq!(st_sd, 200);
+        assert!(state.lifecycle.lock().unwrap().shutting_down);
+        let play_body = r#"{"format":"rebot-joint-trajectory","ids":[1],"control_hz":50,"waypoints":[{"t":0.0,"q":[0.0]},{"t":0.02,"q":[0.01]}]}"#;
+        let (st_play, _) = route(&state, &http_request("POST", "/play", Some("sec"), play_body));
+        assert_eq!(st_play, 503, "POST /play must return 503 during shutdown");
+        let (st_teleop, _) = route(
+            &state,
+            &http_request("POST", "/teleop/start", Some("sec"), r#"{"ids":[1]}"#),
+        );
+        assert_eq!(st_teleop, 503, "POST /teleop/start must return 503 during shutdown");
+        let (st_pose, _) = route(&state, &http_request("GET", "/pose", Some("sec"), ""));
+        assert_eq!(st_pose, 503, "GET /pose must return 503 during shutdown");
+
+        // 2. Concurrent /stop callers on a failing disable BOTH receive HTTP 500, and
+        //    generation-tagged teleop_thread rejects stale generation stores/takes.
+        let state_fail = Arc::new(serve_state(true, "sec"));
+        let cancel_f = Arc::new(AtomicBool::new(false));
+        {
+            let mut lc = state_fail.lifecycle.lock().unwrap();
+            lc.generation = 7;
+            lc.phase = ControlPhase::Starting;
+            lc.kind = Some(ControlKind::Teleop);
+            lc.teleop_cancel = Some(Arc::clone(&cancel_f));
+        }
+        let (rtx, rrx) = mpsc::sync_channel(1);
+        let sf_w = Arc::clone(&state_fail);
+        let cf_w = Arc::clone(&cancel_f);
+        let worker_f = thread::spawn(move || {
+            let guard = LifecycleGuard::new(
+                Arc::clone(&sf_w.lifecycle),
+                Arc::clone(&sf_w.lifecycle_cv),
+                7,
+            );
+            let mock = MockBus::new(&[(1, 0.0)])
+                .with_send_delay(Duration::from_millis(5))
+                .with_disable_failure();
+            let res = run_teleop_loop(
+                mock,
+                vec![1],
+                vec![model("rs-00")],
+                vec![50.0],
+                vec![3.0],
+                0,
+                0,
+                &sf_w.teleop,
+                &sf_w.teleop_wake,
+                &cf_w,
+                Some((&sf_w.lifecycle, &sf_w.lifecycle_cv, 7)),
+                Some(rtx),
+            );
+            guard.finish(res.err().map(|e| e.0));
+        });
+        assert!(state_fail
+            .lifecycle
+            .lock()
+            .unwrap()
+            .store_teleop_thread_for(7, worker_f)
+            .is_none());
+        rrx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        // Wrong generation cannot steal the handle.
+        assert!(state_fail.lifecycle.lock().unwrap().take_teleop_thread_for(6).is_none());
+
+        let s1 = Arc::clone(&state_fail);
+        let s2 = Arc::clone(&state_fail);
+        let h1 = thread::spawn(move || route(&s1, &http_request("POST", "/stop", Some("sec"), "")));
+        let h2 = thread::spawn(move || route(&s2, &http_request("POST", "/stop", Some("sec"), "")));
+        let (st1, _) = h1.join().unwrap();
+        let (st2, _) = h2.join().unwrap();
+        assert_eq!(st1, 500, "first concurrent /stop must report disable failure");
+        assert_eq!(st2, 500, "second concurrent /stop must also report disable failure");
+
+        // 3. MAX_WAYPOINT_DT_S rejects initial t > 0.25s and consecutive dt > 0.25s.
+        let big_init = r#"{"format":"rebot-joint-trajectory","ids":[1],"control_hz":50,"waypoints":[{"t":0.5,"q":[0.0]},{"t":0.52,"q":[0.01]}]}"#;
+        assert!(parse_inline(big_init).is_err(), "initial t > MAX_WAYPOINT_DT_S must be rejected");
+        let big_gap = r#"{"format":"rebot-joint-trajectory","ids":[1],"control_hz":50,"waypoints":[{"t":0.0,"q":[0.0]},{"t":0.5,"q":[0.01]}]}"#;
+        assert!(parse_inline(big_gap).is_err(), "gap dt > MAX_WAYPOINT_DT_S must be rejected");
+
+        // 4. Arm::shut_down holds last[g] (closed around object) instead of reopening to start[g]=4.90.
+        let mock_grip = MockBus::new(&[(1, 0.0), (7, GRIPPER_OPEN_RAD)]);
+        let mut arm_grip = Arm::new(
+            mock_grip,
+            vec![1, 7],
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 4.0],
+            50,
+        );
+        arm_grip.bring_up().unwrap();
+        arm_grip.command(&[0.2, 1.2], None, None, false).unwrap();
+        arm_grip.hold_gripper_on_shutdown = true;
+        arm_grip.shut_down(false, false).unwrap();
+        assert!(
+            (arm_grip.last[1] - 1.2).abs() < 0.05,
+            "held gripper must stay at 1.2 rad instead of reopening to start[g]={GRIPPER_OPEN_RAD}, got {}",
+            arm_grip.last[1]
+        );
     }
 }

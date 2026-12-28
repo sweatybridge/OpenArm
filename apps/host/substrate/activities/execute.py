@@ -175,6 +175,13 @@ def _plan_grasp_check_spec(store, cfg: ActivityConfig, plan_id: str) -> dict | N
 
 _ACTIVE_PLAY_LOCK = threading.Lock()
 _ACTIVE_PLAY_CFG: ActivityConfig | None = None
+_ACTIVE_PLAY_EXEC_ID: str | None = None
+
+
+def active_execution_id() -> str | None:
+    """Return the exec_id currently dispatched to planner/execute, if any."""
+    with _ACTIVE_PLAY_LOCK:
+        return _ACTIVE_PLAY_EXEC_ID
 
 
 def stop_active_execution() -> bool:
@@ -184,8 +191,10 @@ def stop_active_execution() -> bool:
     if cfg is None or cfg.dry or not cfg.planner:
         return False
     try:
-        http_json(cfg.planner + "/stop", {}, timeout=5, token=cfg.planner_token)
-        return True
+        status, payload = http_json(
+            cfg.planner.rstrip("/") + "/stop", {"arm": "all"}, timeout=5, token=cfg.planner_token
+        )
+        return status == 200 and isinstance(payload, dict) and payload.get("ok") is not False
     except Exception:  # noqa: BLE001
         return False
 
@@ -227,8 +236,19 @@ def _start_grasp_guard(cfg: ActivityConfig, spec: dict | None, pre_frame: np.nda
                     if done_event.is_set():
                         return
                     try:
-                        http_json(cfg.planner + "/stop", {}, timeout=10, token=cfg.planner_token)
-                        result_out["aborted_transit"] = True
+                        st_s, pay_s = http_json(
+                            cfg.planner.rstrip("/") + "/stop",
+                            {"arm": "all"},
+                            timeout=10,
+                            token=cfg.planner_token,
+                        )
+                        if st_s == 200 and isinstance(pay_s, dict) and pay_s.get("ok") is not False:
+                            result_out["aborted_transit"] = True
+                        else:
+                            result_out["stop_error"] = (
+                                "planner /stop failed (%s): %s"
+                                % (st_s, (pay_s.get("error") if isinstance(pay_s, dict) else pay_s))
+                            )
                     except Exception as exc:  # noqa: BLE001
                         result_out["stop_error"] = str(exc)
         except Exception as exc:  # noqa: BLE001
@@ -257,7 +277,7 @@ def _start_recorder(cfg: ActivityConfig):
 
 
 def execute(store, cfg: ActivityConfig, exec_id: str, recorder_lock: threading.Lock) -> dict:
-    global _ACTIVE_PLAY_CFG
+    global _ACTIVE_PLAY_CFG, _ACTIVE_PLAY_EXEC_ID
     if not cfg.dry and not cfg.execute:
         return {
             "ok": False,
@@ -315,10 +335,14 @@ def execute(store, cfg: ActivityConfig, exec_id: str, recorder_lock: threading.L
             gateway_timeout = max(30, cfg.play_timeout - 30)
             with _ACTIVE_PLAY_LOCK:
                 _ACTIVE_PLAY_CFG = cfg
+                _ACTIVE_PLAY_EXEC_ID = exec_id
             play_dispatched = True
+            exec_body = {"id": plan_id, "kp": cfg.kp, "kd": cfg.kd}
+            if ex.get("arm_id"):
+                exec_body["arm"] = str(ex["arm_id"])
             status, payload = http_json(
-                cfg.planner + "/execute",
-                {"id": plan_id, "kp": cfg.kp, "kd": cfg.kd},
+                cfg.planner.rstrip("/") + "/execute",
+                exec_body,
                 timeout=gateway_timeout, token=cfg.planner_token,
             )
             play_returned = True
@@ -359,16 +383,25 @@ def execute(store, cfg: ActivityConfig, exec_id: str, recorder_lock: threading.L
         except BaseException as exc:
             if play_dispatched and not play_returned:
                 try:
-                    http_json(cfg.planner + "/stop", {}, timeout=5, token=cfg.planner_token)
+                    http_json(
+                        cfg.planner.rstrip("/") + "/stop",
+                        {"arm": "all"},
+                        timeout=5,
+                        token=cfg.planner_token,
+                    )
                 except Exception:  # noqa: BLE001
                     pass
-            if isinstance(exc, Exception):
+            try:
                 store.execution_fail(exec_id, "%s: %s" % (type(exc).__name__, exc))
+            except Exception:  # noqa: BLE001
+                pass
             raise
         finally:
             with _ACTIVE_PLAY_LOCK:
                 if _ACTIVE_PLAY_CFG is cfg:
                     _ACTIVE_PLAY_CFG = None
+                if _ACTIVE_PLAY_EXEC_ID == exec_id:
+                    _ACTIVE_PLAY_EXEC_ID = None
             with guard_lock:
                 guard_done.set()
             if guard_thread is not None and guard_thread.is_alive():

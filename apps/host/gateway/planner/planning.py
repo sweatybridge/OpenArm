@@ -41,6 +41,7 @@ from .state import (
     new_id,
     parse_ik_advice,
     parse_optional_bool,
+    parse_optional_speed,
     parse_shadow_flag,
     remember_plan_partner_spec,
     save_telemetry,
@@ -1011,11 +1012,13 @@ def home_arm_request(body):
         if p_arm and p_arm != spec.arm_id:
             arms_to_lock.append(p_arm)
 
+    home_fast = parse_optional_bool(body, "fast", default=False)
+    home_speed = parse_optional_speed(body, "speed")
     exec_body = {"id": plan_id, "arm": spec.arm_id, "stop_epoch": start_epoch}
-    if body.get("fast"):
+    if home_fast:
         exec_body["fast"] = True
-    if body.get("speed") is not None:
-        exec_body["speed"] = body["speed"]
+    if home_speed is not None:
+        exec_body["speed"] = home_speed
     call_exec = getattr(facade(), "execute_one", execute_one)
     with acquire_arm_locks(arms_to_lock):
         check_stop_epoch(start_epoch, context="home %s" % spec.arm_id)

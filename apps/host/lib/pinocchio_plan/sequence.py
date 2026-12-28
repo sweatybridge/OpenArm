@@ -34,6 +34,7 @@ from .common import (
     _ik_refusal_advice,
     _inner_horizontal_pitch_warning,
     _pack_arm_q,
+    clamp_start_pose_strict,
     close_angle,
     close_angle_for_width,
     compensate_waypoints,
@@ -52,6 +53,7 @@ from .common import (
     target_tip_offset,
     validate_ik_tolerances,
     validate_target_meta,
+    validate_workspace_bounds,
     work_orientation,
 )
 
@@ -112,7 +114,8 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
     dyn_data = model.createData()
     lower = np.asarray([model.lowerPositionLimit[i] for i in idx_q], dtype=float)
     upper = np.asarray([model.upperPositionLimit[i] for i in idx_q], dtype=float)
-    q_start = np.clip(q_start, lower, upper)
+    q_start = clamp_start_pose_strict(q_start, lower, upper)
+    min_z, max_z, max_reach = validate_workspace_bounds(options)
     q = _pack_arm_q(model, q_start, idx_q)
     _, R0, T0 = _fk_with_data(model, ik_data, frame, q)
     p0 = T0[:3, 3].copy()
@@ -134,15 +137,15 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
         tip_point = point if is_tip else point + np.array([0.0, 0.0, hover_m])
         flange_point = tip_point + np.array([0.0, 0.0, tip_offset_m])
         radius = float(np.linalg.norm(point[:2]))
-        if tip_point[2] < options.min_z - 1e-9:
+        if tip_point[2] < min_z - 1e-9:
             raise PlanError("marker %d: tip z %.4f is below the minimum %.4f"
-                            % (index, tip_point[2], options.min_z))
-        if tip_point[2] > options.max_z:
+                            % (index, tip_point[2], min_z))
+        if tip_point[2] > max_z:
             raise PlanError("marker %d: tip z %.3f is above --max-z %.3f"
-                            % (index, tip_point[2], options.max_z))
-        if radius > options.max_reach:
+                            % (index, tip_point[2], max_z))
+        if radius > max_reach:
             raise PlanError("marker %d: target is %.3f m from the base axis, above "
-                            "--max-reach %.2f" % (index, radius, options.max_reach))
+                            "--max-reach %.2f" % (index, radius, max_reach))
         # Via points follow the marker's own frame convention (tip for the
         # gateway, surface+hover for a CLI target) and face the same gates.
         via_raw = target.get("via")
@@ -165,17 +168,17 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
                 raise PlanError("marker %d via %d: non-finite point" % (index, via_index))
             if not is_tip:
                 via_point = via_point + np.array([0.0, 0.0, hover_m])
-            if via_point[2] < options.min_z - 1e-9:
+            if via_point[2] < min_z - 1e-9:
                 raise PlanError("marker %d via %d: tip z %.4f is below the minimum %.4f"
-                                % (index, via_index, via_point[2], options.min_z))
-            if via_point[2] > options.max_z:
+                                % (index, via_index, via_point[2], min_z))
+            if via_point[2] > max_z:
                 raise PlanError("marker %d via %d: tip z %.3f is above --max-z %.3f"
-                                % (index, via_index, via_point[2], options.max_z))
-            if float(np.linalg.norm(via_point[:2])) > options.max_reach:
+                                % (index, via_index, via_point[2], max_z))
+            if float(np.linalg.norm(via_point[:2])) > max_reach:
                 raise PlanError("marker %d via %d: point is %.3f m from the base axis, "
                                 "above --max-reach %.2f"
                                 % (index, via_index,
-                                   float(np.linalg.norm(via_point[:2])), options.max_reach))
+                                   float(np.linalg.norm(via_point[:2])), max_reach))
             marker_vias.append(via_point)
             marker_via_flanges.append(via_point + np.array([0.0, 0.0, tip_offset_m]))
         points.append(tip_point)

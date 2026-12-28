@@ -752,6 +752,11 @@ def fit(observations, K, dist, options: FitOptions | None = None, calib_fingerpr
         raise ExtrinsicsError(
             "%d poses is not enough; the rig needs at least %d, spread over the work area and "
             "at a couple of heights" % (len(observations), MIN_POSES))
+    for idx, obs in enumerate(observations):
+        if not np.all(np.isfinite(np.asarray(obs.q, dtype=float))) or not np.all(
+            np.isfinite(np.asarray(obs.uv, dtype=float))
+        ):
+            raise ExtrinsicsError("observation %d contains non-finite joint angles or pixel coordinates" % idx)
     dsn = os.environ.get("REBOT_PG_DSN", "")
     if dsn:
         try:
@@ -796,6 +801,8 @@ def fit(observations, K, dist, options: FitOptions | None = None, calib_fingerpr
     per_pose = np.linalg.norm(residuals.reshape(-1, 2), axis=1)
     rms_px = float(np.sqrt(np.mean(per_pose ** 2)))
     T_base_cam = invert(transform(rodrigues(theta[0:3]), theta[3:6]))
+    if not np.all(np.isfinite(T_base_cam)) or not math.isfinite(rms_px):
+        raise ExtrinsicsError("the extrinsics fit diverged to a non-finite pose or residual")
 
     # Pixel -> millimetre at the mean range: approximate, and labelled as such.
     ranges = [float(np.linalg.norm(T_base_cam[:3, 3] - model.tip_in_base(i, theta[6:9],
@@ -804,27 +811,35 @@ def fit(observations, K, dist, options: FitOptions | None = None, calib_fingerpr
     focal = float(np.mean([K[0, 0], K[1, 1]]))
     metres_per_pixel = float(np.mean(ranges)) / focal if focal else 0.0
 
-    if weakest["sigma_mm"] > options.max_weak_mm:
+    weak_mm = float(weakest["sigma_mm"])
+    if not math.isfinite(weak_mm) or weak_mm > options.max_weak_mm:
         raise ExtrinsicsError(
-            "the sweep leaves %s free to %.0f mm (limit %.0f): move the arm through the "
+            "the sweep leaves %s free to %s mm (limit %.0f): move the arm through the "
             "workspace, vary the wrist orientation, and re-click"
-            % (weakest["direction"], weakest["sigma_mm"], options.max_weak_mm))
+            % (weakest["direction"], "non-finite" if not math.isfinite(weak_mm) else "%.0f" % weak_mm,
+               options.max_weak_mm))
 
     # A rig on a bench lives within a few metres of the arm, and the tool is a
     # gripper a few centimetres long. A fit outside that is not this scene: the
     # correspondences disagree, and the solver has run away. Said here, before the
     # rig can be written, rather than as a mysterious residual later.
     camera = np.asarray(T_base_cam[:3, 3], dtype=float)
-    if float(np.linalg.norm(camera)) > MAX_CAMERA_M:
+    cam_dist = float(np.linalg.norm(camera))
+    if not np.all(np.isfinite(camera)) or not math.isfinite(cam_dist) or cam_dist > MAX_CAMERA_M:
         raise ExtrinsicsError(
-            "the fit ran away: the camera came out %.1f m from the base, where a bracket is "
+            "the fit ran away: the camera came out %s m from the base, where a bracket is "
             "within %.0f m. The detected points do not all belong to one arm"
-            % (float(np.linalg.norm(camera)), MAX_CAMERA_M))
-    tip_length = float(np.linalg.norm(np.asarray(theta[6:9], dtype=float)))
-    if tip_length > MAX_TIP_M:
+            % ("non-finite" if not math.isfinite(cam_dist) else "%.1f" % cam_dist, MAX_CAMERA_M))
+    if float(camera[2]) < 0.0:
         raise ExtrinsicsError(
-            "the fit put the tip %.0f mm from the flange, but a gripper's tip is a few "
-            "centimetres: the points are not all the tool tip" % (1000.0 * tip_length))
+            "the fit put the camera %.3f m below the base plane: refusing an underground camera pose"
+            % float(camera[2]))
+    tip_length = float(np.linalg.norm(np.asarray(theta[6:9], dtype=float)))
+    if not math.isfinite(tip_length) or tip_length > MAX_TIP_M:
+        raise ExtrinsicsError(
+            "the fit put the tip %s mm from the flange, but a gripper's tip is a few "
+            "centimetres: the points are not all the tool tip"
+            % ("non-finite" if not math.isfinite(tip_length) else "%.0f" % (1000.0 * tip_length)))
 
     rig = Rig(
         T_base_cam=T_base_cam,

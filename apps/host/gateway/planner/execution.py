@@ -30,6 +30,8 @@ from .state import (
     get_stop_epoch,
     is_plan_dry_run_only,
     is_plan_rejected,
+    parse_optional_bool,
+    parse_optional_speed,
     parse_shadow_flag,
     save_telemetry,
     try_consume_plan,
@@ -281,6 +283,10 @@ def execute_one(body):
     play_timeout = cfg("PLAY_TIMEOUT")
     call_dump = getattr(facade(), "dump_pose", dump_pose)
 
+    so101_fast = parse_optional_bool(body, "fast", default=False)
+    so101_speed = parse_optional_speed(body, "speed")
+    b601_query = _b601_play_query(body) if spec.kind != "so101" else None
+
     with acquire_arm_locks(arms_to_lock):
         check_stop_epoch(start_epoch, context="plan %s" % plan_id)
         if partner_spec is not None:
@@ -291,14 +297,14 @@ def execute_one(body):
 
         if spec.kind == "so101":
             qparams = {}
-            if body.get("fast"):
+            if so101_fast:
                 qparams["fast"] = "1"
-            if body.get("speed") is not None:
-                qparams["speed"] = str(body["speed"])
+            if so101_speed is not None:
+                qparams["speed"] = f"{so101_speed:.4f}"
             path = "/play" + (("?" + urllib.parse.urlencode(qparams)) if qparams else "")
             status, payload = _call_edge_request("POST", path, body=trajectory, timeout=play_timeout, arm=spec.arm_id)
         else:
-            query = _b601_play_query(body)
+            query = b601_query
             probe_plan = probe_telemetry.detect_probe_plan(trajectory)
             raw_mon = body.get("monitor_partner")
             has_partner_plan = partner_arm == "so101"

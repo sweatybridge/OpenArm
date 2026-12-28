@@ -4676,6 +4676,14 @@ async function runToolWithPolicy(name, args) {
       });
     }
     if (name === "run_library_item") {
+      if (dryRes.rig_match === false && !(args && args.allow_rig_mismatch === true)) {
+        return {
+          ok: false,
+          executed: false,
+          rig_match: false,
+          error: "Refusing live execution: skill/task was saved under a different rig calibration.",
+        };
+      }
       if (dryRes.plan_id) {
         const res = await executeApprovedPlan(dryRes.plan_id, {
           arm: dryRes.arm_id || "b601",
@@ -7009,6 +7017,16 @@ async function runLibraryWithPolicy(kind, item) {
       ? await replaySkill(item, false)
       : await runSavedTask(item, false);
     if (!dryRes || dryRes.ok === false) return dryRes;
+    if (dryRes.rig_match === false || item.rig_match === false) {
+      setLibRunStatus("Refused " + label + ": saved under a different rig calibration", "bad", false);
+      status("refusing live execution: " + label + " was saved under a different rig calibration", "bad");
+      return {
+        ok: false,
+        executed: false,
+        rig_match: false,
+        error: "Refusing live execution: saved under a different rig calibration.",
+      };
+    }
     const summaryBits = [label];
     if (dryRes.plan_id) summaryBits.push("plan " + dryRes.plan_id);
     if (dryRes.group_id) summaryBits.push("group " + dryRes.group_id);

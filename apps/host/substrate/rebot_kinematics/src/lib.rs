@@ -596,32 +596,53 @@ fn rebot_inter_arm_clearance(
     }))
 }
 
-fn sample_traj_at(waypoints: &[serde_json::Value], t: f64, n_dof: usize) -> Vec<f64> {
+fn parse_traj_waypoints(
+    waypoints: &[serde_json::Value],
+    n_dof: usize,
+    label: &str,
+) -> Vec<(f64, Vec<f64>)> {
     if waypoints.is_empty() {
-        panic!("trajectory has no waypoints");
+        panic!("{label} trajectory has no waypoints");
     }
-    let read_wp = |wp: &serde_json::Value| -> (f64, Vec<f64>) {
-        let wt = json_finite(&wp["t"], "waypoint.t");
+    let mut parsed = Vec::with_capacity(waypoints.len());
+    let mut prev_t: Option<f64> = None;
+    for (idx, wp) in waypoints.iter().enumerate() {
+        let wt = json_finite(&wp["t"], &format!("{label} waypoint {idx}.t"));
+        if wt < 0.0 {
+            panic!("{label} waypoint {idx} has negative timestamp {wt}");
+        }
+        if let Some(pt) = prev_t {
+            if wt < pt {
+                panic!("{label} waypoint {idx} timestamp {wt} precedes previous timestamp {pt}");
+            }
+        }
+        prev_t = Some(wt);
         let qa = wp["q"]
             .as_array()
-            .unwrap_or_else(|| panic!("waypoint missing q array"));
+            .unwrap_or_else(|| panic!("{label} waypoint {idx} missing q array"));
         if qa.len() < n_dof {
-            panic!("waypoint q len {} < expected {n_dof}", qa.len());
+            panic!("{label} waypoint {idx} q len {} < expected {n_dof}", qa.len());
         }
-        let q: Vec<f64> = qa.iter().map(|v| json_finite(v, "waypoint.q")).collect();
-        (wt, q)
-    };
-    let (t0, q0) = read_wp(&waypoints[0]);
-    if t <= t0 || waypoints.len() == 1 {
-        return q0;
+        let q: Vec<f64> = qa
+            .iter()
+            .map(|v| json_finite(v, &format!("{label} waypoint {idx}.q")))
+            .collect();
+        parsed.push((wt, q));
     }
-    let (t_last, q_last) = read_wp(waypoints.last().unwrap());
-    if t >= t_last {
-        return q_last;
+    parsed
+}
+
+fn sample_parsed_traj_at(parsed: &[(f64, Vec<f64>)], t: f64) -> Vec<f64> {
+    if t <= parsed[0].0 || parsed.len() == 1 {
+        return parsed[0].1.clone();
     }
-    for i in 1..waypoints.len() {
-        let (ta, qa) = read_wp(&waypoints[i - 1]);
-        let (tb, qb) = read_wp(&waypoints[i]);
+    let last = parsed.last().unwrap();
+    if t >= last.0 {
+        return last.1.clone();
+    }
+    for i in 1..parsed.len() {
+        let (ta, ref qa) = parsed[i - 1];
+        let (tb, ref qb) = parsed[i];
         if t <= tb {
             let dt = (tb - ta).max(1e-9);
             let alpha = ((t - ta) / dt).clamp(0.0, 1.0);
@@ -632,7 +653,7 @@ fn sample_traj_at(waypoints: &[serde_json::Value], t: f64, n_dof: usize) -> Vec<
                 .collect();
         }
     }
-    q_last
+    last.1.clone()
 }
 
 /// Time-synchronized inter-arm `parry3d-f64` collision sweep across two planned
@@ -657,11 +678,10 @@ fn rebot_inter_arm_path_safe(
     let s_wps = so101_traj.0["waypoints"]
         .as_array()
         .unwrap_or_else(|| panic!("so101_traj missing waypoints"));
-    if b_wps.is_empty() || s_wps.is_empty() {
-        panic!("trajectories must have at least one waypoint");
-    }
-    let dur_b = json_finite(&b_wps.last().unwrap()["t"], "b601 duration");
-    let dur_s = json_finite(&s_wps.last().unwrap()["t"], "so101 duration");
+    let b_parsed = parse_traj_waypoints(b_wps, 6, "b601");
+    let s_parsed = parse_traj_waypoints(s_wps, 5, "so101");
+    let dur_b = b_parsed.last().unwrap().0;
+    let dur_s = s_parsed.last().unwrap().0;
     let total_dur = dur_b.max(dur_s).max(0.0);
 
     let b601 = ArmModel::new(b601_urdf);
@@ -685,7 +705,7 @@ fn rebot_inter_arm_path_safe(
     for i in 0..n {
         let frac = if n > 1 { i as f64 / (n - 1) as f64 } else { 0.0 };
         let t_a = frac * total_dur;
-        let bq = sample_traj_at(b_wps, t_a, 6);
+        let bq = sample_parsed_traj_at(&b_parsed, t_a);
         // Convert B601 motor 7 rad (0..4.9) roughly to finger slide (0..0.05 m).
         let b_jaw_m = if bq.len() >= 7 {
             ((bq[6] / 4.90).clamp(0.0, 1.0)) * 0.045
@@ -701,7 +721,7 @@ fn rebot_inter_arm_path_safe(
                 }
             }
             last_tb = Some(t_b);
-            let sq = sample_traj_at(s_wps, t_b, 5);
+            let sq = sample_parsed_traj_at(&s_parsed, t_b);
             let s_jaw_rad = if sq.len() >= 6 { sq[5] } else { 0.0 };
             let chk = mesh_collision::inter_arm_clearance(
                 &b601,

@@ -29,9 +29,12 @@ from .state import (
     mark_plan_dry_run_only,
     mark_plan_rejected,
     new_id,
+    parse_optional_bool,
+    parse_optional_speed,
     parse_shadow_flag,
     save_telemetry,
     try_consume_group,
+    try_consume_group_and_plans,
     try_consume_plan,
 )
 
@@ -572,13 +575,19 @@ def execute_group_request(body):
             raise GatewayError("'stop_epoch' must be an integer", 400)
         check_stop_epoch(req_epoch, context="group %s" % group_id)
 
+    so101_fast = parse_optional_bool(body, "fast", default=False)
+    so101_speed = parse_optional_speed(body, "speed")
+    b601_query = _b601_play_query(body) if any(s.kind != "so101" for s in arm_specs.values()) else ""
+
     def query_for(spec: multi_arm.ArmSpec) -> str:
         if spec.kind == "so101":
             qp = {}
-            if body.get("fast"):
+            if so101_fast:
                 qp["fast"] = "1"
+            if so101_speed is not None:
+                qp["speed"] = f"{so101_speed:.4f}"
             return urllib.parse.urlencode(qp)
-        return _b601_play_query(body)
+        return b601_query
 
     rv_id = record.get("rendezvous_id")
 
@@ -601,10 +610,9 @@ def execute_group_request(body):
 
     with acquire_arm_locks(list(arm_specs.keys())):
         check_stop_epoch(start_epoch, context="group %s" % group_id)
-        if not try_consume_group(group_id):
-            raise GatewayError("plan group %s has already been executed; plan again" % group_id, 409)
-        for pid in record["plans"].values():
-            try_consume_plan(pid)
+        consumed_ok, consume_err = try_consume_group_and_plans(group_id, list(record["plans"].values()))
+        if not consumed_ok:
+            raise GatewayError(consume_err or ("plan group %s has already been executed; plan again" % group_id), 409)
 
         result = multi_arm.execute_group_trajectories(
             group_id,

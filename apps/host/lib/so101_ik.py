@@ -414,6 +414,36 @@ _SO101_SELF_RADII = (0.032, 0.022, 0.020, 0.018, 0.016, 0.018)
 _SO101_SELF_PAIRS = ((0, 3), (0, 4), (0, 5), (1, 5), (2, 5))
 _SO101_BODY_RADIUS_M = 0.018
 _SO101_DESCENT_TOL_M = 5e-4
+# Physical folded HOME_Q6 rests at tip_z ≈ -0.0126 m; refuse any custom home pose
+# that drives the gripper tip below this physical floor.
+_SO101_HOME_MIN_TIP_Z_M = -0.016
+_SO101_MAX_BODY_BELOW_DRAG_M = 0.025
+
+
+def _validate_home_q6(q_target: Iterable[float], label: str = "home pose") -> np.ndarray:
+    """Validate a caller-supplied SO-101 home pose against URDF bounds and physical tip floor."""
+    q_home = np.asarray(list(q_target), dtype=float)
+    if q_home.shape == (5,):
+        q_home = np.append(q_home, float(HOME_Q6[5]))
+    if q_home.shape != (6,) or not np.all(np.isfinite(q_home)):
+        raise ValueError(f"SO-101 {label} must have 5 or 6 finite angles, got {q_target!r}")
+    for j in range(5):
+        lo, hi = float(LIMITS[j, 0]), float(LIMITS[j, 1])
+        if q_home[j] < lo - 1e-6 or q_home[j] > hi + 1e-6:
+            raise ValueError(
+                f"SO-101 {label} motor {j + 1} ({q_home[j]:.4f} rad) outside URDF [{lo:.3f}, {hi:.3f}]"
+            )
+    if q_home[5] < GRIPPER["lower"] - 1e-6 or q_home[5] > GRIPPER["upper"] + 1e-6:
+        raise ValueError(
+            f"SO-101 {label} gripper ({q_home[5]:.4f} rad) outside [{GRIPPER['lower']:.3f}, {GRIPPER['upper']:.3f}]"
+        )
+    tip_z = float(forward(q_home[:5])[2, 3])
+    if not math.isfinite(tip_z) or tip_z < _SO101_HOME_MIN_TIP_Z_M:
+        raise ValueError(
+            f"SO-101 {label} places gripper tip below physical worktop floor "
+            f"({tip_z * 1000.0:.1f} mm < {_SO101_HOME_MIN_TIP_Z_M * 1000.0:.1f} mm)"
+        )
+    return q_home
 
 
 def _validate_finite_range(val, name: str, lo: float, hi: float) -> float:
@@ -435,12 +465,15 @@ def check_so101_waypoints_safe(
     """Sweep emitted SO-101 waypoints for link-capsule worktop clearance and self-collision.
 
     Allows upward non-descending departure from a low start pose (e.g. folded `HOME_Q6`),
-    while refusing any downward dip below the worktop/min_z floor or any self-collision.
+    while refusing any downward dip below the worktop/min_z floor, horizontal dragging
+    with arm links below the worktop, or any self-collision.
     """
     if not waypoints:
         return
     prev_body_z: float | None = None
     prev_tip_z: float | None = None
+    prev_body_xy: list[tuple[float, float]] | None = None
+    body_below_xy_drag = 0.0
     for idx, wp in enumerate(waypoints):
         q5 = np.asarray(wp["q"][:5], dtype=float)
         if q5.shape != (5,) or not np.all(np.isfinite(q5)):
@@ -456,12 +489,25 @@ def check_so101_waypoints_safe(
                 )
         body_z = min(float(pts[k][2]) - _SO101_BODY_RADIUS_M for k in range(2, 6))
         tip_z = float(pts[6][2])
+        cur_body_xy = [(float(pts[k][0]), float(pts[k][1])) for k in range(2, 6)]
         if not (math.isfinite(body_z) and math.isfinite(tip_z)):
             raise ValueError(f"SO-101 {context} waypoint {idx} produced non-finite link heights")
-        if prev_body_z is not None and body_z < 0.0 and body_z < prev_body_z - _SO101_DESCENT_TOL_M:
-            raise ValueError(
-                f"SO-101 {context} waypoint {idx} dips arm body below worktop ({body_z * 1000.0:.1f} mm)"
-            )
+        if prev_body_z is not None and body_z < 0.0:
+            if body_z < prev_body_z - _SO101_DESCENT_TOL_M:
+                raise ValueError(
+                    f"SO-101 {context} waypoint {idx} dips arm body below worktop ({body_z * 1000.0:.1f} mm)"
+                )
+            if prev_body_xy is not None:
+                step_xy = max(
+                    math.hypot(cur_body_xy[k][0] - prev_body_xy[k][0], cur_body_xy[k][1] - prev_body_xy[k][1])
+                    for k in range(len(cur_body_xy))
+                )
+                body_below_xy_drag += step_xy
+                if body_below_xy_drag > _SO101_MAX_BODY_BELOW_DRAG_M:
+                    raise ValueError(
+                        f"SO-101 {context} waypoint {idx} drags arm body horizontally below worktop "
+                        f"({body_below_xy_drag * 1000.0:.1f} mm > {_SO101_MAX_BODY_BELOW_DRAG_M * 1000.0:.1f} mm)"
+                    )
         if prev_tip_z is not None and tip_z < tip_floor_z and tip_z < prev_tip_z - _SO101_DESCENT_TOL_M:
             raise ValueError(
                 f"SO-101 {context} waypoint {idx} descends tip below worktop/min_z floor "
@@ -469,6 +515,11 @@ def check_so101_waypoints_safe(
             )
         prev_body_z = body_z
         prev_tip_z = tip_z
+        prev_body_xy = cur_body_xy
+    if prev_body_z is not None and prev_body_z < -_SO101_DESCENT_TOL_M:
+        raise ValueError(
+            f"SO-101 {context} ends with arm body below worktop ({prev_body_z * 1000.0:.1f} mm)"
+        )
     if require_exit_floor and prev_tip_z is not None and prev_tip_z < tip_floor_z - _SO101_DESCENT_TOL_M:
         raise ValueError(
             f"SO-101 {context} ends with tip below worktop/min_z floor "
@@ -491,21 +542,7 @@ def plan_so101_home(
     gripper_s = _validate_finite_range(gripper_s, "gripper_s", 0.2, 15.0)
     start_delay_s = _validate_finite_range(start_delay_s, "start_delay_s", 0.0, 120.0)
     q_cur, limits_list = _validate_start_q6(start_q6)
-    q_home = np.asarray(list(home_q6), dtype=float)
-    if q_home.shape == (5,):
-        q_home = np.append(q_home, float(HOME_Q6[5]))
-    if q_home.shape != (6,) or not np.all(np.isfinite(q_home)):
-        raise ValueError(f"SO-101 home pose must have 5 or 6 finite angles, got {home_q6!r}")
-    for j in range(5):
-        lo, hi = float(LIMITS[j, 0]), float(LIMITS[j, 1])
-        if q_home[j] < lo - 1e-6 or q_home[j] > hi + 1e-6:
-            raise ValueError(
-                f"SO-101 home pose motor {j + 1} ({q_home[j]:.4f} rad) outside URDF [{lo:.3f}, {hi:.3f}]"
-            )
-    if q_home[5] < GRIPPER["lower"] - 1e-6 or q_home[5] > GRIPPER["upper"] + 1e-6:
-        raise ValueError(
-            f"SO-101 home gripper ({q_home[5]:.4f} rad) outside [{GRIPPER['lower']:.3f}, {GRIPPER['upper']:.3f}]"
-        )
+    q_home = _validate_home_q6(home_q6, label="home pose")
 
     q_start = q_cur.copy()
     waypoints: list[dict] = [{"t": 0.0, "q": [round(float(v), 6) for v in q_cur]}]
@@ -515,8 +552,8 @@ def plan_so101_home(
 
     start_tcp = forward(q_start[:5])[:3, 3].tolist()
     end_tcp = forward(q_cur[:5])[:3, 3].tolist()
-    home_tip_floor = min(float(start_tcp[2]), float(end_tcp[2]), 0.01) - 0.003
-    check_so101_waypoints_safe(waypoints, tip_floor_z=home_tip_floor, require_exit_floor=False, context="return-home")
+    home_tip_floor = max(_SO101_HOME_MIN_TIP_Z_M, min(float(end_tcp[2]), 0.01) - 0.003)
+    check_so101_waypoints_safe(waypoints, tip_floor_z=home_tip_floor, require_exit_floor=True, context="return-home")
     duration_s = waypoints[-1]["t"]
     traj = {
         "format": "rebot-joint-trajectory",
@@ -814,16 +851,19 @@ def plan_so101_trajectory(
     )
 
     if not no_return:
-        q_ret_target = q_start if return_home_q is None else return_home_q
+        if return_home_q is not None:
+            q_ret_target = _validate_home_q6(return_home_q, label="return_home_q")
+        else:
+            q_ret_target = q_start
         ret_start_idx = max(0, len(waypoints) - 1)
         q_cur = _append_return_home(waypoints, q_cur, q_ret_target, move_s, gripper_s, hz_val)
         z_ret_start = float(forward(waypoints[ret_start_idx]["q"][:5])[2, 3])
         z_ret_end = float(forward(q_cur[:5])[2, 3])
-        ret_floor = min(min_z, z_ret_start, z_ret_end) - 0.003
+        ret_floor = max(_SO101_HOME_MIN_TIP_Z_M, min(min_z, z_ret_start, z_ret_end) - 0.003)
         check_so101_waypoints_safe(
             waypoints[ret_start_idx:],
             tip_floor_z=ret_floor,
-            require_exit_floor=False,
+            require_exit_floor=(return_home_q is not None),
             context="return",
         )
 
@@ -1175,11 +1215,20 @@ def inter_arm_path_safe_fallback(
 
     def _validate_wps(wps, n_dof, label):
         parsed = []
+        prev_t = None
         for idx, wp in enumerate(wps):
-            t_val = float(wp["t"])
+            raw_t = wp["t"]
+            if isinstance(raw_t, bool) or not isinstance(raw_t, (int, float)):
+                raise ValueError(f"{label} waypoint {idx} has non-numeric timestamp")
+            t_val = float(raw_t)
             q_arr = np.asarray(wp["q"], dtype=float).reshape(-1)
-            if not math.isfinite(t_val):
-                raise ValueError(f"{label} waypoint {idx} has non-finite timestamp")
+            if not math.isfinite(t_val) or t_val < 0.0:
+                raise ValueError(f"{label} waypoint {idx} has invalid timestamp {raw_t!r}")
+            if prev_t is not None and t_val < prev_t:
+                raise ValueError(
+                    f"{label} waypoint {idx} timestamp {t_val} precedes previous timestamp {prev_t}"
+                )
+            prev_t = t_val
             if q_arr.size < n_dof or not np.all(np.isfinite(q_arr[:n_dof])):
                 raise ValueError(f"{label} waypoint {idx} has invalid or non-finite q")
             parsed.append((t_val, q_arr))

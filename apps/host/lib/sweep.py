@@ -305,6 +305,8 @@ def samples_safe(samples):
                     step_below_xy = dxy
         if cur_cap < CLEARANCE:
             below_xy_drag += step_below_xy
+            if below_xy_drag > MAX_BELOW_CLEARANCE_DRAG_M:
+                return False
             if cur_cap <= prev_cap + DESCENT_NOISE_M:
                 flat_below_xy_drag += step_below_xy
                 if flat_below_xy_drag > MAX_FLAT_BELOW_DRAG_M:

@@ -860,15 +860,55 @@ async def handle_execute_group(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
     if not isinstance(body, dict):
         raise web.HTTPBadRequest(text="body must be a JSON object")
+    req_shadow = parse_strict_bool(body, "shadow", default=False)
+    allow_rig_mismatch = parse_strict_bool(body, "allow_rig_mismatch", default=False)
+    is_shadow = req_shadow or (os.environ.get("REBOT_SHADOW", "0") == "1")
+    start_epoch = get_stop_epoch(app)
+
     group_id = str(body.get("group_id") or "").strip()
     if not group_id:
         raise web.HTTPBadRequest(text="'group_id' is required")
 
+    rec_group = (app.get("recent_plan_groups") or {}).get(group_id) or {}
+    if not is_shadow and rec_group.get("rig_mismatch") and not allow_rig_mismatch:
+        return web.json_response(
+            {
+                "ok": False,
+                "group_id": group_id,
+                "executed": False,
+                "rig_match": False,
+                "error": (
+                    "refusing live execution: group %s was planned from a rig-mismatched skill/task "
+                    "(pass allow_rig_mismatch=true to override)" % group_id
+                ),
+            },
+            status=409,
+        )
+
     sid = request.headers.get("X-Rebot-Session", "")
-    recorders, record_wall = await asyncio.to_thread(_start_group_recorders, app)
+    recorders: list[tuple[str, object]] = []
+    record_wall: float | None = None
+    if not is_shadow:
+        recorders, record_wall = await asyncio.to_thread(_start_group_recorders, app)
     recordings: dict = {}
     try:
-        status, payload = await _hook("planner_call", planner_call)(app, "/execute_group", body, timeout=360, sid=sid)
+        if not is_shadow and get_stop_epoch(app) != start_epoch:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "group_id": group_id,
+                    "executed": False,
+                    "stopped": True,
+                    "error": "aborted group execution: emergency /stop was triggered before launch",
+                },
+                status=409,
+            )
+        forward_body = dict(body)
+        if is_shadow:
+            forward_body["shadow"] = True
+        status, payload = await _hook("planner_call", planner_call)(
+            app, "/execute_group", forward_body, timeout=360, sid=sid
+        )
     finally:
         if recorders:
             recordings = await asyncio.to_thread(
@@ -1090,6 +1130,7 @@ async def handle_execute(request: web.Request) -> web.Response:
     if not isinstance(body, dict):
         raise web.HTTPBadRequest(text="body must be a JSON object")
     req_shadow = parse_strict_bool(body, "shadow", default=False)
+    allow_rig_mismatch = parse_strict_bool(body, "allow_rig_mismatch", default=False)
     host_shadow = os.environ.get("REBOT_SHADOW", "0") == "1"
     is_shadow = req_shadow or host_shadow
     start_epoch = get_stop_epoch(app)
@@ -1098,6 +1139,22 @@ async def handle_execute(request: web.Request) -> web.Response:
     plan_id = str(body.get("id") or "")
     req_arm = str(body.get("arm") or "").strip().lower()
     resolved_arm = _resolve_plan_arm_for_execute(app, plan_id, req_arm)
+
+    rec_plan = (app.get("recent_plans") or {}).get(plan_id) or {}
+    if not is_shadow and rec_plan.get("rig_mismatch") and not allow_rig_mismatch:
+        return web.json_response(
+            {
+                "ok": False,
+                "id": plan_id,
+                "executed": False,
+                "rig_match": False,
+                "error": (
+                    "refusing live execution: plan %s was created from a rig-mismatched skill/task "
+                    "(pass allow_rig_mismatch=true to override)" % plan_id
+                ),
+            },
+            status=409,
+        )
 
     # Durable execute -> oracle (PG mode with an activity service configured).
     # The graph owns the whole chain: claim the play (at-most-once), run the

@@ -519,6 +519,20 @@ def is_plan_consumed(plan_id: str) -> bool:
         return str(plan_id or "") in _CONSUMED_PLANS
 
 
+def parse_optional_speed(body, key: str = "speed", *, min_val: float = 0.05, max_val: float = 2.0) -> float | None:
+    """Strictly parse an optional positive finite speed multiplier (reject bool/NaN/Inf/out-of-range)."""
+    if not isinstance(body, dict) or key not in body or body[key] is None:
+        return None
+    raw = body[key]
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise GatewayError("'%s' must be a finite number in [%s, %s]" % (key, min_val, max_val), 400)
+    val = float(raw)
+    import math as _math
+    if not _math.isfinite(val) or val < min_val or val > max_val:
+        raise GatewayError("'%s' must be a finite number in [%s, %s]" % (key, min_val, max_val), 400)
+    return val
+
+
 def try_consume_group(group_id: str) -> bool:
     """Atomically mark a plan group consumed; return False if already consumed."""
     gid = str(group_id or "")
@@ -529,6 +543,28 @@ def try_consume_group(group_id: str) -> bool:
             return False
         _bounded_put(_CONSUMED_GROUPS, gid, time.time())
         return True
+
+
+def try_consume_group_and_plans(group_id: str, plan_ids) -> tuple[bool, str | None]:
+    """Atomically consume a group and all its member plans iff NONE have been executed yet."""
+    gid = str(group_id or "")
+    if not gid:
+        return False, "invalid group id"
+    pids = [str(p or "") for p in (plan_ids or ()) if str(p or "")]
+    with _PLAN_META_LOCK:
+        if gid in _CONSUMED_GROUPS:
+            return False, "plan group %s has already been executed; plan again" % gid
+        for pid in pids:
+            if pid in _CONSUMED_PLANS:
+                return (
+                    False,
+                    "member plan %s of group %s has already been executed; plan again" % (pid, gid),
+                )
+        now = time.time()
+        _bounded_put(_CONSUMED_GROUPS, gid, now)
+        for pid in pids:
+            _bounded_put(_CONSUMED_PLANS, pid, now)
+        return True, None
 
 
 def mark_plan_dry_run_only(plan_id: str) -> None:

@@ -138,9 +138,11 @@ async def _replay_sequence_spec(
     sid: str = "",
     arm_id: str = "b601",
     stop_epoch: int | None = None,
+    rig_mismatch: bool = False,
 ) -> tuple[int, dict]:
     """Re-plan a world-frame target spec via `/plan` and optionally execute it."""
     expected_epoch = get_stop_epoch(app) if stop_epoch is None else int(stop_epoch)
+    is_shadow = os.environ.get("REBOT_SHADOW", "0") == "1"
     arm_id = str(arm_id or "b601").strip().lower() or "b601"
     body = {"targets": targets, "options": dict(options or {}), "arm": arm_id}
     prepared, err_422 = _prepare_arm_sequence_body(app, body, arm_id=arm_id, frame="world")
@@ -163,7 +165,7 @@ async def _replay_sequence_spec(
         }
 
     plan_id = str(plan_payload["id"])
-    _remember_plan(app, plan_id, planner_targets, plan_options, arm_id=arm_id)
+    _remember_plan(app, plan_id, planner_targets, plan_options, arm_id=arm_id, rig_mismatch=rig_mismatch)
     can_execute = bool(app["execute"] and plan_payload.get("execute", True))
     if not execute:
         return 200, {
@@ -171,14 +173,14 @@ async def _replay_sequence_spec(
             "plan": plan_payload,
             "plan_id": plan_id,
             "executed": False,
-            "can_execute": can_execute,
+            "can_execute": can_execute and not rig_mismatch,
         }
     if not app["execute"]:
         return 403, {
             "ok": False, "stage": "execute", "plan_id": plan_id, "executed": False,
             "error": "execution is disabled on this host (REBOT_EXECUTE=1 to allow it)",
         }
-    if get_stop_epoch(app) != expected_epoch:
+    if not is_shadow and get_stop_epoch(app) != expected_epoch:
         return 409, {
             "ok": False,
             "stage": "execute",
@@ -202,6 +204,7 @@ async def _replay_sequence_spec(
         and workflow_url
         and CAPTURE_ID.match(plan_id)
         and not has_custom_grip
+        and not is_shadow
     ):
         pg_bridge.ensure_substrate_path()
         import execute_workflow
@@ -234,7 +237,20 @@ async def _replay_sequence_spec(
     exec_req = {"id": plan_id}
     if arm_id != "b601":
         exec_req["arm"] = arm_id
+    if is_shadow:
+        exec_req["shadow"] = True
     e_status, e_payload = await _hook("planner_call", planner_call)(app, "/execute", exec_req, timeout=360, sid=sid)
+    if is_shadow:
+        shadow_ok = bool(e_status == 200 and e_payload.get("ok"))
+        return (200 if shadow_ok else (e_status if e_status >= 400 else 502)), {
+            "ok": shadow_ok,
+            "plan": plan_payload,
+            "plan_id": plan_id,
+            "executed": False,
+            "shadow": True,
+            "audit": e_payload.get("audit"),
+            "error": None if shadow_ok else (e_payload.get("error") or "shadow audit failed"),
+        }
     executed_ok = bool(e_status == 200 and e_payload.get("ok") and e_payload.get("executed"))
     effect = e_payload.get("effect") or oracle_vision.summarize_effect(None)
     _remember_execution(app, plan_id, ok=executed_ok, executed=executed_ok, effect=effect)
@@ -258,9 +274,11 @@ async def _replay_group_spec(
     execute: bool,
     sid: str = "",
     stop_epoch: int | None = None,
+    rig_mismatch: bool = False,
 ) -> tuple[int, dict]:
     """Re-plan a multi-arm group spec via `/plan_group` and optionally execute it."""
     expected_epoch = get_stop_epoch(app) if stop_epoch is None else int(stop_epoch)
+    is_shadow = os.environ.get("REBOT_SHADOW", "0") == "1"
     planner_arms = {}
     prepared_by_arm = {}
     for arm_id, arm_spec in arms_spec.items():
@@ -296,7 +314,8 @@ async def _replay_group_spec(
         return p_status, out
 
     group_id = str(plan_payload["group_id"])
-    _remember_plan_group(app, group_id, sync_mode, "world", prepared_by_arm, plan_payload)
+    _remember_plan_group(app, group_id, sync_mode, "world", prepared_by_arm, plan_payload,
+                         rig_mismatch=rig_mismatch)
     can_execute = bool(app["execute"] and plan_payload.get("execute", True))
     if not execute:
         return 200, {
@@ -307,7 +326,7 @@ async def _replay_group_spec(
             "summaries": plan_payload.get("summaries") or {},
             "inter_arm": plan_payload.get("inter_arm"),
             "executed": False,
-            "can_execute": can_execute,
+            "can_execute": can_execute and not rig_mismatch,
         }
     if not can_execute:
         return 403, {
@@ -316,7 +335,7 @@ async def _replay_group_spec(
             "executed": False,
             "error": "execution is disabled on this host (REBOT_EXECUTE=1 to allow it)",
         }
-    if get_stop_epoch(app) != expected_epoch:
+    if not is_shadow and get_stop_epoch(app) != expected_epoch:
         return 409, {
             "ok": False,
             "stage": "execute_group",
@@ -326,9 +345,26 @@ async def _replay_group_spec(
             "error": "aborted group replay: emergency /stop was triggered before launch",
         }
 
+    exec_group_req = {"group_id": group_id}
+    if is_shadow:
+        exec_group_req["shadow"] = True
     e_status, e_payload = await _hook("planner_call", planner_call)(
-        app, "/execute_group", {"group_id": group_id}, timeout=360, sid=sid
+        app, "/execute_group", exec_group_req, timeout=360, sid=sid
     )
+    if is_shadow:
+        shadow_ok = bool(e_status == 200 and e_payload.get("ok"))
+        return (200 if shadow_ok else (e_status if e_status >= 400 else 502)), {
+            "ok": shadow_ok,
+            "group_id": group_id,
+            "sync": e_payload.get("sync", sync_mode),
+            "plans": plan_payload.get("plans") or {},
+            "summaries": plan_payload.get("summaries") or {},
+            "inter_arm": plan_payload.get("inter_arm"),
+            "executed": False,
+            "shadow": True,
+            "audit": e_payload.get("audit"),
+            "error": None if shadow_ok else (e_payload.get("error") or "shadow audit failed"),
+        }
     executed_ok = bool(e_status == 200 and e_payload.get("ok") and e_payload.get("executed"))
     effect = e_payload.get("effect") or oracle_vision.summarize_effect(None)
     _remember_execution(app, group_id, ok=executed_ok, executed=executed_ok, effect=effect)
@@ -530,7 +566,8 @@ async def handle_library_skill_replay(request: web.Request) -> web.Response:
     except library_mod.LibraryError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
-    if execute and _skill_rig_mismatch(skill) and not allow_rig_mismatch:
+    is_rig_mismatch = _skill_rig_mismatch(skill) and not allow_rig_mismatch
+    if execute and is_rig_mismatch:
         return web.json_response(
             {
                 "ok": False,
@@ -558,6 +595,7 @@ async def handle_library_skill_replay(request: web.Request) -> web.Response:
         sid=sid,
         arm_id=skill_arm,
         stop_epoch=start_epoch,
+        rig_mismatch=is_rig_mismatch,
     )
     if execute and not res.get("stopped"):
         eff = res.get("effect") or {}
@@ -674,32 +712,39 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
     except library_mod.LibraryError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
-    if execute and not allow_rig_mismatch:
-        mismatched = [
-            str(sk.get("name") or sk.get("skill_id"))
-            for sk in skills_map.values()
-            if _skill_rig_mismatch(sk)
-        ]
-        if mismatched:
-            return web.json_response(
-                {
-                    "ok": False,
-                    "executed": False,
-                    "task_id": task["task_id"],
-                    "task_name": task["name"],
-                    "rig_match": False,
-                    "mismatched_skills": mismatched,
-                    "error": (
-                        "refusing live execution: skill(s) %s were saved under a different rig calibration "
-                        "(pass allow_rig_mismatch=true to override)" % ", ".join(mismatched)
-                    ),
-                },
-                status=409,
-            )
+    mismatched = [
+        str(sk.get("name") or sk.get("skill_id"))
+        for sk in skills_map.values()
+        if _skill_rig_mismatch(sk)
+    ]
+    is_rig_mismatch = bool(mismatched) and not allow_rig_mismatch
+    if execute and is_rig_mismatch:
+        return web.json_response(
+            {
+                "ok": False,
+                "executed": False,
+                "task_id": task["task_id"],
+                "task_name": task["name"],
+                "rig_match": False,
+                "mismatched_skills": mismatched,
+                "error": (
+                    "refusing live execution: skill(s) %s were saved under a different rig calibration "
+                    "(pass allow_rig_mismatch=true to override)" % ", ".join(mismatched)
+                ),
+            },
+            status=409,
+        )
 
     # Multi-arm group mode (`simultaneous` or `rendezvous`): group step skills by arm_id
     # and run through `/plan_group` + `/execute_group` with parry3d inter-arm checking.
     if task["mode"] in ("simultaneous", "rendezvous"):
+        import math as _math
+        raw_clr = body.get("min_clearance_m", 0.015)
+        if isinstance(raw_clr, bool) or not isinstance(raw_clr, (int, float)):
+            raise web.HTTPBadRequest(text="'min_clearance_m' must be a non-negative finite number")
+        min_clr = float(raw_clr)
+        if not _math.isfinite(min_clr) or min_clr < 0.0:
+            raise web.HTTPBadRequest(text="'min_clearance_m' must be a non-negative finite number")
         try:
             grouped = library_mod.group_task_skills_by_arm(skills_map, task["steps"])
         except (library_mod.LibraryError, library_mod.LibraryNotFound) as exc:
@@ -708,10 +753,11 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
             app,
             grouped["arms"],
             sync_mode=task["mode"],
-            min_clearance_m=float(body.get("min_clearance_m", 0.015)),
+            min_clearance_m=min_clr,
             execute=execute,
             sid=sid,
             stop_epoch=start_epoch,
+            rig_mismatch=is_rig_mismatch,
         )
         overall_ok = bool(res.get("ok"))
         if execute and not res.get("stopped"):
@@ -722,6 +768,7 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
             "task_id": task["task_id"],
             "task_name": task["name"],
             "mode": task["mode"],
+            "rig_match": not bool(mismatched),
             "executed": bool(res.get("executed")),
             "stopped": bool(res.get("stopped")),
             "group_id": res.get("group_id"),
@@ -750,6 +797,7 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
             sid=sid,
             arm_id=fused_arm,
             stop_epoch=start_epoch,
+            rig_mismatch=is_rig_mismatch,
         )
         overall_ok = bool(res.get("ok"))
         if execute and not res.get("stopped"):
@@ -763,6 +811,7 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
             "task_id": task["task_id"],
             "task_name": task["name"],
             "mode": "chained",
+            "rig_match": not bool(mismatched),
             "arm_id": fused_arm,
             "executed": bool(res.get("executed")),
             "stopped": bool(res.get("stopped")),
@@ -845,6 +894,7 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
                     sid=sid,
                     arm_id=skill_arm,
                     stop_epoch=start_epoch,
+                    rig_mismatch=is_rig_mismatch,
                 )
                 if (last_status == 409 and last_res.get("stopped")) or _is_stopped():
                     stopped = True
@@ -913,6 +963,7 @@ async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
         "task_id": task["task_id"],
         "task_name": task["name"],
         "mode": "sequential",
+        "rig_match": not bool(mismatched),
         "executed": any_executed,
         "stopped": stopped,
         "completed_steps": sum(1 for r in step_results if r["ok"]),

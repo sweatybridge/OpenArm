@@ -508,8 +508,13 @@ def chain_series(poses, seconds, control_hz=None, radius=None):
     """
     samples, arc = _chain_path(poses, radius)
     total = float(arc[-1])
-    hz = float(DEFAULT_HZ if control_hz is None else control_hz)
-    count = max(2, int(round(max(0.2, float(seconds)) * hz)))
+    hz = _validate_hz(DEFAULT_HZ if control_hz is None else control_hz)
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        raise ValueError("chain_series seconds must be a finite positive number, got %r" % (seconds,))
+    dur_s = float(seconds)
+    if not math.isfinite(dur_s) or dur_s <= 0.0:
+        raise ValueError("chain_series seconds must be finite and > 0, got %r" % (seconds,))
+    count = max(2, int(round(max(0.2, dur_s) * hz)))
     duration = count / hz
     out = []
     for index in range(1, count + 1):
@@ -578,8 +583,10 @@ def validate(payload):
         times.append(float(point["t"]))
     if not all(np.isfinite(times)):
         raise ValueError("a waypoint time is not finite")
-    if any(b < a for a, b in zip(times, times[1:])):
-        raise ValueError("waypoint times are not monotonic")
+    if times[0] < 0.0:
+        raise ValueError("waypoint 0 time must be >= 0, got %r" % (times[0],))
+    if any(b <= a for a, b in zip(times, times[1:])):
+        raise ValueError("waypoint times must be strictly increasing")
 
     limits = payload.get("limits")
     if not isinstance(limits, (list, tuple)) or len(limits) != len(ids):

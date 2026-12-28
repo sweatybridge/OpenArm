@@ -36,11 +36,11 @@ import workflow_service  # noqa: E402
 act_execute = importlib.import_module("activities.execute")
 
 
-def _load_blend_rotation():
+def _load_pinocchio_common():
     import importlib.util
     try:
         from pinocchio_plan import common as pp_common
-        return pp_common.blend_rotation
+        return pp_common
     except ModuleNotFoundError:
         fake_pin = types.ModuleType("pinocchio")
         fake_pkg = types.ModuleType("reBotArm_control_py")
@@ -62,7 +62,11 @@ def _load_blend_rotation():
             },
         ):
             spec.loader.exec_module(mod)
-            return mod.blend_rotation
+            return mod
+
+
+def _load_blend_rotation():
+    return _load_pinocchio_common().blend_rotation
 
 
 def _make_activity_cfg(**overrides) -> act_common.ActivityConfig:
@@ -342,6 +346,211 @@ class TestKinematicsAndSubstrateSafety(unittest.TestCase):
         sql = (SUBSTRATE / "migrations" / "0004_workflows.sql").read_text(encoding="utf-8")
         self.assertIn("evidence_execution_one_playing_per_arm", sql)
         self.assertIn("other.arm_id = e.arm_id", sql)
+
+    # Round 2 P1-1: Worktop recovery horizontal drag bypass when exiting clearance on final sample
+    def test_r2_p1_1_worktop_below_clearance_drag_rejected_even_if_final_sample_clears(self):
+        q_low = np.array([2.0, 1.5381, 0.5924, -0.5987, 0.0621, -1.9781], dtype=float)
+        q_high = np.array([0.5, 1.15, 0.5924, -0.5987, 0.0621, -1.9781], dtype=float)
+        self.assertFalse(sweep.path_safe(q_low, q_high))
+
+    # Round 2 P1-2: SO-101 custom home_q / return_home_q underground floor & bounds validation
+    def test_r2_p1_2_so101_custom_underground_home_and_return_home_rejected(self):
+        # q5 puts tip_z around -0.050 m (underground) while remaining inside URDF limits
+        q_underground = [0.0, 0.3651, 0.5343, 0.649, -0.0008, 0.0]
+        with self.assertRaises(ValueError):
+            so101_ik.plan_so101_home(so101_ik.HOME_Q6, home_q6=q_underground)
+        with self.assertRaises(ValueError):
+            so101_ik.plan_so101_trajectory(
+                so101_ik.HOME_Q6,
+                [{"tip": [0.22, 0.0, 0.10]}],
+                return_home_q=q_underground,
+            )
+        # Out-of-URDF-bounds return_home_q must raise rather than silently clipping
+        with self.assertRaises(ValueError):
+            so101_ik.plan_so101_trajectory(
+                so101_ik.HOME_Q6,
+                [{"tip": [0.22, 0.0, 0.10]}],
+                return_home_q=[99.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            )
+        # Default HOME_Q6 must still succeed cleanly
+        ok_home = so101_ik.plan_so101_home([0.0, -0.4, 0.5, 0.2, 0.0, 0.1])
+        self.assertGreaterEqual(len(ok_home["waypoints"]), 2)
+
+    # Round 2 P1-3: Non-monotonic / negative timestamps in inter-arm sweeps rejected
+    def test_r2_p1_3_inter_arm_rejects_non_monotonic_and_negative_timestamps(self):
+        bad_b = {"waypoints": [{"t": 0.0, "q": [0.0] * 7}, {"t": 5.0, "q": [0.1] * 7}, {"t": 0.0, "q": [0.0] * 7}]}
+        ok_s = {"waypoints": [{"t": 0.0, "q": [0.0] * 6}, {"t": 1.0, "q": [0.0] * 6}]}
+        with self.assertRaises(ValueError):
+            multi_arm.check_inter_arm_trajectories(bad_b, ok_s)
+        with self.assertRaises(ValueError):
+            so101_ik.inter_arm_path_safe_fallback(
+                bad_b, (0.0, 0.0, 0.0, 0.0), ok_s, (0.5, 0.0, 0.0, 0.0)
+            )
+        neg_b = {"waypoints": [{"t": -0.5, "q": [0.0] * 7}, {"t": 1.0, "q": [0.0] * 7}]}
+        with self.assertRaises(ValueError):
+            multi_arm.check_inter_arm_trajectories(neg_b, ok_s)
+
+    # Round 2 P1-4: execute_group_trajectories stops partner promptly AND sweeps timed-out arm
+    def test_r2_p1_4_execute_group_periodic_stop_all_arms_on_fast_failure(self):
+        stop_calls = []
+        arm_b_stopped = threading.Event()
+        arm_b_started = threading.Event()
+
+        def fake_req(spec, method, path, body=None, timeout=30.0):
+            if path == "/stop":
+                stop_calls.append(spec.arm_id)
+                if spec.arm_id == "so101":
+                    arm_b_stopped.set()
+                return 200, {"ok": True}
+            if spec.arm_id == "b601":
+                raise RuntimeError("timed out waiting for b601")
+            # Simulate arm B entering /play AFTER arm A's initial /stop already ran
+            time.sleep(0.05)
+            arm_b_started.set()
+            stopped = arm_b_stopped.wait(timeout=2.0)
+            return 200, {"ok": False, "stopped": stopped, "executed": False, "error": "stopped by periodic sweep"}
+
+        specs = {
+            "b601": multi_arm.ArmSpec(arm_id="b601", kind="b601", edge_url="http://127.0.0.1:18081", edge_token="", base_pose=(0.0, 0.0, 0.0, 0.0)),
+            "so101": multi_arm.ArmSpec(arm_id="so101", kind="so101", edge_url="http://127.0.0.1:18082", edge_token="", base_pose=(0.5, 0.0, 0.0, 0.0)),
+        }
+        trajs = {
+            "b601": {"waypoints": [{"t": 0.0, "q": [0.0] * 7}]},
+            "so101": {"waypoints": [{"t": 0.0, "q": [0.0] * 6}]},
+        }
+        with mock.patch.object(multi_arm, "arm_edge_request", side_effect=fake_req):
+            t0 = time.monotonic()
+            res = multi_arm.execute_group_trajectories(
+                "grp-r2", "simultaneous", specs, trajs, play_query_for=lambda _s: ""
+            )
+            elapsed = time.monotonic() - t0
+        self.assertFalse(res["ok"])
+        self.assertTrue(arm_b_started.is_set())
+        self.assertTrue(arm_b_stopped.is_set())
+        self.assertLess(elapsed, 1.5)
+        # Both partner AND timed-out arm must receive /stop
+        self.assertIn("b601", stop_calls)
+        self.assertIn("so101", stop_calls)
+
+    # Round 2 P1-5: Substrate arm_id verification, verified E-Stop status, BaseException cleanup, SQL checks
+    def test_r2_p1_5_substrate_stop_status_arm_id_and_sql_guards(self):
+        act_common = importlib.import_module("activities.common")
+        act_execute = importlib.import_module("activities.execute")
+        cfg = dataclasses.replace(
+            act_common.ActivityConfig.from_env(REPO_ROOT),
+            dry=False,
+            execute=True,
+            planner="http://127.0.0.1:8000",
+        )
+        # stop_active_execution must return False on HTTP 502 (not True!)
+        with act_execute._ACTIVE_PLAY_LOCK:
+            act_execute._ACTIVE_PLAY_CFG = cfg
+        try:
+            with mock.patch.object(act_execute, "http_json", return_value=(502, {"ok": False, "error": "down"})):
+                self.assertFalse(act_execute.stop_active_execution())
+            with mock.patch.object(act_execute, "http_json", return_value=(200, {"ok": True})):
+                self.assertTrue(act_execute.stop_active_execution())
+        finally:
+            with act_execute._ACTIVE_PLAY_LOCK:
+                act_execute._ACTIVE_PLAY_CFG = None
+
+        # BaseException must still call store.execution_fail and send /stop with arm="all"
+        sent = []
+        failed = []
+
+        class _Store:
+            def execution_claim_play(self, _eid):
+                return True
+
+            def execution_get(self, _eid):
+                return {"exec_id": "e1", "plan_id": "p1", "arm_id": "b601", "status": "playing"}
+
+            def plan_fetch(self, _pid, _max_age):
+                return {"expired": False, "bytes": b'{"waypoints":[]}'}
+
+            def execution_fail(self, eid, reason):
+                failed.append((eid, reason))
+
+        def _boom(url, body, **_kw):
+            sent.append((url, body))
+            if url.endswith("/execute"):
+                raise KeyboardInterrupt("sigint mid-play")
+            return 200, {"ok": True}
+
+        with (
+            mock.patch.object(act_execute, "http_json", side_effect=_boom),
+            mock.patch.object(act_execute, "_plan_grasp_check_spec", return_value=None),
+            mock.patch.object(act_execute, "_start_recorder", return_value=(None, None, None)),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                act_execute.execute(_Store(), cfg, "e1", threading.Lock())
+        self.assertEqual(sent[0][1].get("arm"), "b601")
+        self.assertTrue(any(u.endswith("/stop") for u, _ in sent))
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0][0], "e1")
+
+        sql = (SUBSTRATE / "migrations" / "0004_workflows.sql").read_text(encoding="utf-8")
+        self.assertIn("plan_arm_id <> p_arm_id", sql)
+        self.assertIn("reaped stale playing lock past record_deadline", sql)
+
+    # Round 2 P1-6: pinocchio_plan strict start-pose excursion and workspace bounds
+    def test_r2_p1_6_pinocchio_common_start_pose_and_workspace_bounds(self):
+        pcommon = _load_pinocchio_common()
+        lower = np.array([-1.0] * 6)
+        upper = np.array([1.0] * 6)
+        # Small park sag (10 mrad) is clamped cleanly
+        clamped = pcommon.clamp_start_pose_strict(np.array([-1.01, 0.0, 0.0, 0.0, 0.0, 0.0]), lower, upper)
+        self.assertAlmostEqual(float(clamped[0]), -1.0)
+        # Severe excursion (200 mrad) is refused
+        with self.assertRaises(pcommon.PlanError):
+            pcommon.clamp_start_pose_strict(np.array([-1.20, 0.0, 0.0, 0.0, 0.0, 0.0]), lower, upper)
+        # Non-finite posture / point rejected
+        with self.assertRaises(pcommon.PlanError):
+            pcommon.posture({"ids": [1, 2, 3, 4, 5, 6, 7], "q": [0.0, float("nan"), 0.0, 0.0, 0.0, 0.0, 0.0]})
+        with self.assertRaises(pcommon.PlanError):
+            pcommon.validate_target_meta({"format": "rebot-target", "point": [0.3, 0.0, float("nan")]})
+        # Negative or NaN workspace bounds rejected
+        for bad_kw in (
+            {"min_z": -0.1, "max_z": 0.9, "max_reach": 0.7},
+            {"min_z": float("nan"), "max_z": 0.9, "max_reach": 0.7},
+            {"min_z": 0.5, "max_z": 0.4, "max_reach": 0.7},
+            {"min_z": 0.05, "max_z": 0.9, "max_reach": float("nan")},
+        ):
+            with self.assertRaises(pcommon.PlanError):
+                pcommon.validate_workspace_bounds(types.SimpleNamespace(**bad_kw))
+
+    # Round 2 P1-7 & P1-8: verify_marker distance cap, traj.chain_series duration, traj.validate strict timestamps
+    def test_r2_p1_7_and_8_calibration_distance_and_traj_duration_timestamp_guards(self):
+        v_far = auto_calibrate.verify_marker(
+            {"rms_px": 0.5, "side_px": 100.0, "grazing_deg": 10.0},
+            camera_at=[0.0, 0.0, ex.MAX_CAMERA_M + 2.0],
+        )
+        self.assertFalse(v_far["ok"])
+
+        p0 = np.zeros(7)
+        p1 = np.array([0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        for bad_sec in (float("nan"), -1.0, 0.0, True):
+            with self.assertRaises(ValueError):
+                traj.chain_series([p0, p1], bad_sec)
+
+        limits = [[-2.0, 2.0]] * 7
+        base = {
+            "format": traj.FORMAT,
+            "ids": [1, 2, 3, 4, 5, 6, 7],
+            "limits": limits,
+            "waypoints": [
+                {"t": -0.1, "q": [0.0] * 7},
+                {"t": 0.1, "q": [0.01] * 7},
+            ],
+        }
+        with self.assertRaises(ValueError):
+            traj.validate(base)
+        dup_t = dict(base, waypoints=[
+            {"t": 0.0, "q": [0.0] * 7},
+            {"t": 0.0, "q": [0.05] * 7},
+        ])
+        with self.assertRaises(ValueError):
+            traj.validate(dup_t)
 
 
 if __name__ == "__main__":

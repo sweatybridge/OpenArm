@@ -168,25 +168,40 @@ def _is_loopback_host(host: str) -> bool:
     return h in ("127.0.0.1", "localhost", "::1")
 
 
-def _stop_planner_on_shutdown() -> None:
+def _stop_planner_on_shutdown() -> bool:
+    stopped = False
+    active_exec_id = None
     try:
-        from activities.execute import stop_active_execution
+        from activities.execute import active_execution_id, stop_active_execution
+        active_exec_id = active_execution_id()
         if stop_active_execution():
-            return
+            stopped = True
     except Exception:  # noqa: BLE001
         pass
-    if CFG.dry or not CFG.planner:
-        return
-    try:
-        from activities.common import http_json
-        http_json(
-            CFG.planner.rstrip("/") + "/stop",
-            {"arm": "all"},
-            timeout=3.0,
-            token=CFG.planner_token,
-        )
-    except Exception:  # noqa: BLE001
-        pass
+    if not stopped and not CFG.dry and CFG.planner:
+        try:
+            from activities.common import http_json
+            status, payload = http_json(
+                CFG.planner.rstrip("/") + "/stop",
+                {"arm": "all"},
+                timeout=3.0,
+                token=CFG.planner_token,
+            )
+            stopped = (status == 200 and isinstance(payload, dict) and payload.get("ok") is not False)
+            if not stopped:
+                print(
+                    f"workflow_service shutdown: E-Stop failed ({status}): {payload}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        except Exception as exc:  # noqa: BLE001
+            print(f"workflow_service shutdown: E-Stop error: {exc}", file=sys.stderr, flush=True)
+    if active_exec_id and STORE is not None:
+        try:
+            STORE.execution_fail(active_exec_id, "workflow_service shutdown")
+        except Exception:  # noqa: BLE001
+            pass
+    return stopped
 
 
 def main():
