@@ -10,14 +10,12 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
 from pathlib import Path
 
-import b601_ik
 import object_priors
 import pg_bridge
+from plan_options import Options as _GatewayOptions
 import sweep
-import traj
 
 HERE = Path(__file__).resolve().parent.parent
 ROOT = HERE.parent
@@ -94,44 +92,6 @@ def _file_planner():
         import plan_to_target as mod
         _planner_mod = mod
     return _planner_mod
-
-
-@dataclass
-class _GatewayOptions:
-    """Pure-Python option schema matching plan_to_target.Options (no Pinocchio needed)."""
-    hz: float = field(default_factory=lambda: traj.DEFAULT_HZ)
-    approach: float = 0.06
-    approach_s: float = 3.0
-    slide_s: float = 1.5
-    grasp_q: float = 2.0
-    close_width_mm: float | None = None
-    open_q: float = field(default_factory=lambda: b601_ik.GRIPPER["motor7_open"])
-    grasp_s: float = 1.2
-    hold_s: float = 0.6
-    lift: float = 0.10
-    lift_s: float = 1.5
-    return_s: float = 3.0
-    hover: bool = False
-    hover_m: float = field(default_factory=lambda: sweep.DEFAULT_MIN_Z)
-    tip_m: float = 0.0
-    tool_axis: str = "current"
-    entry: str = "auto"
-    yaw: float = 0.0
-    payload: float = 0.0
-    min_z: float = field(default_factory=lambda: sweep.DEFAULT_MIN_Z)
-    max_z: float = 0.95
-    max_reach: float = 0.75
-    no_return: bool = False
-    unpark_j2: float = 0.0
-    unpark_j3: float = 8.0
-    unpark_s: float = 2.0
-    ik_pos_tol: float = 0.002
-    ik_angle_tol: float = 0.5
-    urdf: str = ""
-    quiet: bool = False
-    extra: dict = field(default_factory=dict)
-    kp_spec: str = ""
-    calib_dir: str = ""
 
 
 class GatewayError(Exception):

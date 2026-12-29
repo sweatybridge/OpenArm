@@ -44,18 +44,12 @@ PROBE_KINDS = (
 
 
 @dataclass(frozen=True)
-class GeneralProbeThresholds:
-    # twist_resistance
-    twist_free_spin_nm: float = 0.12
+class GeneralProbeThresholds(uncap_probe.ProbeThresholds):
+    # twist_resistance (free_spin_tq6_nm inherited from ProbeThresholds)
     twist_jam_torque_nm: float = 1.80
     twist_jam_follow_rad: float = 0.08
-    # grasp_lift
+    # grasp_lift (heavy tau, follow error, SO-101 delta, and jaw hold inherited from ProbeThresholds)
     grasp_light_tau_nm: float = 0.50
-    grasp_heavy_tau_nm: float = 1.20
-    grasp_stuck_follow_rad: float = 0.06
-    grasp_so101_delta_pct: float = 8.0
-    grasp_hold_min_torque_nm: float = 0.45
-    grasp_hold_min_jaw_rad: float = 0.15
     # press_contact
     press_contact_tau_nm: float = 0.35
     press_click_drop_nm: float = 0.25
@@ -486,13 +480,13 @@ def evaluate_twist_resistance(
     ferr_peak = round(max(j6_ferr), 4)
     med_j7_meas = round(float(np.median(j7_meas)), 3)
     med_j7_tq = round(float(np.median(j7_tq)), 3)
-    free_spin = tq6_mean <= thresh.twist_free_spin_nm
+    free_spin = tq6_mean <= thresh.free_spin_tq6_nm
 
     t0, t1 = windows["twist"]
     had_slip = _had_slip_in_window(telemetry, t0, t1)
     jaw_held = (
-        med_j7_meas >= thresh.grasp_hold_min_jaw_rad
-        and med_j7_tq >= thresh.grasp_hold_min_torque_nm
+        med_j7_meas >= thresh.cap_hold_min_jaw_rad
+        and med_j7_tq >= thresh.cap_hold_min_torque_nm
         and not had_slip
     )
 
@@ -728,21 +722,21 @@ def evaluate_grasp_lift(
     t0, t1 = windows["lift"]
     had_slip = _had_slip_in_window(telemetry, t0, t1)
     held = (
-        med_j7_meas >= thresh.grasp_hold_min_jaw_rad
-        and med_j7_tq >= thresh.grasp_hold_min_torque_nm
+        med_j7_meas >= thresh.cap_hold_min_jaw_rad
+        and med_j7_tq >= thresh.cap_hold_min_torque_nm
         and not had_slip
     )
     so101_delta = _so101_delta_in_window(telemetry, so101_baseline_loads, so101_probe_samples, windows["lift"])
 
     if lift_tau <= thresh.grasp_light_tau_nm:
         payload_class = "light"
-    elif lift_tau <= thresh.grasp_heavy_tau_nm:
+    elif lift_tau <= thresh.lift_arm_tau_err_nm:
         payload_class = "moderate"
     else:
         payload_class = "heavy_or_stuck"
 
-    resisted_partner = so101_delta is not None and so101_delta > thresh.grasp_so101_delta_pct
-    if lift_ferr > thresh.grasp_stuck_follow_rad or resisted_partner or (lift_tau > thresh.grasp_heavy_tau_nm and not held):
+    resisted_partner = so101_delta is not None and so101_delta > thresh.so101_load_delta_pct
+    if lift_ferr > thresh.lift_follow_err_rad or resisted_partner or (lift_tau > thresh.lift_arm_tau_err_nm and not held):
         verdict = "resisted_or_stuck"
         reason = (
             f"vertical lift resisted (tau_delta={lift_tau:.2f} Nm, follow={lift_ferr:.3f} rad"
@@ -752,7 +746,7 @@ def evaluate_grasp_lift(
     elif not held:
         verdict = "slip_or_empty"
         reason = f"object not retained during lift (j7_meas={med_j7_meas}, j7_tq={med_j7_tq}, slip={had_slip})"
-    elif lift_tau > thresh.grasp_heavy_tau_nm:
+    elif lift_tau > thresh.lift_arm_tau_err_nm:
         verdict = "heavy_payload"
         reason = f"object held but heavy vertical load (tau_delta={lift_tau:.2f} Nm)"
     else:
@@ -798,7 +792,7 @@ def evaluate_trajectory_probe(
             windows=windows,
             so101_baseline_loads=so101_baseline_loads,
             so101_probe_samples=so101_probe_samples,
-            thresholds=uncap_thresholds,
+            thresholds=uncap_thresholds or general_thresholds,
         )
         out = dict(res)
         out["probe_kind"] = "twist_detachment"

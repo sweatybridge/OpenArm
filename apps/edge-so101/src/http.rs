@@ -23,22 +23,13 @@ pub struct RequestHead {
 
 #[derive(Debug, Clone)]
 pub struct Request {
-    pub method: String,
-    pub path: String,
-    pub query: BTreeMap<String, String>,
-    pub headers: BTreeMap<String, String>,
+    pub head: RequestHead,
     pub body: Vec<u8>,
 }
 
 impl Request {
     pub fn from_head_and_body(head: RequestHead, body: Vec<u8>) -> Self {
-        Self {
-            method: head.method,
-            path: head.path,
-            query: head.query,
-            headers: head.headers,
-            body,
-        }
+        Self { head, body }
     }
 }
 

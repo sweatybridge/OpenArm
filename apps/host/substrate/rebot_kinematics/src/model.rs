@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nalgebra::{Isometry3, Matrix6, Vector3};
+use nalgebra::{Isometry3, Matrix3, Matrix6, Vector3};
 
 use crate::config::Config;
 
@@ -23,6 +23,7 @@ pub(crate) const ARM_JOINTS: [&str; 6] = [
 ];
 
 pub(crate) type V3 = Vector3<f64>;
+pub(crate) type M3 = Matrix3<f64>;
 
 /// Precomputed inertial body from the full URDF for RNEA gravity torques.
 /// `downstream_mask` has bit `j` set iff the body is downstream of `ARM_JOINTS[j]`.

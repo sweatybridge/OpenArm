@@ -4,16 +4,14 @@
 //! and LM iterations (eliminating thousands of XML re-parses when `refine_zeros`
 //! is enabled) and calls `camera::ray_plane_impl` directly (no `catch_unwind`).
 
-use nalgebra::{DMatrix, DVector, Matrix3, Matrix4, Vector3};
+use nalgebra::{DMatrix, DVector, Matrix4};
 use pgrx::prelude::*;
 use serde_json::{json, Value};
 
 use crate::camera::{distort, ray_plane_impl, undistort};
 use crate::config::{json_finite, json_pos_usize};
-use crate::model::ArmModel;
+use crate::model::{ArmModel, M3, V3};
 
-type M3 = Matrix3<f64>;
-type V3 = Vector3<f64>;
 type M4 = Matrix4<f64>;
 type DM = DMatrix<f64>;
 

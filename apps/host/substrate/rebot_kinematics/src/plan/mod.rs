@@ -13,13 +13,10 @@ mod sag;
 mod sequence;
 mod traj;
 
-use nalgebra::{Matrix3, Vector3};
 use serde_json::{json, Value};
 
 use crate::config::{json_finite, Config};
-
-pub(super) type V3 = Vector3<f64>;
-pub(super) type M3 = Matrix3<f64>;
+pub(super) use crate::model::{M3, V3};
 
 pub(super) const MIT_POSITION_LIMIT: f64 = 4.0 * std::f64::consts::PI;
 pub(super) const MAX_VIAS: usize = 5;

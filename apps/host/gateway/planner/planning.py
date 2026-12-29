@@ -161,7 +161,7 @@ def request_options(body):
             raise GatewayError(
                 "%s is deprecated in the planner API; send tip points and "
                 "'tip_offset_m' at the top level" % name)
-    options = _GatewayOptions() if current_pg_mirror() is not None else _file_planner().Options()
+    options = _GatewayOptions()
     for name, value in raw.items():
         if name in _DISALLOWED_HOST_OPTIONS:
             raise GatewayError("option %r is not allowed from HTTP clients" % name)

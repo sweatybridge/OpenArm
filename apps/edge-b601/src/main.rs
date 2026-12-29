@@ -2956,16 +2956,14 @@ fn parse_gripper_stall_mode(text: &str) -> Result<GripperStallMode> {
     }
 }
 
-#[derive(Debug)]
-struct Args {
-    trajectory: PathBuf,
+#[derive(Debug, Clone)]
+struct HardwareArgs {
     channel: String,
     model: String,
     model_spec: String,
     kp_spec: String,
     kd_spec: String,
     ramp: f64,
-    speed: f64,
     max_follow_error: f64,
     gripper_stall: f64,
     gripper_stall_mode: GripperStallMode,
@@ -2975,28 +2973,19 @@ struct Args {
     watchdog_ms: u32,
     feedback_timeout: f64,
     tx_pace_us: u64,
-    allow_kp_mismatch: bool,
-    log: Option<PathBuf>,
-    delay: f64,
-    start_at_ms: Option<u64>,
-    execute: bool,
     stay_enabled: bool,
     track: bool,
-    check: bool,
-    active_report: bool,
 }
 
-impl Default for Args {
+impl Default for HardwareArgs {
     fn default() -> Self {
         Self {
-            trajectory: PathBuf::new(),
             channel: "can0".into(),
             model: "rs-00".into(),
             model_spec: DEFAULT_MODEL_SPEC.into(),
             kp_spec: "50,2:150,3:150".into(),
             kd_spec: "3,2:10,3:10,4:5,5:4,6:4,7:4".into(),
             ramp: 2.0,
-            speed: 1.0,
             max_follow_error: 0.0,
             gripper_stall: 0.0,
             gripper_stall_mode: GripperStallMode::Latch,
@@ -3006,13 +2995,120 @@ impl Default for Args {
             watchdog_ms: DEFAULT_HOST_WATCHDOG_MS,
             feedback_timeout: DEFAULT_FEEDBACK_TIMEOUT_S,
             tx_pace_us: DEFAULT_TX_PACE_US,
+            stay_enabled: false,
+            track: false,
+        }
+    }
+}
+
+impl HardwareArgs {
+    fn try_parse_flag(
+        &mut self,
+        flag: &str,
+        inline: Option<String>,
+        iter: &mut std::iter::Peekable<std::vec::IntoIter<String>>,
+    ) -> Result<bool> {
+        match flag {
+            "--stay-enabled" => self.stay_enabled = true,
+            "--track" => self.track = true,
+            "--no-grasp-check" => self.grasp_check = false,
+            "--channel" => self.channel = take_value(iter, inline, "--channel")?,
+            "--model" => self.model = take_value(iter, inline, "--model")?,
+            "--model-spec" => self.model_spec = take_value(iter, inline, "--model-spec")?,
+            "--kp" => self.kp_spec = take_value(iter, inline, "--kp")?,
+            "--kd" => self.kd_spec = take_value(iter, inline, "--kd")?,
+            "--ramp" => {
+                self.ramp = parse_number(&take_value(iter, inline, "--ramp")?, "--ramp")?
+            }
+            "--max-follow-error" => {
+                self.max_follow_error = parse_number(
+                    &take_value(iter, inline, "--max-follow-error")?,
+                    "--max-follow-error",
+                )?
+            }
+            "--gripper-stall" => {
+                self.gripper_stall = parse_number(
+                    &take_value(iter, inline, "--gripper-stall")?,
+                    "--gripper-stall",
+                )?
+            }
+            "--gripper-stall-mode" => {
+                self.gripper_stall_mode = parse_gripper_stall_mode(
+                    &take_value(iter, inline, "--gripper-stall-mode")?,
+                )?
+            }
+            "--gripper-max-torque" => {
+                self.gripper_max_torque = parse_number(
+                    &take_value(iter, inline, "--gripper-max-torque")?,
+                    "--gripper-max-torque",
+                )?
+            }
+            "--can-watchdog-ms" => {
+                self.can_watchdog_ms = parse_u32_bounded(
+                    &take_value(iter, inline, "--can-watchdog-ms")?,
+                    "--can-watchdog-ms",
+                    MAX_CAN_WATCHDOG_MS,
+                )?
+            }
+            "--watchdog-ms" => {
+                self.watchdog_ms = parse_u32_bounded(
+                    &take_value(iter, inline, "--watchdog-ms")?,
+                    "--watchdog-ms",
+                    MAX_HOST_WATCHDOG_MS,
+                )?
+            }
+            "--feedback-timeout" => {
+                self.feedback_timeout = parse_number(
+                    &take_value(iter, inline, "--feedback-timeout")?,
+                    "--feedback-timeout",
+                )?
+            }
+            "--tx-pace-us" => {
+                self.tx_pace_us = parse_u64_bounded(
+                    &take_value(iter, inline, "--tx-pace-us")?,
+                    "--tx-pace-us",
+                    MAX_TX_PACE_US,
+                )?
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn validate(&self) -> Result<()> {
+        check_max_follow_error(self.max_follow_error)?;
+        check_gripper_stall(self.gripper_stall)?;
+        check_gripper_max_torque(self.gripper_max_torque)?;
+        check_feedback_timeout(self.feedback_timeout)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct Args {
+    trajectory: PathBuf,
+    hw: HardwareArgs,
+    speed: f64,
+    allow_kp_mismatch: bool,
+    log: Option<PathBuf>,
+    delay: f64,
+    start_at_ms: Option<u64>,
+    execute: bool,
+    check: bool,
+    active_report: bool,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            trajectory: PathBuf::new(),
+            hw: HardwareArgs::default(),
+            speed: 1.0,
             allow_kp_mismatch: false,
             log: None,
             delay: 0.0,
             start_at_ms: None,
             execute: false,
-            stay_enabled: false,
-            track: false,
             check: false,
             active_report: false,
         }
@@ -3039,24 +3135,8 @@ struct ServeArgs {
     token_file: String,
     allow_execute: bool,
     allow_no_token: bool,
-    channel: String,
     ids_spec: String,
-    model: String,
-    model_spec: String,
-    kp_spec: String,
-    kd_spec: String,
-    ramp: f64,
-    max_follow_error: f64,
-    gripper_stall: f64,
-    gripper_stall_mode: GripperStallMode,
-    gripper_max_torque: f64,
-    grasp_check: bool,
-    can_watchdog_ms: u32,
-    watchdog_ms: u32,
-    feedback_timeout: f64,
-    tx_pace_us: u64,
-    stay_enabled: bool,
-    track: bool,
+    hw: HardwareArgs,
 }
 
 impl Default for ServeArgs {
@@ -3067,24 +3147,12 @@ impl Default for ServeArgs {
             token_file: String::new(),
             allow_execute: false,
             allow_no_token: false,
-            channel: "can0".into(),
             ids_spec: "1,2,3,4,5,6,7".into(),
-            model: "rs-00".into(),
-            model_spec: DEFAULT_MODEL_SPEC.into(),
-            kp_spec: "50,2:150,3:150".into(),
-            kd_spec: "3,2:10,3:10,4:5,5:4,6:4,7:4".into(),
-            ramp: 2.0,
-            max_follow_error: DEFAULT_MAX_FOLLOW_ERROR_RAD,
-            gripper_stall: 0.0,
-            gripper_stall_mode: GripperStallMode::Latch,
-            gripper_max_torque: DEFAULT_GRIPPER_MAX_TORQUE_NM,
-            grasp_check: true,
-            can_watchdog_ms: DEFAULT_CAN_WATCHDOG_MS,
-            watchdog_ms: DEFAULT_HOST_WATCHDOG_MS,
-            feedback_timeout: DEFAULT_FEEDBACK_TIMEOUT_S,
-            tx_pace_us: DEFAULT_TX_PACE_US,
-            stay_enabled: false,
-            track: false,
+            hw: HardwareArgs {
+                max_follow_error: DEFAULT_MAX_FOLLOW_ERROR_RAD,
+                gripper_max_torque: DEFAULT_GRIPPER_MAX_TORQUE_NM,
+                ..HardwareArgs::default()
+            },
         }
     }
 }
@@ -3205,79 +3273,18 @@ fn parse_args(argv: Vec<String>) -> Result<Command> {
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
             "--execute" => args.execute = true,
-            "--stay-enabled" => args.stay_enabled = true,
             "--active-report" => args.active_report = true,
-            "--track" => args.track = true,
-            "--no-grasp-check" => args.grasp_check = false,
             "--allow-kp-mismatch" => args.allow_kp_mismatch = true,
             "--check" => args.check = true,
             "--fast-frames" => {}
             "--sdk-path" => bail!(
                 "--sdk-path is not supported; the Rust player talks to SocketCAN directly"
             ),
-            "--channel" => args.channel = take_value(&mut iter, inline, "--channel")?,
-            "--model" => args.model = take_value(&mut iter, inline, "--model")?,
-            "--model-spec" => args.model_spec = take_value(&mut iter, inline, "--model-spec")?,
-            "--kp" => args.kp_spec = take_value(&mut iter, inline, "--kp")?,
-            "--kd" => args.kd_spec = take_value(&mut iter, inline, "--kd")?,
-            "--ramp" => {
-                args.ramp = parse_number(&take_value(&mut iter, inline, "--ramp")?, "--ramp")?
-            }
             "--speed" => {
                 args.speed = parse_number(&take_value(&mut iter, inline, "--speed")?, "--speed")?
             }
             "--delay" => {
                 args.delay = parse_number(&take_value(&mut iter, inline, "--delay")?, "--delay")?
-            }
-            "--max-follow-error" => {
-                args.max_follow_error = parse_number(
-                    &take_value(&mut iter, inline, "--max-follow-error")?,
-                    "--max-follow-error",
-                )?
-            }
-            "--gripper-stall" => {
-                args.gripper_stall = parse_number(
-                    &take_value(&mut iter, inline, "--gripper-stall")?,
-                    "--gripper-stall",
-                )?
-            }
-            "--gripper-stall-mode" => {
-                args.gripper_stall_mode = parse_gripper_stall_mode(
-                    &take_value(&mut iter, inline, "--gripper-stall-mode")?,
-                )?
-            }
-            "--gripper-max-torque" => {
-                args.gripper_max_torque = parse_number(
-                    &take_value(&mut iter, inline, "--gripper-max-torque")?,
-                    "--gripper-max-torque",
-                )?
-            }
-            "--can-watchdog-ms" => {
-                args.can_watchdog_ms = parse_u32_bounded(
-                    &take_value(&mut iter, inline, "--can-watchdog-ms")?,
-                    "--can-watchdog-ms",
-                    MAX_CAN_WATCHDOG_MS,
-                )?
-            }
-            "--watchdog-ms" => {
-                args.watchdog_ms = parse_u32_bounded(
-                    &take_value(&mut iter, inline, "--watchdog-ms")?,
-                    "--watchdog-ms",
-                    MAX_HOST_WATCHDOG_MS,
-                )?
-            }
-            "--feedback-timeout" => {
-                args.feedback_timeout = parse_number(
-                    &take_value(&mut iter, inline, "--feedback-timeout")?,
-                    "--feedback-timeout",
-                )?
-            }
-            "--tx-pace-us" => {
-                args.tx_pace_us = parse_u64_bounded(
-                    &take_value(&mut iter, inline, "--tx-pace-us")?,
-                    "--tx-pace-us",
-                    MAX_TX_PACE_US,
-                )?
             }
             "--log" => {
                 let value = take_value(&mut iter, inline, "--log")?;
@@ -3299,6 +3306,7 @@ fn parse_args(argv: Vec<String>) -> Result<Command> {
                     )
                 };
             }
+            _ if args.hw.try_parse_flag(flag.as_str(), inline, &mut iter)? => {}
             _ => {
                 if flag.starts_with('-') && flag != "-" {
                     bail!("unknown option '{flag}' (try --help)");
@@ -3317,10 +3325,10 @@ fn parse_args(argv: Vec<String>) -> Result<Command> {
     if args.check && args.execute {
         bail!("--check and --execute are mutually exclusive");
     }
-    if !args.ramp.is_finite()
+    if !args.hw.ramp.is_finite()
         || !args.speed.is_finite()
         || !args.delay.is_finite()
-        || !args.max_follow_error.is_finite()
+        || !args.hw.max_follow_error.is_finite()
     {
         bail!("--ramp, --speed, --delay and --max-follow-error must be finite numbers");
     }
@@ -3330,10 +3338,7 @@ fn parse_args(argv: Vec<String>) -> Result<Command> {
             args.delay
         );
     }
-    check_max_follow_error(args.max_follow_error)?;
-    check_gripper_stall(args.gripper_stall)?;
-    check_gripper_max_torque(args.gripper_max_torque)?;
-    check_feedback_timeout(args.feedback_timeout)?;
+    args.hw.validate()?;
     args.trajectory = trajectory;
     Ok(Command::Run(Box::new(args)))
 }
@@ -3387,75 +3392,12 @@ fn parse_serve_args(argv: Vec<String>) -> Result<Command> {
             "--token-file" => serve.token_file = take_value(&mut iter, inline, "--token-file")?,
             "--allow-execute" => serve.allow_execute = true,
             "--allow-no-token" => serve.allow_no_token = true,
-            "--channel" => serve.channel = take_value(&mut iter, inline, "--channel")?,
             "--ids" => serve.ids_spec = take_value(&mut iter, inline, "--ids")?,
-            "--model" => serve.model = take_value(&mut iter, inline, "--model")?,
-            "--model-spec" => serve.model_spec = take_value(&mut iter, inline, "--model-spec")?,
-            "--kp" => serve.kp_spec = take_value(&mut iter, inline, "--kp")?,
-            "--kd" => serve.kd_spec = take_value(&mut iter, inline, "--kd")?,
-            "--ramp" => {
-                serve.ramp = parse_number(&take_value(&mut iter, inline, "--ramp")?, "--ramp")?
-            }
-            "--max-follow-error" => {
-                serve.max_follow_error = parse_number(
-                    &take_value(&mut iter, inline, "--max-follow-error")?,
-                    "--max-follow-error",
-                )?
-            }
-            "--gripper-stall" => {
-                serve.gripper_stall = parse_number(
-                    &take_value(&mut iter, inline, "--gripper-stall")?,
-                    "--gripper-stall",
-                )?
-            }
-            "--gripper-stall-mode" => {
-                serve.gripper_stall_mode = parse_gripper_stall_mode(
-                    &take_value(&mut iter, inline, "--gripper-stall-mode")?,
-                )?
-            }
-            "--gripper-max-torque" => {
-                serve.gripper_max_torque = parse_number(
-                    &take_value(&mut iter, inline, "--gripper-max-torque")?,
-                    "--gripper-max-torque",
-                )?
-            }
-            "--can-watchdog-ms" => {
-                serve.can_watchdog_ms = parse_u32_bounded(
-                    &take_value(&mut iter, inline, "--can-watchdog-ms")?,
-                    "--can-watchdog-ms",
-                    MAX_CAN_WATCHDOG_MS,
-                )?
-            }
-            "--watchdog-ms" => {
-                serve.watchdog_ms = parse_u32_bounded(
-                    &take_value(&mut iter, inline, "--watchdog-ms")?,
-                    "--watchdog-ms",
-                    MAX_HOST_WATCHDOG_MS,
-                )?
-            }
-            "--feedback-timeout" => {
-                serve.feedback_timeout = parse_number(
-                    &take_value(&mut iter, inline, "--feedback-timeout")?,
-                    "--feedback-timeout",
-                )?
-            }
-            "--tx-pace-us" => {
-                serve.tx_pace_us = parse_u64_bounded(
-                    &take_value(&mut iter, inline, "--tx-pace-us")?,
-                    "--tx-pace-us",
-                    MAX_TX_PACE_US,
-                )?
-            }
-            "--stay-enabled" => serve.stay_enabled = true,
-            "--track" => serve.track = true,
-            "--no-grasp-check" => serve.grasp_check = false,
+            _ if serve.hw.try_parse_flag(flag.as_str(), inline, &mut iter)? => {}
             _ => bail!("unknown serve option '{flag}' (try --help)"),
         }
     }
-    check_max_follow_error(serve.max_follow_error)?;
-    check_gripper_stall(serve.gripper_stall)?;
-    check_gripper_max_torque(serve.gripper_max_torque)?;
-    check_feedback_timeout(serve.feedback_timeout)?;
+    serve.hw.validate()?;
 
     Ok(Command::Serve(Box::new(serve)))
 }
@@ -3982,17 +3924,18 @@ struct LogAbort {
 }
 
 #[derive(Serialize)]
-struct LogGripperStall {
+struct LogGripperSample {
     t: f64,
     commanded: f64,
     measured: f64,
 }
 
+type LogGripperStall = LogGripperSample;
+
 #[derive(Serialize)]
 struct LogGripperContact {
-    t: f64,
-    commanded: f64,
-    measured: f64,
+    #[serde(flatten)]
+    sample: LogGripperSample,
     latched: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     torque_nm: Option<f64>,
@@ -4005,28 +3948,26 @@ struct LogGripperContact {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct LogGraspCheck {
+struct LogGraspSample {
     marker: usize,
     t: f64,
     commanded: f64,
     measured: f64,
     compliance: f64,
     torque: f64,
+}
+
+type LogGraspSlip = LogGraspSample;
+
+#[derive(Debug, Clone, Serialize)]
+struct LogGraspCheck {
+    #[serde(flatten)]
+    sample: LogGraspSample,
     kp: f64,
     latched: bool,
     grasped: bool,
     object_type: String,
     reason: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct LogGraspSlip {
-    marker: usize,
-    t: f64,
-    commanded: f64,
-    measured: f64,
-    compliance: f64,
-    torque: f64,
 }
 
 #[derive(Serialize)]
@@ -4319,12 +4260,14 @@ fn evaluate_grasp_check(
     };
 
     LogGraspCheck {
-        marker,
-        t: round4(t),
-        commanded: round4(commanded),
-        measured: round4(measured),
-        compliance: round4(compliance),
-        torque: round4(torque),
+        sample: LogGraspSample {
+            marker,
+            t: round4(t),
+            commanded: round4(commanded),
+            measured: round4(measured),
+            compliance: round4(compliance),
+            torque: round4(torque),
+        },
         kp: round4(kp_eff),
         latched,
         grasped,
@@ -4451,7 +4394,7 @@ fn play_with_stop<T: Transport>(
 ) -> Result<i32> {
     let is_stopped = || stop.load(Ordering::SeqCst) || interrupted();
     let speed = args.speed.clamp(0.1, 5.0);
-    let sample_at: BTreeSet<usize> = if args.track {
+    let sample_at: BTreeSet<usize> = if args.hw.track {
         track_samples(trajectory.raw.waypoints.len())
     } else {
         BTreeSet::new()
@@ -4491,9 +4434,9 @@ fn play_with_stop<T: Transport>(
             let targets = trajectory.start.clone();
             arm.move_leg_with_tau(
                 &targets,
-                args.ramp.clamp(0.5, 10.0),
+                args.hw.ramp.clamp(0.5, 10.0),
                 "align",
-                args.track,
+                args.hw.track,
                 true,
                 Some(stop),
                 None,
@@ -4598,8 +4541,8 @@ fn play_with_stop<T: Transport>(
         let mut held_torque = vec![0.0_f64; arm.ids.len()];
         let mut rx_seq = vec![0u64; arm.ids.len()];
         let mut rx_at = vec![t0; arm.ids.len()];
-        let eff_fb_timeout_s = if args.feedback_timeout > 0.0 {
-            Some(args.feedback_timeout.max(3.0 * arm.period.as_secs_f64()))
+        let eff_fb_timeout_s = if args.hw.feedback_timeout > 0.0 {
+            Some(args.hw.feedback_timeout.max(3.0 * arm.period.as_secs_f64()))
         } else {
             None
         };
@@ -4625,7 +4568,7 @@ fn play_with_stop<T: Transport>(
         let mut slip_escalate_ticks: u32 = 0;
         let mut last_escalate_at: Option<Instant> = None;
         // Motor-7 proprioceptive grasp verification state (soft + hard objects).
-        let grasp_specs: Vec<GraspCheckSpec> = if args.grasp_check && gripper.is_some() {
+        let grasp_specs: Vec<GraspCheckSpec> = if args.hw.grasp_check && gripper.is_some() {
             trajectory.raw.grasp_checks.clone()
         } else {
             Vec::new()
@@ -4645,8 +4588,8 @@ fn play_with_stop<T: Transport>(
         let wd_done = Arc::new(AtomicBool::new(false));
         let wd_tripped = Arc::new(AtomicBool::new(false));
         let wd_last_ms = Arc::new(AtomicU64::new(0));
-        let eff_wd_ms = if args.watchdog_ms > 0 {
-            u64::from(args.watchdog_ms)
+        let eff_wd_ms = if args.hw.watchdog_ms > 0 {
+            u64::from(args.hw.watchdog_ms)
                 .max((2.5 * arm.period.as_secs_f64() * 1000.0).ceil() as u64)
         } else {
             0
@@ -4682,11 +4625,11 @@ fn play_with_stop<T: Transport>(
             handle: wd_handle,
         };
 
-        if args.gripper_max_torque.is_finite() && args.gripper_max_torque > 0.0 {
+        if args.hw.gripper_max_torque.is_finite() && args.hw.gripper_max_torque > 0.0 {
             arm.gripper_max_torque = if arm.gripper_max_torque > 0.0 {
-                arm.gripper_max_torque.min(args.gripper_max_torque)
+                arm.gripper_max_torque.min(args.hw.gripper_max_torque)
             } else {
-                args.gripper_max_torque
+                args.hw.gripper_max_torque
             };
         }
         let mut keepalive_slice = arm.period.max(Duration::from_millis(5));
@@ -4832,19 +4775,19 @@ fn play_with_stop<T: Transport>(
                         last_escalate_at = None;
                     } else {
                         // 1. Over-torque relief ALWAYS takes precedence over escalation.
-                        if args.gripper_max_torque > 0.0
+                        if args.hw.gripper_max_torque > 0.0
                             && closing_torque_nm.is_finite()
-                            && closing_torque_nm > args.gripper_max_torque
+                            && closing_torque_nm > args.hw.gripper_max_torque
                         {
                             slip_escalate_ticks = 0;
                             gripper_torque_ticks = gripper_torque_ticks.saturating_add(1);
                             if gripper_torque_ticks >= GRIPPER_TORQUE_DEBOUNCE_TICKS {
                                 let preload = effective_contact_preload(
                                     arm.kp[gripper],
-                                    args.gripper_max_torque,
+                                    args.hw.gripper_max_torque,
                                 );
                                 let excess_nm =
-                                    (closing_torque_nm - args.gripper_max_torque * 0.85).max(0.05);
+                                    (closing_torque_nm - args.hw.gripper_max_torque * 0.85).max(0.05);
                                 let relief_step =
                                     (excess_nm / arm.kp[gripper].max(1.0)).clamp(0.004, 0.03);
                                 let by_preload = held[gripper] - preload;
@@ -4870,9 +4813,9 @@ fn play_with_stop<T: Transport>(
                             let cooldown_ok = last_escalate_at
                                 .map(|ts| ts.elapsed().as_secs_f64() >= GRIPPER_SLIP_ESCALATE_COOLDOWN_S)
                                 .unwrap_or(true);
-                            let has_headroom = args.gripper_max_torque > 0.0
+                            let has_headroom = args.hw.gripper_max_torque > 0.0
                                 && closing_torque_nm.is_finite()
-                                && closing_torque_nm < args.gripper_max_torque * 0.80;
+                                && closing_torque_nm < args.hw.gripper_max_torque * 0.80;
                             let not_on_stop = held[gripper] > GRASP_CLOSED_STOP_FLOOR_RAD + 0.02;
                             if slip_escalations < max_steps && cooldown_ok && has_headroom && not_on_stop {
                                 let inward_drift = latched_contact_q - held[gripper];
@@ -4888,7 +4831,7 @@ fn play_with_stop<T: Transport>(
                                             latched_q,
                                             held[gripper],
                                             arm.kp[gripper],
-                                            args.gripper_max_torque,
+                                            args.hw.gripper_max_torque,
                                             latched_soft,
                                         );
                                         if next_q < latched_q - 1e-4 {
@@ -4898,9 +4841,11 @@ fn play_with_stop<T: Transport>(
                                             slip_escalations = slip_escalations.saturating_add(1);
                                             last_escalate_at = Some(Instant::now());
                                             notes.gripper_contacts.push(LogGripperContact {
-                                                t: round4(elapsed),
-                                                commanded: round4(targets[gripper]),
-                                                measured: round4(held[gripper]),
+                                                sample: LogGripperSample {
+                                                    t: round4(elapsed),
+                                                    commanded: round4(targets[gripper]),
+                                                    measured: round4(held[gripper]),
+                                                },
                                                 latched: round4(latched_q),
                                                 torque_nm: Some(round4(closing_torque_nm)),
                                                 reason: Some("slip_escalate".to_string()),
@@ -4936,7 +4881,7 @@ fn play_with_stop<T: Transport>(
                         }
                     }
                 }
-                if latched_gripper.is_none() && args.gripper_max_torque > 0.0 {
+                if latched_gripper.is_none() && args.hw.gripper_max_torque > 0.0 {
                     let closing_for_torque =
                         targets[gripper] < held[gripper] - GRASP_TORQUE_MIN_DEFLECTION_RAD;
                     if targets[gripper] > held[gripper] + 0.05 || !closing_for_torque {
@@ -4963,7 +4908,7 @@ fn play_with_stop<T: Transport>(
                             closing_torque_nm,
                         );
                         let deform = deform_opt.unwrap_or(0.0);
-                        let hit_torque_cap = closing_torque_nm >= args.gripper_max_torque;
+                        let hit_torque_cap = closing_torque_nm >= args.hw.gripper_max_torque;
                         let hit_deform_cap = deform >= GRIPPER_MAX_DEFORMATION_RAD
                             && closing_torque_nm >= GRIPPER_TOUCH_TORQUE_NM;
                         if hit_torque_cap || hit_deform_cap {
@@ -4976,9 +4921,9 @@ fn play_with_stop<T: Transport>(
                                 let cap_nm = if hit_deform_cap {
                                     (closing_torque_nm * 1.15)
                                         .max(GRASP_MIN_TORQUE_NM + 0.15)
-                                        .min(args.gripper_max_torque)
+                                        .min(args.hw.gripper_max_torque)
                                 } else {
-                                    args.gripper_max_torque
+                                    args.hw.gripper_max_torque
                                 };
                                 let preload = effective_contact_preload(arm.kp[gripper], cap_nm);
                                 let latched_q = (held[gripper] - preload).max(targets[gripper]);
@@ -4988,9 +4933,11 @@ fn play_with_stop<T: Transport>(
                                     "torque_limit"
                                 };
                                 notes.gripper_contacts.push(LogGripperContact {
-                                    t: round4(elapsed),
-                                    commanded: round4(targets[gripper]),
-                                    measured: round4(held[gripper]),
+                                    sample: LogGripperSample {
+                                        t: round4(elapsed),
+                                        commanded: round4(targets[gripper]),
+                                        measured: round4(held[gripper]),
+                                    },
                                     latched: round4(latched_q),
                                     torque_nm: Some(round4(closing_torque_nm)),
                                     reason: Some(reason.to_string()),
@@ -5000,7 +4947,7 @@ fn play_with_stop<T: Transport>(
                                 println!(
                                     "  gripper {reason} latched at t={elapsed:.2}s: tau={closing_torque_nm:+.2} Nm \
                                      (limit {:.2} Nm, deform={deform:.3} rad), commanded {:+.3}, measured {:+.3} -> holding {:+.3}",
-                                    args.gripper_max_torque,
+                                    args.hw.gripper_max_torque,
                                     targets[gripper],
                                     held[gripper],
                                     latched_q
@@ -5037,18 +4984,18 @@ fn play_with_stop<T: Transport>(
                     }
                 }
                 if latched_gripper.is_none()
-                    && args.gripper_stall > 0.0
+                    && args.hw.gripper_stall > 0.0
                     && gripper_stall_condition(targets[gripper], held[gripper], held_velocity[gripper])
                 {
                     let since = *gripper_stall_since.get_or_insert_with(Instant::now);
-                    if since.elapsed().as_secs_f64() >= args.gripper_stall {
+                    if since.elapsed().as_secs_f64() >= args.hw.gripper_stall {
                         let closing = targets[gripper] < held[gripper] - GRIPPER_STALL_ERROR;
-                        if closing && args.gripper_stall_mode == GripperStallMode::Latch {
+                        if closing && args.hw.gripper_stall_mode == GripperStallMode::Latch {
                             // Rigid-object contact while closing: latch just inside
                             // the measured opening, capped by gripper_max_torque when active.
                             let preload = effective_contact_preload(
                                 arm.kp[gripper],
-                                args.gripper_max_torque,
+                                args.hw.gripper_max_torque,
                             );
                             let latched_q = (held[gripper] - preload).max(targets[gripper]);
                             let (stiff_opt, deform_opt) = estimate_object_stiffness(
@@ -5057,9 +5004,11 @@ fn play_with_stop<T: Transport>(
                                 closing_torque_nm,
                             );
                             notes.gripper_contacts.push(LogGripperContact {
-                                t: round4(elapsed),
-                                commanded: round4(targets[gripper]),
-                                measured: round4(held[gripper]),
+                                sample: LogGripperSample {
+                                    t: round4(elapsed),
+                                    commanded: round4(targets[gripper]),
+                                    measured: round4(held[gripper]),
+                                },
                                 latched: round4(latched_q),
                                 torque_nm: closing_torque_nm.is_finite().then(|| round4(closing_torque_nm)),
                                 reason: Some("stall".to_string()),
@@ -5073,8 +5022,8 @@ fn play_with_stop<T: Transport>(
                             );
                             latched_gripper = Some(latched_q);
                             latched_contact_q = held[gripper];
-                            latched_hold_torque_nm = if args.gripper_max_torque > 0.0 {
-                                (args.gripper_max_torque * 0.85).max(GRASP_MIN_TORQUE_NM)
+                            latched_hold_torque_nm = if args.hw.gripper_max_torque > 0.0 {
+                                (args.hw.gripper_max_torque * 0.85).max(GRASP_MIN_TORQUE_NM)
                             } else {
                                 closing_torque_nm.max(GRASP_MIN_TORQUE_NM)
                             };
@@ -5130,7 +5079,7 @@ fn play_with_stop<T: Transport>(
                 }
             }
 
-            let sample = args.track && sample_at.contains(&index);
+            let sample = args.hw.track && sample_at.contains(&index);
             let torques_buf: Option<Vec<f64>> = if let (Some(g), Some(_), Some(tau)) =
                 (gripper, latched_gripper, waypoint.tau.as_deref())
             {
@@ -5243,22 +5192,22 @@ fn play_with_stop<T: Transport>(
                         println!(
                             "  grasp check marker {} at t={elapsed:.2}s: grasped={} ({}/{}) \
                              cmd={:+.3} meas={:+.3} comp={:+.4} rad tau={:+.2} Nm latched={}",
-                            check.marker,
+                            check.sample.marker,
                             check.grasped,
                             check.object_type,
                             check.reason,
-                            check.commanded,
-                            check.measured,
-                            check.compliance,
-                            check.torque,
+                            check.sample.commanded,
+                            check.sample.measured,
+                            check.sample.compliance,
+                            check.sample.torque,
                             check.latched
                         );
                         let passed = check.grasped;
                         let reason_str = check.reason.clone();
-                        let comp = check.compliance;
-                        let tau_val = check.torque;
-                        let cmd_val = check.commanded;
-                        let meas_val = check.measured;
+                        let comp = check.sample.compliance;
+                        let tau_val = check.sample.torque;
+                        let cmd_val = check.sample.commanded;
+                        let meas_val = check.sample.measured;
                         notes.grasp_checks.push(check);
 
                         if passed {
@@ -5279,7 +5228,7 @@ fn play_with_stop<T: Transport>(
                 }
             }
 
-            if args.max_follow_error > 0.0 {
+            if args.hw.max_follow_error > 0.0 {
                 for joint in 0..arm.ids.len() {
                     if arm.ids[joint] == GRIPPER_ID {
                         continue;
@@ -5297,7 +5246,7 @@ fn play_with_stop<T: Transport>(
                             rad: gap,
                         });
                     }
-                    if gap > args.max_follow_error {
+                    if gap > args.hw.max_follow_error {
                         follow_err_ticks[joint] = follow_err_ticks[joint].saturating_add(1);
                         if follow_err_ticks[joint] >= PLAY_FOLLOW_ERR_DEBOUNCE_TICKS {
                             // Never coast deeper into a detected collision during brake_to_rest,
@@ -5307,7 +5256,7 @@ fn play_with_stop<T: Transport>(
                             for j in 0..arm.ids.len() {
                                 if arm.ids[j] != GRIPPER_ID
                                     && held[j].is_finite()
-                                    && (arm.last[j] - held[j]).abs() > args.max_follow_error
+                                    && (arm.last[j] - held[j]).abs() > args.hw.max_follow_error
                                 {
                                     let (hw_lo, hw_hi) = b601_trajectory_hardware_limits(arm.ids[j]);
                                     arm.last[j] = held[j].clamp(hw_lo, hw_hi);
@@ -5321,7 +5270,7 @@ fn play_with_stop<T: Transport>(
                                 held[joint],
                                 gap,
                                 follow_err_ticks[joint],
-                                args.max_follow_error
+                                args.hw.max_follow_error
                             ));
                             break;
                         }
@@ -5688,10 +5637,7 @@ struct RequestHead {
 
 #[derive(Debug)]
 struct Request {
-    method: String,
-    path: String,
-    query: BTreeMap<String, String>,
-    token: Option<String>,
+    head: RequestHead,
     body: Vec<u8>,
 }
 
@@ -5803,8 +5749,8 @@ fn resolve_teleop_gains(
     ids: &[u8],
     models: &[Model],
 ) -> Result<(Vec<f64>, Vec<f64>)> {
-    let (kp_base, kp_overrides) = parse_gain_spec(&args.kp_spec, 50.0, MAX_KP, "kp")?;
-    let (kd_base, kd_overrides) = parse_gain_spec(&args.kd_spec, 3.0, MAX_KD, "kd")?;
+    let (kp_base, kp_overrides) = parse_gain_spec(&args.hw.kp_spec, 50.0, MAX_KP, "kp")?;
+    let (kd_base, kd_overrides) = parse_gain_spec(&args.hw.kd_spec, 3.0, MAX_KD, "kd")?;
     let mut kp = Vec::with_capacity(ids.len());
     let mut kd = Vec::with_capacity(ids.len());
     for (idx, &id) in ids.iter().enumerate() {
@@ -6379,7 +6325,7 @@ fn serve(mut args: ServeArgs) -> Result<i32> {
 
     println!("rebot-edge {} http", env!("CARGO_PKG_VERSION"));
     println!("  listen      : http://{}", args.listen);
-    println!("  channel     : {}", args.channel);
+    println!("  channel     : {}", args.hw.channel);
     println!(
         "  execute     : {}",
         if args.allow_execute {
@@ -6651,13 +6597,7 @@ fn read_request_body<R: BufRead>(reader: &mut R, head: RequestHead) -> Result<Re
         reader.read_exact(&mut body).map_err(map_http_read_error)?;
     }
 
-    Ok(Request {
-        method: head.method,
-        path: head.path,
-        query: head.query,
-        token: head.token,
-        body,
-    })
+    Ok(Request { head, body })
 }
 
 #[cfg(test)]
@@ -6722,7 +6662,7 @@ fn authorised(state: &ServerState, request: &Request) -> bool {
     if state.args.token.is_empty() {
         return true;
     }
-    match &request.token {
+    match &request.head.token {
         Some(token) => constant_time_eq(token.as_bytes(), state.args.token.as_bytes()),
         None => false,
     }
@@ -6740,11 +6680,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
-    if request.path == "/health" {
+    if request.head.path == "/health" {
         // Health is open (no token), but only on GET: POST /health is a wrong
         // method, not a free 200. Dispatch the method here so the 405 arm below
         // is not dead code.
-        if request.method == "GET" {
+        if request.head.method == "GET" {
             return (200, health(state));
         }
         return (405, serde_json::json!({ "ok": false, "error": "wrong method for this path" }));
@@ -6756,7 +6696,7 @@ fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
         }));
     }
 
-    match (request.method.as_str(), request.path.as_str()) {
+    match (request.head.method.as_str(), request.head.path.as_str()) {
         ("GET", "/pose") => {
             let pose_guard = {
                 let mut lc = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
@@ -6774,7 +6714,7 @@ fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
                             "ids": s.ids,
                             "q": q,
                             "timestamp": utc_timestamp(),
-                            "channel": state.args.channel,
+                            "channel": state.args.hw.channel,
                             "note": "live teleop snapshot (cached feedback)",
                         }));
                     }
@@ -6797,11 +6737,12 @@ fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
                 )
             };
             let ids = request
+                .head
                 .query
                 .get("ids")
                 .map(String::as_str)
                 .unwrap_or(&state.args.ids_spec);
-            let resp = match pose_payload(&state.args.channel, ids) {
+            let resp = match pose_payload(&state.args.hw.channel, ids) {
                 Ok(payload) => (200, payload),
                 Err(error) => (503, serde_json::json!({ "ok": false, "error": error.0 })),
             };
@@ -6838,12 +6779,12 @@ fn health(state: &ServerState) -> serde_json::Value {
     serde_json::json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
-        "channel": state.args.channel,
-        "can_up": can_is_up(&state.args.channel),
+        "channel": state.args.hw.channel,
+        "can_up": can_is_up(&state.args.hw.channel),
         "allow_execute": state.args.allow_execute,
-        "gripper_stall_s": state.args.gripper_stall,
-        "gripper_max_torque_nm": state.args.gripper_max_torque,
-        "max_follow_error_rad": state.args.max_follow_error,
+        "gripper_stall_s": state.args.hw.gripper_stall,
+        "gripper_max_torque_nm": state.args.hw.gripper_max_torque,
+        "max_follow_error_rad": state.args.hw.max_follow_error,
         "playing": playing,
         "teleop_active": teleop_active,
         "uptime_s": state.started.elapsed().as_secs(),
@@ -6912,11 +6853,11 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
         Ok(ids) => ids,
         Err(err) => return (500, serde_json::json!({ "ok": false, "error": err.0 })),
     };
-    let models = match parse_model_spec(&state.args.model_spec, &state.args.model, &ids) {
+    let models = match parse_model_spec(&state.args.hw.model_spec, &state.args.hw.model, &ids) {
         Ok(m) => m,
         Err(err) => return (500, serde_json::json!({ "ok": false, "error": err.0 })),
     };
-    let min_hz = min_teleop_hz_for_can_watchdog(state.args.can_watchdog_ms);
+    let min_hz = min_teleop_hz_for_can_watchdog(state.args.hw.can_watchdog_ms);
     let hz = parsed
         .get("hz")
         .and_then(|v| v.as_u64())
@@ -6946,10 +6887,10 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
             }));
         }
     }
-    if !can_is_up(&state.args.channel) {
+    if !can_is_up(&state.args.hw.channel) {
         return (503, serde_json::json!({
             "ok": false,
-            "error": format!("{} is not UP; bring up the CAN interface before starting teleop", state.args.channel),
+            "error": format!("{} is not UP; bring up the CAN interface before starting teleop", state.args.hw.channel),
         }));
     }
 
@@ -6985,8 +6926,8 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
                 stop_requested: false,
                 ids: ids.clone(),
                 models: models.clone(),
-                gripper_max_torque: state.args.gripper_max_torque,
-                feedback_timeout_s: state.args.feedback_timeout,
+                gripper_max_torque: state.args.hw.gripper_max_torque,
+                feedback_timeout_s: state.args.hw.feedback_timeout,
                 hz,
                 watchdog_ms,
                 max_step_rad,
@@ -7032,9 +6973,9 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
     }
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Vec<f64>>>(1);
-    let channel = state.args.channel.clone();
-    let can_watchdog_ms = state.args.can_watchdog_ms;
-    let tx_pace_us = state.args.tx_pace_us;
+    let channel = state.args.hw.channel.clone();
+    let can_watchdog_ms = state.args.hw.can_watchdog_ms;
+    let tx_pace_us = state.args.hw.tx_pace_us;
     let lifecycle = Arc::clone(&state.lifecycle);
     let lifecycle_cv = Arc::clone(&state.lifecycle_cv);
     let wake = Arc::clone(&state.teleop_wake);
@@ -7182,6 +7123,7 @@ fn resolve_slot_models(state: &ServerState, ids: &[u8], slot_models: &[Model]) -
     }
     let filtered_spec: String = state
         .args
+        .hw
         .model_spec
         .split(',')
         .filter(|part| {
@@ -7193,7 +7135,7 @@ fn resolve_slot_models(state: &ServerState, ids: &[u8], slot_models: &[Model]) -
         .collect::<Vec<_>>()
         .join(",");
     let fallback = model_by_name("rs-00").expect("rs-00 model is built-in");
-    parse_model_spec(&filtered_spec, &state.args.model, ids)
+    parse_model_spec(&filtered_spec, &state.args.hw.model, ids)
         .unwrap_or_else(|_| vec![fallback; ids.len()])
 }
 
@@ -7286,7 +7228,7 @@ fn handle_teleop_setpoint(state: &ServerState, request: &Request) -> (u16, serde
         let gripper_cap = if s.gripper_max_torque > 0.0 {
             s.gripper_max_torque
         } else {
-            state.args.gripper_max_torque
+            state.args.hw.gripper_max_torque
         };
         for (i, &val) in tau.iter().enumerate() {
             let id = s.ids.get(i).copied().unwrap_or((i + 1) as u8);
@@ -7328,6 +7270,7 @@ fn handle_teleop_stop(state: &ServerState) -> (u16, serde_json::Value) {
 
 fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
     let dry = request
+        .head
         .query
         .get("dry")
         .map(|value| value == "1" || value == "true")
@@ -7359,6 +7302,7 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
     };
     let filtered_spec: String = state
         .args
+        .hw
         .model_spec
         .split(',')
         .filter(|part| {
@@ -7369,7 +7313,7 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
         })
         .collect::<Vec<_>>()
         .join(",");
-    let models = match parse_model_spec(&filtered_spec, &state.args.model, &trajectory.ids) {
+    let models = match parse_model_spec(&filtered_spec, &state.args.hw.model, &trajectory.ids) {
         Ok(models) => models,
         Err(error) => return (400, serde_json::json!({ "ok": false, "error": error.0 })),
     };
@@ -7377,8 +7321,8 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
     // Validate all client-supplied control parameters against server ceilings
     // and motor model limits BEFORE claiming the bus or spawning a child.
     let resolved_kp = match resolve_play_gain_spec(
-        &state.args.kp_spec,
-        request.query.get("kp").map(String::as_str),
+        &state.args.hw.kp_spec,
+        request.head.query.get("kp").map(String::as_str),
         50.0,
         MAX_KP,
         &trajectory.ids,
@@ -7389,8 +7333,8 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
         Err(error) => return (400, serde_json::json!({ "ok": false, "error": error.0 })),
     };
     let resolved_kd = match resolve_play_gain_spec(
-        &state.args.kd_spec,
-        request.query.get("kd").map(String::as_str),
+        &state.args.hw.kd_spec,
+        request.head.query.get("kd").map(String::as_str),
         3.0,
         MAX_KD,
         &trajectory.ids,
@@ -7401,15 +7345,15 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
         Err(error) => return (400, serde_json::json!({ "ok": false, "error": error.0 })),
     };
     let resolved_stall_mode = match resolve_play_gripper_stall_mode(
-        state.args.gripper_stall_mode,
-        request.query.get("gripper_stall_mode").map(String::as_str),
+        state.args.hw.gripper_stall_mode,
+        request.head.query.get("gripper_stall_mode").map(String::as_str),
     ) {
         Ok(mode) => mode,
         Err(error) => return (400, serde_json::json!({ "ok": false, "error": error.0 })),
     };
     let gripper_max_torque = match resolve_play_gripper_max_torque(
-        state.args.gripper_max_torque,
-        request.query.get("gripper_max_torque").map(String::as_str),
+        state.args.hw.gripper_max_torque,
+        request.head.query.get("gripper_max_torque").map(String::as_str),
     ) {
         Ok(limit) => limit,
         Err(error) => return (400, serde_json::json!({ "ok": false, "error": error.0 })),
@@ -7418,7 +7362,7 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
         return (400, serde_json::json!({ "ok": false, "error": error.0 }));
     }
 
-    if let Some(raw_start) = request.query.get("start_at_ms") {
+    if let Some(raw_start) = request.head.query.get("start_at_ms") {
         if !raw_start.trim().is_empty() {
             if let Err((code, msg)) = validate_start_at_ms(raw_start) {
                 return (code, serde_json::json!({ "ok": false, "error": msg }));
@@ -7528,43 +7472,43 @@ fn run_child(
     let mut command = Process::new(executable);
     command.arg(&path);
     command.arg(if dry { "--check" } else { "--execute" });
-    command.arg(format!("--channel={}", state.args.channel));
-    command.arg(format!("--model={}", state.args.model));
-    command.arg(format!("--model-spec={}", state.args.model_spec));
+    command.arg(format!("--channel={}", state.args.hw.channel));
+    command.arg(format!("--model={}", state.args.hw.model));
+    command.arg(format!("--model-spec={}", state.args.hw.model_spec));
     command.arg(format!("--kp={resolved_kp}"));
     command.arg(format!("--kd={resolved_kd}"));
-    command.arg(format!("--ramp={}", state.args.ramp));
-    if state.args.max_follow_error > 0.0 {
-        command.arg(format!("--max-follow-error={}", state.args.max_follow_error));
+    command.arg(format!("--ramp={}", state.args.hw.ramp));
+    if state.args.hw.max_follow_error > 0.0 {
+        command.arg(format!("--max-follow-error={}", state.args.hw.max_follow_error));
     }
-    command.arg(format!("--can-watchdog-ms={}", state.args.can_watchdog_ms));
-    command.arg(format!("--watchdog-ms={}", state.args.watchdog_ms));
-    command.arg(format!("--feedback-timeout={}", state.args.feedback_timeout));
-    command.arg(format!("--tx-pace-us={}", state.args.tx_pace_us));
-    if state.args.gripper_stall > 0.0 {
-        command.arg(format!("--gripper-stall={}", state.args.gripper_stall));
+    command.arg(format!("--can-watchdog-ms={}", state.args.hw.can_watchdog_ms));
+    command.arg(format!("--watchdog-ms={}", state.args.hw.watchdog_ms));
+    command.arg(format!("--feedback-timeout={}", state.args.hw.feedback_timeout));
+    command.arg(format!("--tx-pace-us={}", state.args.hw.tx_pace_us));
+    if state.args.hw.gripper_stall > 0.0 {
+        command.arg(format!("--gripper-stall={}", state.args.hw.gripper_stall));
         command.arg(format!("--gripper-stall-mode={}", resolved_stall_mode.as_str()));
     }
     if gripper_max_torque > 0.0 {
         command.arg(format!("--gripper-max-torque={gripper_max_torque:.4}"));
     }
-    let disable_grasp_check = !state.args.grasp_check
+    let disable_grasp_check = !state.args.hw.grasp_check
         || matches!(
-            request.query.get("grasp_check").map(String::as_str),
+            request.head.query.get("grasp_check").map(String::as_str),
             Some("0" | "false" | "off" | "no")
         );
     if disable_grasp_check {
         command.arg("--no-grasp-check");
     }
-    if state.args.stay_enabled {
+    if state.args.hw.stay_enabled {
         command.arg("--stay-enabled");
     }
-    if state.args.track {
+    if state.args.hw.track {
         command.arg("--track");
     }
     if !dry {
         command.arg(format!("--log={}", log_path.display()));
-        if let Some(raw_start) = request.query.get("start_at_ms") {
+        if let Some(raw_start) = request.head.query.get("start_at_ms") {
             let trimmed = raw_start.trim();
             if !trimmed.is_empty() {
                 command.arg(format!("--start-at-ms={trimmed}"));
@@ -8007,16 +7951,16 @@ fn run() -> Result<i32> {
     };
 
     let trajectory = load_trajectory(&args.trajectory)?;
-    let models = parse_model_spec(&args.model_spec, &args.model, &trajectory.ids)?;
+    let models = parse_model_spec(&args.hw.model_spec, &args.hw.model, &trajectory.ids)?;
     check_against_models(
         &trajectory,
         &models,
         args.speed.clamp(0.1, 5.0),
-        args.gripper_max_torque,
+        args.hw.gripper_max_torque,
     )?;
 
-    let (kp_base, kp_overrides) = parse_gain_spec(&args.kp_spec, 50.0, MAX_KP, "kp")?;
-    let (kd_base, kd_overrides) = parse_gain_spec(&args.kd_spec, 3.0, MAX_KD, "kd")?;
+    let (kp_base, kp_overrides) = parse_gain_spec(&args.hw.kp_spec, 50.0, MAX_KP, "kp")?;
+    let (kd_base, kd_overrides) = parse_gain_spec(&args.hw.kd_spec, 3.0, MAX_KD, "kd")?;
     let kp: Vec<f64> = trajectory
         .ids
         .iter()
@@ -8072,17 +8016,17 @@ fn run() -> Result<i32> {
         return Ok(0);
     }
 
-    if !can_is_up(&args.channel) {
+    if !can_is_up(&args.hw.channel) {
         bail!(
             "{} is not UP. Bring it up first:\n  \
              sudo systemctl start can0-setup.service\n  \
              ip -details link show {}",
-            args.channel,
-            args.channel
+            args.hw.channel,
+            args.hw.channel
         );
     }
 
-    let bus = CanBus::open(&args.channel)?;
+    let bus = CanBus::open(&args.hw.channel)?;
     let mut arm = Arm::new(
         bus,
         trajectory.ids.clone(),
@@ -8091,8 +8035,8 @@ fn run() -> Result<i32> {
         kd.clone(),
         trajectory.hz,
     )
-    .with_runtime_safety(args.can_watchdog_ms, args.tx_pace_us)
-    .with_gripper_max_torque(args.gripper_max_torque);
+    .with_runtime_safety(args.hw.can_watchdog_ms, args.hw.tx_pace_us)
+    .with_gripper_max_torque(args.hw.gripper_max_torque);
     let _ = read_drift(&mut arm, &trajectory)?;
 
     if !args.execute {
@@ -8119,8 +8063,8 @@ fn run() -> Result<i32> {
     let mut notes = LogNotes::default();
     let outcome = play(&mut arm, &trajectory, &args, &mut logged, &mut notes);
 
-    let stay_enabled = args.stay_enabled && matches!(outcome, Ok(0));
-    let shutdown = arm.shut_down(stay_enabled, args.track);
+    let stay_enabled = args.hw.stay_enabled && matches!(outcome, Ok(0));
+    let shutdown = arm.shut_down(stay_enabled, args.hw.track);
     let expect_stay_enabled = stay_enabled
         && !arm.hardware_fault
         && !arm.disable_on_shutdown
@@ -8523,8 +8467,8 @@ mod tests {
         let Command::Run(args) = command else {
             panic!("expected Run");
         };
-        assert_eq!(args.channel, "can1");
-        assert_eq!(args.kp_spec, "50,2:150");
+        assert_eq!(args.hw.channel, "can1");
+        assert_eq!(args.hw.kp_spec, "50,2:150");
         assert!((args.speed - 0.5).abs() < 1e-12);
         assert!(args.execute);
         assert_eq!(args.log.as_deref(), Some(Path::new("run.json")));
@@ -9628,8 +9572,8 @@ mod tests {
         );
         let mut args = Args::default();
         args.execute = true;
-        args.gripper_stall = 0.3;
-        args.gripper_stall_mode = GripperStallMode::Abort;
+        args.hw.gripper_stall = 0.3;
+        args.hw.gripper_stall_mode = GripperStallMode::Abort;
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
 
@@ -9687,8 +9631,8 @@ mod tests {
         );
         let mut args = Args::default();
         args.execute = true;
-        args.gripper_stall = 0.2;
-        args.gripper_stall_mode = GripperStallMode::Latch;
+        args.hw.gripper_stall = 0.2;
+        args.hw.gripper_stall_mode = GripperStallMode::Latch;
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
 
@@ -9699,7 +9643,7 @@ mod tests {
         assert!(notes.gripper_stall.is_none(), "latch mode records contact, not stall");
         assert_eq!(notes.gripper_contacts.len(), 1);
         let contact = &notes.gripper_contacts[0];
-        assert!((contact.measured - 4.00).abs() < 1e-3);
+        assert!((contact.sample.measured - 4.00).abs() < 1e-3);
         assert!((contact.latched - (4.00 - GRIPPER_CONTACT_PRELOAD)).abs() < 1e-3);
         // Carry phase reached arm j1=0.30 and final open phase released past latch to 4.90.
         assert!((arm.last[0] - 0.30).abs() < 1e-3);
@@ -9733,8 +9677,8 @@ mod tests {
         );
         let mut args = Args::default();
         args.execute = true;
-        args.gripper_stall = 0.2;
-        args.gripper_stall_mode = GripperStallMode::Latch;
+        args.hw.gripper_stall = 0.2;
+        args.hw.gripper_stall_mode = GripperStallMode::Latch;
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
 
@@ -9785,8 +9729,8 @@ mod tests {
         );
         let mut args = Args::default();
         args.execute = true;
-        args.gripper_max_torque = 1.5;
-        args.gripper_stall = 0.0; // prove torque cutoff works independently of stall timer
+        args.hw.gripper_max_torque = 1.5;
+        args.hw.gripper_stall = 0.0; // prove torque cutoff works independently of stall timer
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
 
@@ -9833,7 +9777,7 @@ mod tests {
         );
         let mut args = Args::default();
         args.execute = true;
-        args.gripper_max_torque = 1.5;
+        args.hw.gripper_max_torque = 1.5;
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
         let code = play(&mut arm, &trajectory, &args, &mut logged, &mut notes).unwrap();
@@ -9871,7 +9815,7 @@ mod tests {
         );
         let mut args2 = Args::default();
         args2.execute = true;
-        args2.gripper_max_torque = 1.5;
+        args2.hw.gripper_max_torque = 1.5;
         args2.log = Some(PathBuf::from("relief_log.json"));
         let mut logged2 = Vec::new();
         let mut notes2 = LogNotes::default();
@@ -9886,9 +9830,9 @@ mod tests {
         );
         let final_torque_nm = -logged2.last().unwrap().tau.as_ref().unwrap()[1];
         assert!(
-            final_torque_nm <= args2.gripper_max_torque + 1e-6,
+            final_torque_nm <= args2.hw.gripper_max_torque + 1e-6,
             "final closing torque {final_torque_nm:.3} Nm must be relieved <= {:.2} Nm",
-            args2.gripper_max_torque
+            args2.hw.gripper_max_torque
         );
     }
 
@@ -9932,8 +9876,8 @@ mod tests {
         );
         let mut args = Args::default();
         args.execute = true;
-        args.gripper_max_torque = 2.2;
-        args.gripper_stall = 0.0;
+        args.hw.gripper_max_torque = 2.2;
+        args.hw.gripper_stall = 0.0;
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
         let code = play(&mut arm, &trajectory, &args, &mut logged, &mut notes).unwrap();
@@ -9998,7 +9942,7 @@ mod tests {
         );
         let mut args = Args::default();
         args.execute = true;
-        args.gripper_max_torque = 3.5;
+        args.hw.gripper_max_torque = 3.5;
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
 
@@ -10055,7 +9999,7 @@ mod tests {
         );
         let mut args = Args::default();
         args.execute = true;
-        args.gripper_max_torque = 2.0;
+        args.hw.gripper_max_torque = 2.0;
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
 
@@ -10296,10 +10240,13 @@ mod tests {
 
     fn http_request(method: &str, path: &str, token: Option<&str>, body: &str) -> Request {
         Request {
-            method: method.to_string(),
-            path: path.to_string(),
-            query: BTreeMap::new(),
-            token: token.map(str::to_string),
+            head: RequestHead {
+                method: method.to_string(),
+                path: path.to_string(),
+                query: BTreeMap::new(),
+                token: token.map(str::to_string),
+                content_length: body.len(),
+            },
             body: body.as_bytes().to_vec(),
         }
     }
@@ -10314,11 +10261,11 @@ mod tests {
                    {\"a\":1}";
         let mut reader = std::io::Cursor::new(raw.as_bytes());
         let request = read_request(&mut reader, MAX_BODY_BYTES).unwrap();
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.path, "/play");
-        assert_eq!(request.query.get("dry").map(String::as_str), Some("1"));
-        assert_eq!(request.query.get("kp").map(String::as_str), Some("50"));
-        assert_eq!(request.token.as_deref(), Some("secret"));
+        assert_eq!(request.head.method, "POST");
+        assert_eq!(request.head.path, "/play");
+        assert_eq!(request.head.query.get("dry").map(String::as_str), Some("1"));
+        assert_eq!(request.head.query.get("kp").map(String::as_str), Some("50"));
+        assert_eq!(request.head.token.as_deref(), Some("secret"));
         assert_eq!(request.body, b"{\"a\":1}");
     }
 
@@ -10327,7 +10274,7 @@ mod tests {
         let raw = "GET /pose HTTP/1.1\r\nAuthorization: Bearer abc\r\n\r\n";
         let mut reader = std::io::Cursor::new(raw.as_bytes());
         let request = read_request(&mut reader, MAX_BODY_BYTES).unwrap();
-        assert_eq!(request.token.as_deref(), Some("abc"));
+        assert_eq!(request.head.token.as_deref(), Some("abc"));
 
         let raw = "POST /play HTTP/1.1\r\nContent-Length: nope\r\n\r\n";
         let mut reader = std::io::Cursor::new(raw.as_bytes());
@@ -10721,8 +10668,8 @@ mod tests {
         );
         let mut args = Args::default();
         args.execute = true;
-        args.feedback_timeout = 0.08;
-        args.tx_pace_us = 0;
+        args.hw.feedback_timeout = 0.08;
+        args.hw.tx_pace_us = 0;
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
 
@@ -10758,9 +10705,9 @@ mod tests {
         );
         let mut args = Args::default();
         args.execute = true;
-        args.watchdog_ms = 60;
-        args.feedback_timeout = 0.0;
-        args.tx_pace_us = 0;
+        args.hw.watchdog_ms = 60;
+        args.hw.feedback_timeout = 0.0;
+        args.hw.tx_pace_us = 0;
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
 
@@ -10801,9 +10748,9 @@ mod tests {
         );
         let mut args = Args::default();
         args.execute = true;
-        args.watchdog_ms = 0;
-        args.feedback_timeout = 0.0;
-        args.tx_pace_us = 0;
+        args.hw.watchdog_ms = 0;
+        args.hw.feedback_timeout = 0.0;
+        args.hw.tx_pace_us = 0;
         args.log = Some(PathBuf::from("coalesce.json"));
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
@@ -10864,7 +10811,7 @@ mod tests {
         );
         let mut args = Args::default();
         args.execute = true;
-        args.tx_pace_us = 0;
+        args.hw.tx_pace_us = 0;
         let stop = AtomicBool::new(true); // simulate SIGINT/SIGTERM received
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
@@ -10924,7 +10871,7 @@ mod tests {
         );
         let mut args = Args::default();
         args.execute = true;
-        args.tx_pace_us = 0;
+        args.hw.tx_pace_us = 0;
         args.log = Some(PathBuf::from("memory.json"));
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
@@ -10997,7 +10944,7 @@ mod tests {
         );
         let mut args = Args::default();
         args.execute = true;
-        args.tx_pace_us = 0;
+        args.hw.tx_pace_us = 0;
         args.log = Some(PathBuf::from("memory.json"));
         let stop = Arc::new(AtomicBool::new(false));
         let stop_trigger = Arc::clone(&stop);
@@ -11094,8 +11041,8 @@ mod tests {
             );
             let mut args = Args::default();
             args.execute = true;
-            args.tx_pace_us = 0;
-            args.gripper_stall = 0.2;
+            args.hw.tx_pace_us = 0;
+            args.hw.gripper_stall = 0.2;
             args.log = Some(PathBuf::from("air.json"));
             let mut logged = Vec::new();
             let mut notes = LogNotes::default();
@@ -11120,8 +11067,8 @@ mod tests {
             );
             let mut args = Args::default();
             args.execute = true;
-            args.tx_pace_us = 0;
-            args.gripper_stall = 0.2;
+            args.hw.tx_pace_us = 0;
+            args.hw.gripper_stall = 0.2;
             let mut logged = Vec::new();
             let mut notes = LogNotes::default();
             let code = play(&mut arm, &traj, &args, &mut logged, &mut notes).unwrap();
@@ -11143,9 +11090,9 @@ mod tests {
             );
             let mut args = Args::default();
             args.execute = true;
-            args.tx_pace_us = 0;
-            args.gripper_stall = 0.15;
-            args.gripper_stall_mode = GripperStallMode::Latch;
+            args.hw.tx_pace_us = 0;
+            args.hw.gripper_stall = 0.15;
+            args.hw.gripper_stall_mode = GripperStallMode::Latch;
             let mut logged = Vec::new();
             let mut notes = LogNotes::default();
             let code = play(&mut arm, &traj, &args, &mut logged, &mut notes).unwrap();
@@ -11356,17 +11303,17 @@ mod tests {
                        \"waypoints\":[{\"t\":0.0,\"q\":[0.0]},{\"t\":0.02,\"q\":[0.02]}]}";
 
         let mut req_bad = http_request("POST", "/play", Some("secret"), payload);
-        req_bad.query.insert("start_at_ms".into(), "nope".into());
+        req_bad.head.query.insert("start_at_ms".into(), "nope".into());
         let (status, _) = route(&open, &req_bad);
         assert_eq!(status, 400);
 
         let mut req_far = http_request("POST", "/play", Some("secret"), payload);
-        req_far.query.insert("start_at_ms".into(), (unix_now_ms() + 60_000).to_string());
+        req_far.head.query.insert("start_at_ms".into(), (unix_now_ms() + 60_000).to_string());
         let (status, _) = route(&open, &req_far);
         assert_eq!(status, 400);
 
         let mut req_stale = http_request("POST", "/play", Some("secret"), payload);
-        req_stale.query.insert("start_at_ms".into(), unix_now_ms().saturating_sub(10_000).to_string());
+        req_stale.head.query.insert("start_at_ms".into(), unix_now_ms().saturating_sub(10_000).to_string());
         let (status, _) = route(&open, &req_stale);
         assert_eq!(status, 409);
     }
@@ -11388,7 +11335,7 @@ mod tests {
         let target_ms = unix_now_ms() + 60;
         let mut args = Args::default();
         args.execute = true;
-        args.tx_pace_us = 0;
+        args.hw.tx_pace_us = 0;
         args.start_at_ms = Some(target_ms);
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
@@ -12002,9 +11949,9 @@ mod tests {
         );
         let mut args = Args::default();
         args.execute = true;
-        args.watchdog_ms = 0;
-        args.feedback_timeout = 0.0;
-        args.tx_pace_us = 0;
+        args.hw.watchdog_ms = 0;
+        args.hw.feedback_timeout = 0.0;
+        args.hw.tx_pace_us = 0;
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
 
@@ -12219,7 +12166,7 @@ mod tests {
     #[test]
     fn p0_7_play_gain_bounds_stall_mode_no_downgrade_and_model_gain_validation() {
         let mut state = serve_state(true, "sec");
-        state.args.gripper_stall_mode = GripperStallMode::Abort;
+        state.args.hw.gripper_stall_mode = GripperStallMode::Abort;
         let payload = "{\"format\":\"rebot-joint-trajectory\",\"ids\":[1,4],\"control_hz\":30,\
                        \"waypoints\":[{\"t\":0.0,\"q\":[0.0,0.0]},{\"t\":0.1,\"q\":[0.05,0.05]}]}";
 
@@ -12237,7 +12184,7 @@ mod tests {
             ("gripper_stall_mode", "bogus"),
         ] {
             let mut req = http_request("POST", "/play", Some("sec"), payload);
-            req.query.insert(k.to_string(), v.to_string());
+            req.head.query.insert(k.to_string(), v.to_string());
             let (st, body) = route(&state, &req);
             assert_eq!(st, 400, "expected 400 for ?{k}={v}, got {st}: {body}");
         }
@@ -12372,10 +12319,10 @@ mod tests {
 
     #[test]
     fn p1_3_serve_default_max_follow_error_and_every_tick_debounced_check_excludes_gripper() {
-        assert!((ServeArgs::default().max_follow_error - DEFAULT_MAX_FOLLOW_ERROR_RAD).abs() < 1e-9);
+        assert!((ServeArgs::default().hw.max_follow_error - DEFAULT_MAX_FOLLOW_ERROR_RAD).abs() < 1e-9);
         assert!(parse_serve_args(vec!["--max-follow-error".into(), "-0.1".into()]).is_err());
         match parse_serve_args(vec!["--max-follow-error".into(), "0.4".into()]).unwrap() {
-            Command::Serve(sa) => assert!((sa.max_follow_error - 0.4).abs() < 1e-9),
+            Command::Serve(sa) => assert!((sa.hw.max_follow_error - 0.4).abs() < 1e-9),
             other => panic!("expected Serve, got {other:?}"),
         }
 
@@ -12402,7 +12349,7 @@ mod tests {
         );
         let mut args = Args::default();
         args.execute = true;
-        args.max_follow_error = 0.20;
+        args.hw.max_follow_error = 0.20;
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
         assert_eq!(play(&mut arm, &traj, &args, &mut logged, &mut notes).unwrap(), 0);
@@ -12561,7 +12508,7 @@ mod tests {
         });
         let mut args1 = Args::default();
         args1.execute = true;
-        args1.ramp = 0.5;
+        args1.hw.ramp = 0.5;
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
         let code1 = play_with_stop(&mut arm1, &traj, &args1, &mut logged, &mut notes, &stop_align).unwrap();
@@ -12947,7 +12894,7 @@ mod tests {
         let traj = parse_inline(&traj_json).unwrap();
         let mut args = Args::default();
         args.execute = true;
-        args.feedback_timeout = 0.08;
+        args.hw.feedback_timeout = 0.08;
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
         let stop_flag = AtomicBool::new(false);
@@ -13055,8 +13002,8 @@ mod tests {
         let state = serve_state(true, "sec");
         let valid_traj = r#"{"format":"rebot-joint-trajectory","ids":[1,4],"control_hz":50,"waypoints":[{"t":0.0,"q":[0.0,0.0]},{"t":0.5,"q":[0.05,0.05]}]}"#;
         let mut play_req = http_request("POST", "/play", Some("sec"), valid_traj);
-        play_req.query.insert("kp".into(), "0.005".into());
-        play_req.query.insert("kd".into(), "0.00005".into());
+        play_req.head.query.insert("kp".into(), "0.005".into());
+        play_req.head.query.insert("kd".into(), "0.00005".into());
         let (st_kp, _) = route(&state, &play_req);
         assert_eq!(st_kp, 400, "HTTP /play with sub-LSB kp/kd must return 400");
 
@@ -13303,7 +13250,7 @@ mod tests {
         arm_col.bring_up().unwrap();
         let mut args = Args::default();
         args.execute = true;
-        args.max_follow_error = 0.25;
+        args.hw.max_follow_error = 0.25;
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
         let stop_flag = AtomicBool::new(false);
@@ -13397,9 +13344,9 @@ mod tests {
         let latch_traj = parse_inline(&latch_json).unwrap();
         let mut latch_args = Args::default();
         latch_args.execute = true;
-        latch_args.gripper_stall = 0.06;
-        latch_args.gripper_stall_mode = GripperStallMode::Latch;
-        latch_args.gripper_max_torque = 3.5;
+        latch_args.hw.gripper_stall = 0.06;
+        latch_args.hw.gripper_stall_mode = GripperStallMode::Latch;
+        latch_args.hw.gripper_max_torque = 3.5;
         let mut logged = Vec::new();
         let mut notes = LogNotes::default();
         let stop_flag = AtomicBool::new(false);
@@ -13493,8 +13440,8 @@ mod tests {
         let mut slow_args = Args::default();
         slow_args.execute = true;
         slow_args.speed = 0.1; // 0.04 s / 0.1 = 400 ms per waypoint wait (> 120 ms watchdog!)
-        slow_args.can_watchdog_ms = 120;
-        slow_args.watchdog_ms = 200;
+        slow_args.hw.can_watchdog_ms = 120;
+        slow_args.hw.watchdog_ms = 200;
         let mut slow_logged = Vec::new();
         let mut slow_notes = LogNotes::default();
         let slow_code = play_with_stop(
@@ -13695,7 +13642,7 @@ mod tests {
         let mut wd_args = Args::default();
         wd_args.execute = true;
         wd_args.speed = 0.1; // final waypoint wait = 200 ms, eff_wd_ms = max(60, 50) = 60 ms
-        wd_args.watchdog_ms = 60;
+        wd_args.hw.watchdog_ms = 60;
         let mut wd_logged = Vec::new();
         let mut wd_notes = LogNotes::default();
         let stop_flag = AtomicBool::new(false);

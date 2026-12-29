@@ -531,11 +531,26 @@ class FitResult:
     weights: np.ndarray
     covariance: np.ndarray
     free: list
-    sigma: dict
-    weakest: dict
-    predicted: dict
-    iterations: int
-    converged: bool
+
+    @property
+    def sigma(self) -> dict:
+        return self.rig.sigma
+
+    @property
+    def weakest(self) -> dict:
+        return self.rig.weakest
+
+    @property
+    def predicted(self) -> dict:
+        return self.rig.predicted
+
+    @property
+    def iterations(self) -> int:
+        return self.rig.iterations
+
+    @property
+    def converged(self) -> bool:
+        return self.rig.converged
 
 
 def _theta0(observations, tip, K, dist):
@@ -738,9 +753,7 @@ def _fit_pg(observations, K, dist, options, calib_fingerprint, device, mount, ds
         fitted=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         iterations=int(r["iterations"]), converged=bool(r["converged"]))
     return FitResult(rig=rig, residuals_px=per_pose, weights=w, covariance=cov,
-                     free=list(r["free"]), sigma=r["sigma"], weakest=r["weakest"],
-                     predicted=r["predicted"], iterations=int(r["iterations"]),
-                     converged=bool(r["converged"]))
+                     free=list(r["free"]))
 
 
 def fit(observations, K, dist, options: FitOptions | None = None, calib_fingerprint="",
@@ -862,9 +875,7 @@ def fit(observations, K, dist, options: FitOptions | None = None, calib_fingerpr
         converged=bool(converged),
     )
     return FitResult(rig=rig, residuals_px=per_pose, weights=weights[::2],
-                     covariance=covariance, free=list(model.free), sigma=sigma,
-                     weakest=weakest, predicted=predicted, iterations=iterations,
-                     converged=converged)
+                     covariance=covariance, free=list(model.free))
 
 
 # --------------------------------------------------------------------------- #

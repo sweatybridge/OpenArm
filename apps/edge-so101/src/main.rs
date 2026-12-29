@@ -1807,7 +1807,7 @@ fn authorised_headers(state: &ServerState, headers: &BTreeMap<String, String>) -
 }
 
 fn authorised(state: &ServerState, request: &Request) -> bool {
-    authorised_headers(state, &request.headers)
+    authorised_headers(state, &request.head.headers)
 }
 
 fn health(state: &ServerState) -> serde_json::Value {
@@ -1892,6 +1892,7 @@ fn handle_pose(state: &ServerState) -> (u16, serde_json::Value) {
 
 fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
     let dry = request
+        .head
         .query
         .get("dry")
         .map(|v| v == "1" || v == "true")
@@ -1923,7 +1924,7 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
             );
         }
     };
-    let start_at_ms = match request.query.get("start_at_ms") {
+    let start_at_ms = match request.head.query.get("start_at_ms") {
         Some(raw) if !raw.trim().is_empty() => match validate_start_at_ms(raw) {
             Ok(ms) => Some(ms),
             Err((code, msg)) => {
@@ -1933,7 +1934,7 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
         _ => None,
     };
 
-    let speed: f64 = match request.query.get("speed") {
+    let speed: f64 = match request.head.query.get("speed") {
         Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<f64>() {
             Ok(v) => match validate_play_speed(v, state.args.hw.mock) {
                 Ok(ok_v) => ok_v,
@@ -1963,6 +1964,7 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
         );
     }
     let fast_requested = request
+        .head
         .query
         .get("fast")
         .map(|v| v == "1" || v == "true")
@@ -2656,8 +2658,8 @@ fn handle_teleop_stop(state: &ServerState) -> (u16, serde_json::Value) {
 }
 
 fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
-    if request.path == "/health" {
-        return if request.method == "GET" {
+    if request.head.path == "/health" {
+        return if request.head.method == "GET" {
             (200, health(state))
         } else {
             (
@@ -2672,7 +2674,7 @@ fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
             serde_json::json!({ "ok": false, "error": "missing or wrong X-Rebot-Token" }),
         );
     }
-    match (request.method.as_str(), request.path.as_str()) {
+    match (request.head.method.as_str(), request.head.path.as_str()) {
         ("GET", "/pose") => handle_pose(state),
         ("POST", "/play") => handle_play(state, request),
         ("POST", "/stop") => handle_stop(state),
@@ -3247,13 +3249,16 @@ mod tests {
         if let Some(t) = token {
             headers.insert("x-rebot-token".into(), t.into());
         }
-        Request {
-            method: method.into(),
-            path: p.into(),
-            query,
-            headers,
-            body: body.as_bytes().to_vec(),
-        }
+        Request::from_head_and_body(
+            RequestHead {
+                method: method.into(),
+                path: p.into(),
+                query,
+                headers,
+                content_length: body.len(),
+            },
+            body.as_bytes().to_vec(),
+        )
     }
 
     fn sample_traj_json() -> String {
