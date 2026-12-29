@@ -361,6 +361,59 @@
     renderControls();
   }
 
+  let pendingTelem = null;
+  let telemRaf = 0;
+  let lastHudFlushAt = 0;
+
+  function flushTelemetryHud(now) {
+    telemRaf = 0;
+    const t = pendingTelem;
+    if (!t || !activeControl) {
+      pendingTelem = null;
+      return;
+    }
+    if (lastHudFlushAt && (now - lastHudFlushAt) < 60) {
+      telemRaf = requestAnimationFrame(flushTelemetryHud);
+      return;
+    }
+    lastHudFlushAt = now;
+    pendingTelem = null;
+    let nextLabel;
+    let nextCls;
+    if (t.watchdog_tripped) {
+      nextLabel = "state: watchdog_hold";
+      nextCls = "pill mono warn";
+    } else {
+      const st = t.state || (t.ok ? "ok" : (t.error || "err"));
+      nextLabel = `state: ${st}`;
+      if (st === "aligning" && t.match_joint && typeof t.match_delta_rad === "number") {
+        const sign = t.match_delta_rad >= 0 ? "+" : "";
+        const tol = typeof t.match_tol_rad === "number" ? ` / ±${t.match_tol_rad.toFixed(2)}` : "";
+        nextLabel = `state: aligning · j${t.match_joint_idx} ${t.match_joint} ${sign}${t.match_delta_rad.toFixed(2)} rad${tol}`;
+      } else if (st === "collision_hold") {
+        if (typeof t.self_clearance_m === "number") {
+          nextLabel = `state: collision_hold (self ${(t.self_clearance_m * 100).toFixed(1)} cm)`;
+        } else if (typeof t.clearance_m === "number") {
+          nextLabel = `state: collision_hold (inter-arm ${(t.clearance_m * 100).toFixed(1)} cm)`;
+        }
+      }
+      nextCls = "pill mono " + (st === "tracking" ? "ok" : (t.ok ? "warn" : "bad"));
+    }
+    if (hudState.textContent !== nextLabel) hudState.textContent = nextLabel;
+    if (hudState.className !== nextCls) hudState.className = nextCls;
+    if (typeof t.seq === "number") {
+      const seqStr = `seq: ${t.seq}`;
+      if (hudSeq.textContent !== seqStr) hudSeq.textContent = seqStr;
+    }
+    if (Array.isArray(t.q_cmd)) {
+      let txt = "q_cmd: [" + t.q_cmd.map((v) => Number(v).toFixed(3)).join(", ") + "]";
+      if (Array.isArray(t.q_leader)) {
+        txt += " · q_leader: [" + t.q_leader.map((v) => Number(v).toFixed(3)).join(", ") + "]";
+      }
+      footerJoints.textContent = txt;
+    }
+  }
+
   async function ensurePeer() {
     if (activePeer && activePeer.isOpen()) return activePeer;
     if (peerConnecting) throw new Error("video connection already in progress");
@@ -384,7 +437,7 @@
           const now = performance.now();
           lastVideoFrameAt = now;
           lastVideoError = "";
-          hudVideo.title = "";
+          if (hudVideo.title) hudVideo.title = "";
           if (autoEngagePending && activeControl && !videoStalled) {
             autoEngagePending = false;
             if (document.visibilityState === "visible" && document.hasFocus()) {
@@ -400,11 +453,11 @@
             }
           }
           fpsFrames += 1;
-          lastDims = `${w}x${h}`;
           if (now - fpsLastT >= 500) {
             const fps = (fpsFrames * 1000) / (now - fpsLastT);
+            lastDims = `${w}x${h}`;
             hudVideo.textContent = `video: ${lastDims} @ ${fps.toFixed(1)} fps`;
-            hudVideo.className = "pill mono ok";
+            if (hudVideo.className !== "pill mono ok") hudVideo.className = "pill mono ok";
             fpsFrames = 0;
             fpsLastT = now;
           }
@@ -429,6 +482,7 @@
             t.status === 502
           );
           if (lostControl || t.edge_ok === false) {
+            pendingTelem = null;
             const msg = t.fault || t.edge_error || t.error || "edge error";
             hudState.textContent = `fault: ${msg}`;
             hudState.className = "pill mono bad";
@@ -442,34 +496,8 @@
             }
             return;
           }
-          if (t.watchdog_tripped) {
-            hudState.textContent = "state: watchdog_hold";
-            hudState.className = "pill mono warn";
-          } else {
-            const st = t.state || (t.ok ? "ok" : (t.error || "err"));
-            let stateLabel = `state: ${st}`;
-            if (st === "aligning" && t.match_joint && typeof t.match_delta_rad === "number") {
-              const sign = t.match_delta_rad >= 0 ? "+" : "";
-              const tol = typeof t.match_tol_rad === "number" ? ` / ±${t.match_tol_rad.toFixed(2)}` : "";
-              stateLabel = `state: aligning · j${t.match_joint_idx} ${t.match_joint} ${sign}${t.match_delta_rad.toFixed(2)} rad${tol}`;
-            } else if (st === "collision_hold") {
-              if (typeof t.self_clearance_m === "number") {
-                stateLabel = `state: collision_hold (self ${(t.self_clearance_m * 100).toFixed(1)} cm)`;
-              } else if (typeof t.clearance_m === "number") {
-                stateLabel = `state: collision_hold (inter-arm ${(t.clearance_m * 100).toFixed(1)} cm)`;
-              }
-            }
-            hudState.textContent = stateLabel;
-            hudState.className = "pill mono " + (st === "tracking" ? "ok" : (t.ok ? "warn" : "bad"));
-          }
-          if (typeof t.seq === "number") hudSeq.textContent = `seq: ${t.seq}`;
-          if (Array.isArray(t.q_cmd)) {
-            let txt = "q_cmd: [" + t.q_cmd.map((v) => Number(v).toFixed(3)).join(", ") + "]";
-            if (Array.isArray(t.q_leader)) {
-              txt += " · q_leader: [" + t.q_leader.map((v) => Number(v).toFixed(3)).join(", ") + "]";
-            }
-            footerJoints.textContent = txt;
-          }
+          pendingTelem = t;
+          if (!telemRaf) telemRaf = requestAnimationFrame(flushTelemetryHud);
         },
         onClose: () => {
           if (myPeerGen !== peerGen) return;
@@ -716,10 +744,17 @@
     if (activePeer) activePeer.stop();
   });
 
+  let healthAbort = null;
   async function pollHealth() {
     const gen = controlGen;
+    if (healthAbort) {
+      try { healthAbort.abort(); } catch {}
+    }
+    const ac = new AbortController();
+    healthAbort = ac;
+    const timer = setTimeout(() => ac.abort(), 4000);
     try {
-      const r = await fetch("/health", { cache: "no-store" });
+      const r = await fetch("/health", { cache: "no-store", signal: ac.signal });
       if (!r.ok) throw new Error("HTTP " + r.status);
       const h = await r.json();
       tokenWrap.hidden = !h.auth_required;
@@ -778,7 +813,11 @@
       }
       renderControls();
     } catch (err) {
+      if (ac.signal.aborted && healthAbort !== ac) return;
       footerServer.textContent = "server: unreachable";
+    } finally {
+      clearTimeout(timer);
+      if (healthAbort === ac) healthAbort = null;
     }
   }
 

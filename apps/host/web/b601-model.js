@@ -77,6 +77,9 @@
   const HORIZONTAL_EXT_PITCH_DEG = 30;
   const TOP_DOWN_EXT_PITCH_DEG = 60;
 
+  const FIXED_R = CHAIN.map((joint) => rpyToMatrix(joint.rpy));
+  const TOOL_R = rpyToMatrix(TOOL_RPY);
+
   function forward(q, withFrames) {
     let rotation = identity();
     let position = [0, 0, 0];
@@ -85,7 +88,7 @@
       const joint = CHAIN[index];
       const offset = matVec(rotation, joint.xyz);
       position = [position[0] + offset[0], position[1] + offset[1], position[2] + offset[2]];
-      rotation = matMul(rotation, rpyToMatrix(joint.rpy));
+      rotation = matMul(rotation, FIXED_R[index]);
       if (withFrames) {
         frames.push({ position: position.slice(), axis: matVec(rotation, joint.axis) });
       }
@@ -93,7 +96,7 @@
     }
     const toolOffset = matVec(rotation, TOOL_XYZ);
     position = [position[0] + toolOffset[0], position[1] + toolOffset[1], position[2] + toolOffset[2]];
-    rotation = matMul(rotation, rpyToMatrix(TOOL_RPY));
+    rotation = matMul(rotation, TOOL_R);
     return withFrames ? { rotation: rotation, position: position, frames: frames }
       : { rotation: rotation, position: position };
   }

@@ -771,32 +771,63 @@
       ctx.restore();
     }
 
-    function drawGridAndAxes(proj, planeZ) {
-      const b = activeBounds();
-      // 10 cm metric grid on the worktop plane.
+    function drawGridAndAxes(proj, planeZ, bounds) {
+      const b = bounds || activeBounds();
+      // 10 cm metric grid on the worktop plane — batched by stroke style.
       const xStart = Math.ceil(b.xMin * 10) / 10;
       const yStart = Math.ceil(b.yMin * 10) / 10;
+      const minorSegs = [];
+      const majorSegs = [];
       for (let x = xStart; x <= b.xMax + 0.001; x = Math.round((x + 0.1) * 100) / 100) {
-        const major = Math.abs(x) < 1e-6;
-        drawLine3D(proj, [x, b.yMin, planeZ], [x, b.yMax, planeZ],
-          major ? "rgba(255,255,255,0.28)" : "rgba(255,255,255,0.11)",
-          major ? 1.4 : 1);
+        const a = proj.project([x, b.yMin, planeZ]);
+        const c = proj.project([x, b.yMax, planeZ]);
+        if (a && c) (Math.abs(x) < 1e-6 ? majorSegs : minorSegs).push(a, c);
       }
       for (let y = yStart; y <= b.yMax + 0.001; y = Math.round((y + 0.1) * 100) / 100) {
-        const major = Math.abs(y) < 1e-6;
-        drawLine3D(proj, [b.xMin, y, planeZ], [b.xMax, y, planeZ],
-          major ? "rgba(255,255,255,0.28)" : "rgba(255,255,255,0.11)",
-          major ? 1.4 : 1);
+        const a = proj.project([b.xMin, y, planeZ]);
+        const c = proj.project([b.xMax, y, planeZ]);
+        if (a && c) (Math.abs(y) < 1e-6 ? majorSegs : minorSegs).push(a, c);
+      }
+      ctx.save();
+      if (minorSegs.length) {
+        ctx.strokeStyle = "rgba(255,255,255,0.11)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (let i = 0; i < minorSegs.length; i += 2) {
+          ctx.moveTo(minorSegs[i].x, minorSegs[i].y);
+          ctx.lineTo(minorSegs[i + 1].x, minorSegs[i + 1].y);
+        }
+        ctx.stroke();
+      }
+      if (majorSegs.length) {
+        ctx.strokeStyle = "rgba(255,255,255,0.28)";
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        for (let i = 0; i < majorSegs.length; i += 2) {
+          ctx.moveTo(majorSegs[i].x, majorSegs[i].y);
+          ctx.lineTo(majorSegs[i + 1].x, majorSegs[i + 1].y);
+        }
+        ctx.stroke();
       }
       // Subtle table border.
-      const c0 = [b.xMin, b.yMin, planeZ];
-      const c1 = [b.xMax, b.yMin, planeZ];
-      const c2 = [b.xMax, b.yMax, planeZ];
-      const c3 = [b.xMin, b.yMax, planeZ];
-      drawLine3D(proj, c0, c1, "rgba(148,163,184,0.35)", 1.2);
-      drawLine3D(proj, c1, c2, "rgba(148,163,184,0.35)", 1.2);
-      drawLine3D(proj, c2, c3, "rgba(148,163,184,0.35)", 1.2);
-      drawLine3D(proj, c3, c0, "rgba(148,163,184,0.35)", 1.2);
+      const bc = [
+        proj.project([b.xMin, b.yMin, planeZ]),
+        proj.project([b.xMax, b.yMin, planeZ]),
+        proj.project([b.xMax, b.yMax, planeZ]),
+        proj.project([b.xMin, b.yMax, planeZ]),
+      ];
+      if (bc[0] && bc[1] && bc[2] && bc[3]) {
+        ctx.strokeStyle = "rgba(148,163,184,0.35)";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(bc[0].x, bc[0].y);
+        ctx.lineTo(bc[1].x, bc[1].y);
+        ctx.lineTo(bc[2].x, bc[2].y);
+        ctx.lineTo(bc[3].x, bc[3].y);
+        ctx.closePath();
+        ctx.stroke();
+      }
+      ctx.restore();
 
       // Metric ticks along +X axis.
       ctx.font = "500 10.5px ui-monospace, SFMono-Regular, Consolas, monospace";
@@ -1100,6 +1131,8 @@
           const bp = window.So101Model.parseBasePose(spec.base_pose);
           const ck = armId + "|" + z.toFixed(3) + "|" + bp.map((v) => v.toFixed(3)).join(",");
           if (!Object.prototype.hasOwnProperty.call(so101BandCache, ck)) {
+            const keys = Object.keys(so101BandCache);
+            if (keys.length >= 16) delete so101BandCache[keys[0]];
             so101BandCache[ck] = window.So101Model.computeReachBand(z, bp);
           }
           const sBand = so101BandCache[ck];
@@ -1282,17 +1315,17 @@
       }
     }
 
-    function drawRobotArm(proj, rawQ, planeZ, size) {
+    function drawRobotArm(proj, rawQ, planeZ, size, secArms) {
       const isLive = Array.isArray(rawQ) && rawQ.length >= 6;
       const q = isLive ? rawQ : STANDBY_Q;
       const wantCad = armStyle === "cad" && Boolean(cadRenderer && window.CadRenderer);
       if (wantCad && cadRenderer.getStatus().state === "idle") {
         cadRenderer.load();
       }
-      const secArms = collectSecondaryArms();
-      if (wantCad && secArms.length && typeof cadRenderer.loadArm === "function") {
+      const list = secArms || collectSecondaryArms();
+      if (wantCad && list.length && typeof cadRenderer.loadArm === "function") {
         const seenKinds = new Set();
-        secArms.forEach((sa) => {
+        list.forEach((sa) => {
           if (seenKinds.has(sa.kind)) return;
           seenKinds.add(sa.kind);
           if (cadRenderer.getArmStatus(sa.kind).state === "idle") {
@@ -1302,7 +1335,7 @@
       }
       const drawWebglArm = Boolean(wantCad && cadRenderer.ready);
       const cadSecArms = (wantCad && typeof cadRenderer.isArmReady === "function")
-        ? secArms.filter((sa) => cadRenderer.isArmReady(sa.kind))
+        ? list.filter((sa) => cadRenderer.isArmReady(sa.kind))
         : [];
       const extraArms = cadSecArms.map((sa) => ({
         kind: sa.kind,
@@ -1333,7 +1366,8 @@
         cadSecArms.forEach((sa) => {
           drawSecondaryFootprint(proj, sa.basePose, planeZ);
           if (proj.mode === "3d") {
-            const sPts = window.So101Model.forwardWorld(sa.q.slice(0, 5), sa.basePose).links;
+            if (!sa._fk) sa._fk = window.So101Model.forwardWorld(sa.q.slice(0, 5), sa.basePose);
+            const sPts = sa._fk.links;
             for (let i = 0; i < sPts.length - 1; i += 1) {
               drawLine3D(proj,
                 [sPts[i][0], sPts[i][1], planeZ + 0.001],
@@ -1364,9 +1398,9 @@
       drawRobotArmUrdf(proj, q, planeZ, isLive);
     }
 
-    function drawSecondaryArms(proj, planeZ) {
-      const secArms = collectSecondaryArms();
-      secArms.forEach((sa) => {
+    function drawSecondaryArms(proj, planeZ, secArms) {
+      const list = secArms || collectSecondaryArms();
+      list.forEach((sa) => {
         const bp = sa.basePose;
         const q = sa.q;
         const isLive = sa.isLive;
@@ -1389,7 +1423,7 @@
           ctx.restore();
         }
 
-        const fk = window.So101Model.forwardWorld(q.slice(0, 5), bp);
+        const fk = sa._fk || (sa._fk = window.So101Model.forwardWorld(q.slice(0, 5), bp));
         const pts = fk.links;
         if (!renderedByCad) {
           if (proj.mode === "3d") {
@@ -1615,16 +1649,28 @@
       ctx.restore();
     }
 
+    let lastTexAt = 0;
+    let lastTexSig = "";
+    let lastFusedCount = 0;
+    let interactiveUntil = 0;
+
+    function markInteractive() {
+      interactiveUntil = performance.now() + 220;
+    }
+
     function render(now) {
       rafId = 0;
       if (!active) return;
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      // Cap at ~20 fps so dual video readback + 3D render stays light on CPU.
-      if (now && lastDrawAt && (now - lastDrawAt) < 48) {
+      const tNow = now || performance.now();
+      const interacting = tNow < interactiveUntil || Boolean(drag);
+      // Allow 60 fps during orbit/pan/zoom; cap steady-state video refresh at ~20 fps.
+      const minInterval = interacting ? 14 : 48;
+      if (lastDrawAt && (tNow - lastDrawAt) < minInterval) {
         rafId = requestAnimationFrame(render);
         return;
       }
-      lastDrawAt = now || performance.now();
+      lastDrawAt = tNow;
 
       const size = sizeCanvas();
       ctx.fillStyle = "#0b0e13";
@@ -1634,17 +1680,31 @@
       const planeZ = Number((config && config.plane_z) || 0);
       const height = Number(getHeight() || 0);
       const cams = getCameras() || [];
-      const fusedCount = fuseTableTexture(cams, planeZ);
+      const bounds = activeBounds();
+
+      // Only re-fuse video texture at <=20 Hz and when camera frames or settings actually advance.
+      let texSig = sourceFilter + "|" + planeZ.toFixed(3);
+      for (let i = 0; i < cams.length; i += 1) {
+        const v = cams[i] && cams[i].video;
+        texSig += "|" + (v && v.videoWidth ? v.currentTime.toFixed(3) : "0");
+      }
+      if ((tNow - lastTexAt) >= 48 && (texSig !== lastTexSig || lastFusedCount === 0)) {
+        lastFusedCount = fuseTableTexture(cams, planeZ);
+        lastTexAt = tNow;
+        lastTexSig = texSig;
+      }
+      const fusedCount = lastFusedCount;
       const proj = currentProjector(size);
+      const secArms = collectSecondaryArms();
 
       drawTablePlane(proj, planeZ);
-      drawGridAndAxes(proj, planeZ);
+      drawGridAndAxes(proj, planeZ, bounds);
       drawBaseTags(proj, config);
       drawHeightfield(proj, planeZ);
       drawReachBand(proj, config, height);
       drawCameraFrustums(proj, cams, planeZ);
-      drawRobotArm(proj, getArmJoints(), planeZ, size);
-      drawSecondaryArms(proj, planeZ);
+      drawRobotArm(proj, getArmJoints(), planeZ, size, secArms);
+      drawSecondaryArms(proj, planeZ, secArms);
       drawHeightfieldLabels(proj);
       drawMarkers(proj, getMarkers(), planeZ);
       drawHoverReticle(proj, planeZ, size);
@@ -1689,10 +1749,19 @@
 
     /* -------------------------------------------------- pointer controls */
 
+    function cssDims() {
+      if (cachedCssSize && cachedCssSize.width > 0 && cachedCssSize.height > 0) {
+        return cachedCssSize;
+      }
+      const r = canvas.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) cachedCssSize = { width: r.width, height: r.height };
+      return cachedCssSize || { width: canvas.width || 1, height: canvas.height || 1 };
+    }
+
     let drag = null;
     canvas.addEventListener("pointerdown", (e) => {
       if (!active) return;
-      canvas.setPointerCapture(e.pointerId);
+      try { canvas.setPointerCapture(e.pointerId); } catch (_err) {}
       drag = {
         id: e.pointerId,
         startX: e.clientX,
@@ -1702,13 +1771,14 @@
         moved: false,
         pan: e.button === 2 || e.shiftKey,
       };
+      markInteractive();
     });
 
     canvas.addEventListener("pointermove", (e) => {
       if (!active) return;
-      const rect = canvas.getBoundingClientRect();
-      const sx = e.clientX - rect.left;
-      const sy = e.clientY - rect.top;
+      const dims = cssDims();
+      const sx = e.offsetX;
+      const sy = e.offsetY;
       if (drag && drag.id === e.pointerId) {
         const dx = e.clientX - drag.lastX;
         const dy = e.clientY - drag.lastY;
@@ -1718,10 +1788,11 @@
           drag.moved = true;
         }
         if (drag.moved) {
+          markInteractive();
           if (viewMode === "3d") {
             if (drag.pan) {
               const panScale = orbit.distance * 0.0014;
-              const cam = makeOrbitCamera(orbit, rect.width, rect.height);
+              const cam = makeOrbitCamera(orbit, dims.width, dims.height);
               orbit.target = add3(orbit.target, scale3(cam.right, -dx * panScale));
               orbit.target = add3(orbit.target, scale3(cam.up, dy * panScale));
             } else {
@@ -1729,7 +1800,7 @@
               orbit.pitch = clamp(orbit.pitch + dy * 0.008, 0.12, 1.50);
             }
           } else {
-            const view = makeTopDownView(activeBounds(), topPan, topZoom, rect.width, rect.height);
+            const view = makeTopDownView(activeBounds(), topPan, topZoom, dims.width, dims.height);
             topPan.y += dx / view.scale;
             topPan.x += dy / view.scale;
           }
@@ -1740,7 +1811,7 @@
       const config = getConfig();
       const planeZ = Number((config && config.plane_z) || 0);
       const z = planeZ + Number(getHeight() || 0);
-      const proj = currentProjector({ width: rect.width, height: rect.height });
+      const proj = currentProjector(dims);
       const pt = proj.unproject(sx, sy, z);
       const b = activeBounds();
       if (pt && pt[0] >= b.xMin && pt[0] <= b.xMax
@@ -1757,13 +1828,13 @@
       const wasClick = !drag.moved && e.button === 0;
       drag = null;
       if (wasClick && onPick) {
-        const rect = canvas.getBoundingClientRect();
-        const sx = e.clientX - rect.left;
-        const sy = e.clientY - rect.top;
+        const dims = cssDims();
+        const sx = e.offsetX;
+        const sy = e.offsetY;
         const config = getConfig();
         const planeZ = Number((config && config.plane_z) || 0);
         const z = planeZ + Number(getHeight() || 0);
-        const proj = currentProjector({ width: rect.width, height: rect.height });
+        const proj = currentProjector(dims);
         const pt = proj.unproject(sx, sy, z);
         const b = activeBounds();
         if (pt && pt[0] >= b.xMin && pt[0] <= b.xMax
@@ -1778,12 +1849,16 @@
       }
     });
 
+    canvas.addEventListener("pointercancel", (e) => {
+      if (drag && drag.id === e.pointerId) drag = null;
+    });
     canvas.addEventListener("pointerleave", () => { hoverPoint = null; });
     canvas.addEventListener("contextmenu", (e) => { if (active) e.preventDefault(); });
-    canvas.addEventListener("dblclick", () => { if (active) resetCamera(); });
+    canvas.addEventListener("dblclick", () => { if (active) { markInteractive(); resetCamera(); } });
     canvas.addEventListener("wheel", (e) => {
       if (!active) return;
       e.preventDefault();
+      markInteractive();
       const factor = e.deltaY > 0 ? 1.1 : 0.91;
       if (viewMode === "3d") {
         orbit.distance = clamp(orbit.distance * factor, 0.35, 2.6);

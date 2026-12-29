@@ -404,29 +404,20 @@
     // and fold the oldest middle atomic tool units into the progress digest.
     if (overBudget() && history.length > 2) {
       const pinStart = isRealUserTurn(history[0]) ? 1 : 0;
-      const keepTail = 2;
-      while (overBudget()) {
-        const units = groupAtomicUnits(history, pinStart);
-        if (units.length <= keepTail) break;
-        const oldest = units[0];
-        summariseUnitIntoProgress(history, oldest.start, oldest.end, progressState, summariseResult);
+      const units = groupAtomicUnits(history, pinStart);
+      let unitIdx = 0;
+      let removedSoFar = 0;
+      while (overBudget() && (units.length - unitIdx) > 1) {
+        const oldest = units[unitIdx];
+        const start = oldest.start - removedSoFar;
         const count = oldest.end - oldest.start;
-        history.splice(oldest.start, count);
+        summariseUnitIntoProgress(history, start, start + count, progressState, summariseResult);
+        history.splice(start, count);
+        removedSoFar += count;
         droppedMessages += count;
         foldedUnits += 1;
         highestTier = 4;
-      }
-      // Last-resort: if still over budget with 2 units left, fold down to 1 tail unit.
-      while (overBudget()) {
-        const units = groupAtomicUnits(history, pinStart);
-        if (units.length <= 1) break;
-        const oldest = units[0];
-        summariseUnitIntoProgress(history, oldest.start, oldest.end, progressState, summariseResult);
-        const count = oldest.end - oldest.start;
-        history.splice(oldest.start, count);
-        droppedMessages += count;
-        foldedUnits += 1;
-        highestTier = 4;
+        unitIdx += 1;
       }
     }
 
@@ -562,17 +553,31 @@
     }
     const repaired = repairDanglingToolCalls(cleaned);
 
+    // Track per-message JSON byte sizes incrementally to avoid O(N^2) re-stringify.
+    const msgSizes = repaired.map((m) => JSON.stringify(m).length);
+    let totalBytes = 2; // "[]"
+    for (let i = 0; i < msgSizes.length; i += 1) {
+      totalBytes += msgSizes[i] + (i > 0 ? 1 : 0);
+    }
+    function dropRange(start, count) {
+      for (let i = start; i < start + count; i += 1) {
+        totalBytes -= msgSizes[i] + 1;
+      }
+      repaired.splice(start, count);
+      msgSizes.splice(start, count);
+    }
+
     // Trim oldest atomic units if over message cap or storage byte cap.
-    while (repaired.length > maxMessages || JSON.stringify(repaired).length > maxBytes) {
+    while (repaired.length > maxMessages || totalBytes > maxBytes) {
       const nextUser = repaired.findIndex((msg, idx) => idx > 0 && isRealUserTurn(msg));
       if (nextUser > 0) {
-        repaired.splice(0, nextUser);
+        dropRange(0, nextUser);
         continue;
       }
       const units = groupAtomicUnits(repaired, isRealUserTurn(repaired[0]) ? 1 : 0);
       if (units.length <= 1) break;
-      const drop = units[0].end - units[0].start;
-      repaired.splice(units[0].start, Math.max(1, drop));
+      const drop = Math.max(1, units[0].end - units[0].start);
+      dropRange(units[0].start, drop);
     }
     // Never leave an orphaned tool/assistant message at index 0 before the first user turn.
     while (repaired.length && !isRealUserTurn(repaired[0])) {

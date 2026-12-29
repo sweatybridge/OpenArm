@@ -75,7 +75,24 @@
       if (badge) badge.classList.toggle("adjusting", value);
     }
 
+    let winBound = false;
+    function bindWindowFallback() {
+      if (winBound) return;
+      winBound = true;
+      window.addEventListener("pointermove", move, { passive: false });
+      window.addEventListener("pointerup", up);
+      window.addEventListener("pointercancel", cancel);
+    }
+    function unbindWindowFallback() {
+      if (!winBound) return;
+      winBound = false;
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", cancel);
+    }
+
     function releasePointer() {
+      unbindWindowFallback();
       if (pointerId !== null && stage) {
         try { stage.releasePointerCapture(pointerId); } catch (error) { /* not captured */ }
       }
@@ -108,7 +125,11 @@
       startY = event.clientY;
       startHeight = height;
       if (stage) {
-        try { stage.setPointerCapture(event.pointerId); } catch (error) { /* synthetic mouse */ }
+        try {
+          stage.setPointerCapture(event.pointerId);
+        } catch (error) {
+          bindWindowFallback();
+        }
       }
     }
 
@@ -143,10 +164,9 @@
 
     if (stage) {
       stage.addEventListener("pointerdown", down);
-      // On window, not stage: a height drag often ends outside the video.
-      window.addEventListener("pointermove", move, { passive: false });
-      window.addEventListener("pointerup", up);
-      window.addEventListener("pointercancel", cancel);
+      stage.addEventListener("pointermove", move);
+      stage.addEventListener("pointerup", up);
+      stage.addEventListener("pointercancel", cancel);
       window.addEventListener("blur", reset);
       stage.addEventListener("contextmenu", (event) => {
         if (mode !== "idle") event.preventDefault();

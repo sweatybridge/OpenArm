@@ -132,6 +132,36 @@
     return { data: ctx.getImageData(0, 0, w, h).data, width: w, height: h };
   }
 
+  let rotCanvas = null;
+  let rotCtx = null;
+
+  function grabRotatedImageData(video, turns) {
+    const steps = ((Math.round(turns) % 4) + 4) % 4;
+    if (!steps && videoTools) return videoTools.grabImageData(video);
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (!vw || !vh) throw new Error("the camera has no frame yet");
+    const odd = (steps % 2) === 1;
+    const w = odd ? vh : vw;
+    const h = odd ? vw : vh;
+    if (!rotCanvas) {
+      rotCanvas = document.createElement("canvas");
+      rotCtx = rotCanvas.getContext("2d", { willReadFrequently: true });
+    }
+    if (rotCanvas.width !== w || rotCanvas.height !== h) {
+      rotCanvas.width = w;
+      rotCanvas.height = h;
+    }
+    rotCtx.save();
+    rotCtx.setTransform(1, 0, 0, 1, 0, 0);
+    if (steps === 1) { rotCtx.translate(w, 0); rotCtx.rotate(Math.PI / 2); }
+    else if (steps === 2) { rotCtx.translate(w, h); rotCtx.rotate(Math.PI); }
+    else if (steps === 3) { rotCtx.translate(0, h); rotCtx.rotate(-Math.PI / 2); }
+    rotCtx.drawImage(video, 0, 0, vw, vh);
+    rotCtx.restore();
+    return { data: rotCtx.getImageData(0, 0, w, h).data, width: w, height: h };
+  }
+
   function solveTagDetailed(pixels, width, height, calibration, markerOrMarkers, planeZ, turn) {
     if (!window.ArucoPose) throw new Error("the browser ArUco detector is not loaded");
     const markers = normalizeMarkers(markerOrMarkers);
@@ -195,15 +225,19 @@
         }
         status("locating the base tag in this frame", "");
         if (!videoTools) throw new Error("the video helpers are not loaded");
-        const frame = videoTools.grabImageData(video);
         // Prefer the host-measured turn (its sign is resolved from the tag);
         // fall back to the page's turn() and then the frame shape.
         const measured = cam.stream_turn && Number.isFinite(Number(cam.stream_turn.turns))
           ? ((Math.round(Number(cam.stream_turn.turns)) % 4) + 4) % 4
           : turn();
+        let applied = Number.isFinite(Number(measured))
+          ? ((Math.round(Number(measured)) % 4) + 4) % 4
+          : G.shapeTurn(calibration.image_size, [video.videoWidth, video.videoHeight]);
+        if (!(applied >= 0)) applied = 0;
+        const frame = grabRotatedImageData(video, applied);
         try {
           T = solveTag(frame.data, frame.width, frame.height,
-            calibration, markers, data.plane_z, measured);
+            calibration, markers, data.plane_z, 0);
         } catch (err) {
           const fallback = livePose ? livePose() : null;
           if (!fallback) throw err;

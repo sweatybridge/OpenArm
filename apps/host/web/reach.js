@@ -74,8 +74,29 @@
     const getArms = typeof options.getArms === "function" ? options.getArms : null;
     const isFixed = () => mode() === "fixed";
     const context = canvas.getContext("2d");
-    const useEkf = POSE_FILTER !== "tag" && Boolean(window.RebotEkf);
+    let useEkf = POSE_FILTER !== "tag" && Boolean(window.RebotEkf);
     let ekf = null;
+    if (POSE_FILTER === "ekf" && !useEkf && typeof document !== "undefined") {
+      if (!window.__rebotEkfPromise) {
+        window.__rebotEkfPromise = new Promise((resolve) => {
+          const s = document.createElement("script");
+          s.src = "/ekf.js";
+          s.async = true;
+          s.onload = () => resolve(Boolean(window.RebotEkf));
+          s.onerror = () => resolve(false);
+          document.head.appendChild(s);
+        });
+      }
+      window.__rebotEkfPromise.then((loaded) => {
+        if (!loaded || !window.RebotEkf) return;
+        useEkf = true;
+        if (visible && !isFixed()) {
+          requestMotion();
+          startMotion();
+          draw();
+        }
+      });
+    }
 
     let visible = false;
     let loading = false;
@@ -402,7 +423,7 @@
     function drawBand(camera, pose, label) {
       const size = sizeCanvas();
       context.clearRect(0, 0, size.width, size.height);
-      const box = contentBox();
+      const box = contentBox(size);
       if (!box) return;
       context.save();
       context.beginPath();
@@ -460,6 +481,8 @@
           const bp = window.So101Model.parseBasePose(spec.base_pose);
           const ck = armId + "|" + band.tipHeight.toFixed(3) + "|" + bp.map((v) => v.toFixed(3)).join(",");
           if (!Object.prototype.hasOwnProperty.call(so101BandCache, ck)) {
+            const keys = Object.keys(so101BandCache);
+            if (keys.length >= 16) delete so101BandCache[keys[0]];
             so101BandCache[ck] = window.So101Model.computeReachBand(band.tipHeight, bp);
           }
           const sBand = so101BandCache[ck];
@@ -1091,7 +1114,7 @@
       setArms: function (armsMap) {
         extraArms = armsMap || null;
         so101BandCache = {};
-        if (visible) apply();
+        if (visible) draw();
       },
       get height() { return heightM; },
       get toolAxis() { return effectiveToolAxis(); },

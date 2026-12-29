@@ -266,6 +266,17 @@ async def handle_cad_mesh(request: web.Request) -> web.StreamResponse:
     })
 
 
+def _static_text_response(request: web.Request, path: Path, content_type: str) -> web.StreamResponse:
+    st = path.stat()
+    etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+    headers = {"Cache-Control": "no-cache", "ETag": etag}
+    if request.headers.get("If-None-Match") == etag:
+        return web.Response(status=304, headers=headers)
+    return web.Response(text=path.read_text(encoding="utf-8"),
+                        content_type=content_type,
+                        headers=headers)
+
+
 async def handle_web_js(request: web.Request) -> web.StreamResponse:
     name = request.path.lstrip("/")
     if name not in WEB_JS_ASSETS:
@@ -274,17 +285,14 @@ async def handle_web_js(request: web.Request) -> web.StreamResponse:
     if not script.is_file():
         return web.Response(text="%s is missing next to capture_server.py" % name, status=500)
     ctype = "text/css" if name.endswith(".css") else "text/javascript"
-    return web.Response(text=script.read_text(encoding="utf-8"),
-                        content_type=ctype,
-                        headers={"Cache-Control": "no-store"})
+    return _static_text_response(request, script, ctype)
 
 
 async def _page(request: web.Request, name: str) -> web.StreamResponse:
     page = WEB_DIR / name
     if not page.is_file():
         return web.Response(text="%s is missing next to capture_server.py" % name, status=500)
-    return web.Response(text=page.read_text(encoding="utf-8"), content_type="text/html",
-                        headers={"Cache-Control": "no-store"})
+    return _static_text_response(request, page, "text/html")
 
 
 async def handle_file(request: web.Request) -> web.StreamResponse:

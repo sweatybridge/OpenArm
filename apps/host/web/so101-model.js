@@ -120,26 +120,38 @@
   const FIXED_T = JOINTS.map((j) => makeTransform(j.xyz, j.rpy));
   const TOOL_T = makeTransform(TOOL_XYZ, TOOL_RPY);
 
-  function forward(q5) {
+  function forward(q5, withFrames) {
     let T = { R: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], t: [0, 0, 0] };
-    const links = [[0, 0, 0]];
+    const links = withFrames ? null : [[0, 0, 0]];
+    const axes = withFrames ? new Array(5) : null;
+    const origins = withFrames ? new Array(5) : null;
     for (let i = 0; i < 5; i += 1) {
       T = mulT(T, FIXED_T[i]);
+      if (withFrames) {
+        origins[i] = T.t;
+        axes[i] = [T.R[0][2], T.R[1][2], T.R[2][2]];
+      }
       const angle = Number((q5 && q5[i]) || 0);
       T = { R: mul3(T.R, rotZ(angle)), t: T.t };
-      links.push(T.t.slice());
+      if (links) links.push(T.t.slice());
     }
     const Ttool = mulT(T, TOOL_T);
-    links.push(Ttool.t.slice());
-    return { tool: Ttool, links: links };
+    if (links) links.push(Ttool.t.slice());
+    return withFrames ? { tool: Ttool, origins: origins, axes: axes } : { tool: Ttool, links: links };
   }
 
   function forwardWorld(q5, basePose) {
     const res = forward(q5);
     const Tbase = basePoseTransform(basePose);
+    const R = Tbase.R;
+    const bt = Tbase.t;
     return {
       tool: mulT(Tbase, res.tool),
-      links: res.links.map((pt) => transformArmToWorld(pt, basePose)),
+      links: res.links.map((pt) => [
+        R[0][0] * pt[0] + R[0][1] * pt[1] + R[0][2] * pt[2] + bt[0],
+        R[1][0] * pt[0] + R[1][1] * pt[1] + R[1][2] * pt[2] + bt[1],
+        R[2][0] * pt[0] + R[2][1] * pt[1] + R[2][2] * pt[2] + bt[2],
+      ]),
     };
   }
 
@@ -176,23 +188,27 @@
     const posTol = Number(opts.posTol || 0.006);
     const maxIters = Number(opts.maxIters || 45);
     const damping = Number(opts.damping || 0.03);
-    const eps = 1e-4;
     const tx = Number(targetLocal[0]);
     const ty = Number(targetLocal[1]);
     const tz = Number(targetLocal[2]);
     const pan = clamp(-Math.atan2(ty, Math.max(tx, 1e-4)), JOINTS[0].limits[0], JOINTS[0].limits[1]);
-    const seeds = [
+    const seeds = [];
+    if (Array.isArray(opts.seed) && opts.seed.length >= 5) {
+      seeds.push(opts.seed.slice(0, 5));
+    }
+    seeds.push(
       [pan, -0.3, 0.6, 0.8, 0.0],
       [pan, 0.3, -0.4, 0.6, 0.0],
-      [pan, -0.8, 1.0, 0.5, 0.0],
-    ];
+      [pan, -0.8, 1.0, 0.5, 0.0]
+    );
     let bestQ = seeds[0].slice();
     let bestErr = Infinity;
 
     for (let s = 0; s < seeds.length; s += 1) {
       const q = seeds[s].slice();
       for (let iter = 0; iter < maxIters; iter += 1) {
-        const p0 = forward(q).tool.t;
+        const fk = forward(q, true);
+        const p0 = fk.tool.t;
         const ex = tx - p0[0], ey = ty - p0[1], ez = tz - p0[2];
         const err = Math.hypot(ex, ey, ez);
         if (err < bestErr) {
@@ -202,20 +218,23 @@
         if (err <= posTol) {
           return { q: bestQ, err: bestErr, ok: true };
         }
-        const J = [[], [], []];
+        // Geometric linear Jacobian: J_j = axis_j x (p_tool - origin_j)
+        const J0 = [0, 0, 0, 0, 0];
+        const J1 = [0, 0, 0, 0, 0];
+        const J2 = [0, 0, 0, 0, 0];
         for (let j = 0; j < 5; j += 1) {
-          const qp = q.slice();
-          qp[j] += eps;
-          const pp = forward(qp).tool.t;
-          J[0][j] = (pp[0] - p0[0]) / eps;
-          J[1][j] = (pp[1] - p0[1]) / eps;
-          J[2][j] = (pp[2] - p0[2]) / eps;
+          const ax = fk.axes[j];
+          const org = fk.origins[j];
+          const dx = p0[0] - org[0];
+          const dy = p0[1] - org[1];
+          const dz = p0[2] - org[2];
+          J0[j] = ax[1] * dz - ax[2] * dy;
+          J1[j] = ax[2] * dx - ax[0] * dz;
+          J2[j] = ax[0] * dy - ax[1] * dx;
         }
-        const JJt = [
-          [damping * damping, 0, 0],
-          [0, damping * damping, 0],
-          [0, 0, damping * damping],
-        ];
+        const J = [J0, J1, J2];
+        const d2 = damping * damping;
+        const JJt = [[d2, 0, 0], [0, d2, 0], [0, 0, d2]];
         for (let r = 0; r < 3; r += 1) {
           for (let c = 0; c < 3; c += 1) {
             let sum = 0;
@@ -228,7 +247,7 @@
         const dq = [0, 0, 0, 0, 0];
         let norm = 0;
         for (let j = 0; j < 5; j += 1) {
-          dq[j] = J[0][j] * y[0] + J[1][j] * y[1] + J[2][j] * y[2];
+          dq[j] = J0[j] * y[0] + J1[j] * y[1] + J2[j] * y[2];
           norm += dq[j] * dq[j];
         }
         norm = Math.sqrt(norm);
@@ -269,10 +288,12 @@
     const localZ = Number(tipHeightWorld) - bp[2];
     let inner = null;
     let outer = null;
-    // Scan along arm +X radial axis in 1.5 cm increments.
+    let warmSeed = null;
+    // Scan along arm +X radial axis in 1.5 cm increments, warm-starting from previous valid q.
     for (let r = 0.06; r <= MAX_REACH_M; r += 0.015) {
-      const ik = solveIk([r, 0, localZ], { posTol: 0.008, maxIters: 30 });
+      const ik = solveIk([r, 0, localZ], { posTol: 0.008, maxIters: 30, seed: warmSeed });
       if (ik.ok) {
+        warmSeed = ik.q;
         if (inner === null) inner = r;
         outer = r;
       }

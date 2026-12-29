@@ -180,8 +180,28 @@
   }
 
   /* -------------------------------------------------------------- threshold */
-  function grayscale(pixels, width, height) {
-    const gray = new Uint8Array(width * height);
+  let _scratchW = 0;
+  let _scratchH = 0;
+  let _scratchGray = null;
+  let _scratchSums = null;
+  let _scratchBlack = null;
+  let _scratchErode = null;
+  let _scratchStack = null;
+
+  function ensureScratch(width, height) {
+    if (_scratchW === width && _scratchH === height && _scratchGray) return;
+    _scratchW = width;
+    _scratchH = height;
+    const pixels = width * height;
+    _scratchGray = new Uint8Array(pixels);
+    _scratchSums = new Uint32Array((width + 1) * (height + 1));
+    _scratchBlack = new Uint8Array(pixels);
+    _scratchErode = new Uint8Array(pixels);
+    _scratchStack = new Int32Array(pixels);
+  }
+
+  function grayscale(pixels, width, height, out) {
+    const gray = out || new Uint8Array(width * height);
     for (let index = 0, p = 0; index < gray.length; index += 1, p += 4) {
       // Rec. 601 luma, integer enough for a black/white decision.
       gray[index] = (pixels[p] * 77 + pixels[p + 1] * 150 + pixels[p + 2] * 29) >> 8;
@@ -189,24 +209,29 @@
     return gray;
   }
 
-  function integral(gray, width, height) {
+  function integral(gray, width, height, out) {
     const stride = width + 1;
-    const sums = new Uint32Array(stride * (height + 1));
+    const sums = out || new Uint32Array(stride * (height + 1));
+    sums.fill(0, 0, stride);
     for (let y = 0; y < height; y += 1) {
       let row = 0;
+      const dstRow = (y + 1) * stride;
+      const prevRow = y * stride;
+      const srcRow = y * width;
+      sums[dstRow] = 0;
       for (let x = 0; x < width; x += 1) {
-        row += gray[y * width + x];
-        sums[(y + 1) * stride + x + 1] = sums[y * stride + x + 1] + row;
+        row += gray[srcRow + x];
+        sums[dstRow + x + 1] = sums[prevRow + x + 1] + row;
       }
     }
     return sums;
   }
 
-  function blackMask(gray, width, height) {
+  function blackMask(gray, width, height, sumsOut, blackOut) {
     const radius = Math.max(6, Math.round(Math.min(width, height) / 24));
-    const sums = integral(gray, width, height);
+    const sums = integral(gray, width, height, sumsOut);
     const stride = width + 1;
-    const black = new Uint8Array(width * height);
+    const black = blackOut || new Uint8Array(width * height);
     for (let y = 0; y < height; y += 1) {
       const y0 = Math.max(0, y - radius);
       const y1 = Math.min(height, y + radius + 1);
@@ -223,13 +248,15 @@
     return black;
   }
 
-  function erode(mask, width, height, iterations) {
+  function erode(mask, width, height, iterations, scratchOut) {
     // A one-pixel erosion breaks the thin black bridge when the tag's border
     // touches the black base at the paper edge. The tag's border ring is
     // several pixels thick and survives; the merged blob does not.
+    const iters = iterations || 1;
     let current = mask;
-    for (let iteration = 0; iteration < (iterations || 1); iteration += 1) {
-      const next = new Uint8Array(width * height);
+    for (let iteration = 0; iteration < iters; iteration += 1) {
+      const next = (iters === 1 && scratchOut) ? scratchOut : new Uint8Array(width * height);
+      if (iters === 1 && scratchOut) next.fill(0);
       for (let y = 1; y < height - 1; y += 1) {
         for (let x = 1; x < width - 1; x += 1) {
           const index = y * width + x;
@@ -245,9 +272,9 @@
   }
 
   /* ------------------------------------------------------------ components */
-  function components(mask, width, height) {
+  function components(mask, width, height, stackOut) {
     const seen = mask;                    // consumed: 1 becomes 0 as it is visited
-    const stack = new Int32Array(width * height);
+    const stack = stackOut || new Int32Array(width * height);
     const maxPoints = 24000;
     const found = [];
     const maxArea = Math.round(width * height * 0.03);
@@ -575,10 +602,14 @@
     return refined;
   }
 
-  function detectGray(gray, width, height, debug, erodePixels, allowedIds) {
-    const mask = blackMask(gray, width, height);
-    const black = erodePixels ? erode(mask, width, height, erodePixels) : mask;
-    const candidates = components(black, width, height);
+  function detectGray(gray, width, height, debug, erodePixels, allowedIds, usePool) {
+    const mask = usePool
+      ? blackMask(gray, width, height, _scratchSums, _scratchBlack)
+      : blackMask(gray, width, height);
+    const black = erodePixels
+      ? erode(mask, width, height, erodePixels, usePool ? _scratchErode : null)
+      : mask;
+    const candidates = components(black, width, height, usePool ? _scratchStack : null);
     candidates.sort((a, b) => b.area - a.area);
     if (debug) {
       debug.candidates = candidates.map((item) => ({
@@ -627,7 +658,7 @@
     // one-pixel erosion cuts that bridge. Try the clean image first because
     // eroding a well-separated tag only shrinks its hull.
     if (!best && !erodePixels) {
-      const retry = detectGray(gray, width, height, debug, 1, allowedIds);
+      const retry = detectGray(gray, width, height, debug, 1, allowedIds, usePool);
       if (retry) return retry;
     }
     return best;
@@ -638,8 +669,9 @@
       allowedIds = debug;
       debug = null;
     }
-    const gray = grayscale(pixels, width, height);
-    return detectGray(gray, width, height, debug, 0, allowedIds);
+    ensureScratch(width, height);
+    const gray = grayscale(pixels, width, height, _scratchGray);
+    return detectGray(gray, width, height, debug, 0, allowedIds, true);
   }
 
   /* ------------------------------------------------------------------ pose */

@@ -178,7 +178,6 @@
 <script src="/api.js"></script>
 <script src="/video.js"></script>
 <script src="/aruco.js"></script>
-<script src="/ekf.js"></script>
 <script src="/geometry.js"></script>
 <script src="/b601-model.js"></script>
 <script src="/reach-config.js"></script>
@@ -332,9 +331,19 @@ function setCameraMode(mode, announce) {
     : "handheld: the base tag sets the camera for each marker", "warn");
 }
 
+let healthTimer = 0;
+function scheduleHealth(delayMs) {
+  if (healthTimer) clearTimeout(healthTimer);
+  healthTimer = setTimeout(healthLoop, delayMs);
+}
+
 async function healthLoop() {
+  healthTimer = 0;
+  if (document.visibilityState === "hidden") return;
   try {
-    const response = await api("/health");
+    const opts = (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function")
+      ? { signal: AbortSignal.timeout(4000) } : {};
+    const response = await api("/health", opts);
     const data = await response.json();
     state.health = data;
     // Follow the host's default once; after that the chip is in charge.
@@ -376,11 +385,15 @@ async function healthLoop() {
     $("#serverDot").className = "dot";
     $("#serverText").textContent = "host unreachable";
   }
-  setTimeout(healthLoop, 5000);
+  if (document.visibilityState !== "hidden") scheduleHealth(5000);
 }
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") scheduleHealth(0);
+});
 
 /* --------------------------------------------------------------- camera */
 
+let lastChipsHtml = "";
 function renderChips() {
   const chips = [];
   if (!state.track) {
@@ -417,8 +430,11 @@ function renderChips() {
   } else if (!state.pc) {
     liveButton.disabled = false;
   }
+  const html = chips.join("");
+  if (html === lastChipsHtml) return;
+  lastChipsHtml = html;
   const chipsBox = $("#chips");
-  chipsBox.innerHTML = chips.join("");
+  chipsBox.innerHTML = html;
   const slot = chipsBox.querySelector("[data-height-slot]");
   if (slot) slot.replaceWith(heightBadge);
   else chipsBox.appendChild(heightBadge);

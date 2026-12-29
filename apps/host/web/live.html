@@ -674,21 +674,35 @@ function renderArmSeg() {
   armSeg.hidden = !state.multiArm;
   if (!state.multiArm) return;
   if (!state.arms[state.activeArm]) state.activeArm = ids[0];
-  armSeg.innerHTML = "";
-  ids.forEach((aid) => {
+  const sig = ids.join(",");
+  if (armSeg.dataset.armsSig !== sig) {
+    const frag = document.createDocumentFragment();
+    ids.forEach((aid) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.dataset.arm = aid;
+      const dotSpan = document.createElement("span");
+      dotSpan.className = "arm-dot";
+      btn.appendChild(dotSpan);
+      btn.appendChild(document.createTextNode(aid === "so101" ? "SO-101" : aid.toUpperCase()));
+      frag.appendChild(btn);
+    });
+    armSeg.replaceChildren(frag);
+    armSeg.dataset.armsSig = sig;
+  }
+  const btns = armSeg.children;
+  for (let i = 0; i < btns.length; i += 1) {
+    const btn = btns[i];
+    const aid = btn.dataset.arm;
     const spec = state.arms[aid] || {};
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.dataset.arm = aid;
-    btn.className = aid === state.activeArm ? "on" : "";
+    btn.classList.toggle("on", aid === state.activeArm);
     btn.title = "Route manual taps to " + aid.toUpperCase()
       + (spec.ok ? " (online)" : " (offline)");
-    const dotSpan = document.createElement("span");
-    dotSpan.className = "arm-dot " + (spec.playing ? "busy" : (spec.ok ? "ok" : "bad"));
-    btn.appendChild(dotSpan);
-    btn.appendChild(document.createTextNode(aid === "so101" ? "SO-101" : aid.toUpperCase()));
-    armSeg.appendChild(btn);
-  });
+    const dotSpan = btn.firstElementChild;
+    if (dotSpan) {
+      dotSpan.className = "arm-dot " + (spec.playing ? "busy" : (spec.ok ? "ok" : "bad"));
+    }
+  }
 }
 function renderClearanceBadge() {
   if (!clearanceBadge) return;
@@ -770,9 +784,22 @@ function setState(text, kind) {
 
 // The host is polled, not probed once: a page opened before the stack is up (or
 // after a restart with a different flag) has to recover on its own.
+let healthPollTimer = null;
+let healthPollInFlight = false;
+function scheduleHealthPoll(delayMs) {
+  if (healthPollTimer) { clearTimeout(healthPollTimer); healthPollTimer = null; }
+  if (document.visibilityState === "hidden") return;
+  healthPollTimer = setTimeout(healthLoop, delayMs);
+}
+
 async function healthLoop() {
+  healthPollTimer = null;
+  if (document.visibilityState === "hidden" || healthPollInFlight) return;
+  healthPollInFlight = true;
   try {
-    const response = await api("/health");
+    const opts = (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function")
+      ? { signal: AbortSignal.timeout(4000) } : {};
+    const response = await api("/health", opts);
     if (!response.ok) throw new Error("health " + response.status);
     const data = await response.json();
     state.health = data;
@@ -817,13 +844,15 @@ async function healthLoop() {
     }
   } catch (error) {
     state.health = null;
+  } finally {
+    healthPollInFlight = false;
   }
   renderHost();
   renderArmSeg();
   renderCamBadges();
   renderAction();
   renderAgent();
-  setTimeout(healthLoop, 5000);
+  scheduleHealthPoll(5000);
 }
 
 function renderCamBadges() {
@@ -2155,8 +2184,27 @@ const CHAT_STORAGE_KEY = "rebot.chat.v1";            // legacy single-slot key (
 const CHAT_ACTIVE_SESSION_KEY = "rebot.active_session.v1";
 const CHAT_SESSIONS_INDEX_KEY = "rebot.sessions.index.v1";
 const CHAT_SESSION_PREFIX = "rebot.session.v1.";
+const CHAT_DRAFT_PREFIX = "rebot.draft.v1.";
 const HARNESS_PREFS_KEY = "rebot.harness.prefs.v1";
 const CHAT_CLEARED_SENTINEL = "__cleared__";
+
+function readDraft(sessionId) {
+  if (!sessionId) return null;
+  try { return localStorage.getItem(CHAT_DRAFT_PREFIX + sessionId); } catch (_err) { return null; }
+}
+function saveDraftNow() {
+  if (!chatInitialized || chatRestoring || !chatText) return;
+  const key = CHAT_DRAFT_PREFIX + CHAT.sessionId;
+  const val = chatText.value.slice(0, 4000);
+  try {
+    if (val) localStorage.setItem(key, val);
+    else localStorage.removeItem(key);
+  } catch (_err) {}
+}
+function clearDraft(sessionId) {
+  if (!sessionId) return;
+  try { localStorage.removeItem(CHAT_DRAFT_PREFIX + sessionId); } catch (_err) {}
+}
 
 const CHAT = {
   sessionId: newSessionId(),
@@ -2270,6 +2318,7 @@ function evictOldestArchivedSession(keepSessionId) {
     index.splice(i, 1);
     writeSessionIndex(index);
     try { localStorage.removeItem(CHAT_SESSION_PREFIX + sid); } catch (_e) {}
+    clearDraft(sid);
     return true;
   }
   try {
@@ -2287,6 +2336,7 @@ function saveChatNow() {
     clearTimeout(chatSaveTimer);
     chatSaveTimer = null;
   }
+  saveDraftNow();
   const ctx = window.RebotChatContext;
   const draftText = chatText ? chatText.value : "";
   // Never wipe an existing saved session from localStorage just because an
@@ -2339,6 +2389,7 @@ function saveChatNow() {
       for (const oldId of upd.evicted) {
         if (oldId === CHAT.sessionId) continue;
         try { localStorage.removeItem(CHAT_SESSION_PREFIX + oldId); } catch (_e) {}
+        clearDraft(oldId);
       }
     }
   };
@@ -2369,9 +2420,10 @@ function openFrameLightbox(url, caption) {
   }
 }
 
+const MAX_RETAINED_FRAME_PREVIEWS = 8;
 function attachFramesPreview(line, frames) {
   if (!line || !Array.isArray(frames) || !frames.length) return;
-  const body = line.querySelector(".text") || line;
+  const body = line._bodyEl || line.querySelector(".text") || line;
   const det = document.createElement("details");
   det.className = "msg-frames";
   const sum = document.createElement("summary");
@@ -2384,6 +2436,8 @@ function attachFramesPreview(line, frames) {
     const card = document.createElement("div");
     card.className = "msg-frame-thumb";
     const img = document.createElement("img");
+    img.loading = "lazy";
+    img.decoding = "async";
     img.src = f.url;
     img.alt = (f.camera || "cam") + " frame";
     const cap = document.createElement("span");
@@ -2397,6 +2451,21 @@ function attachFramesPreview(line, frames) {
   }
   det.append(sum, grid);
   body.appendChild(det);
+  // Keep only the newest preview blocks' base64 images mounted in the DOM so
+  // long sessions do not pin 100+ MB of detached full-res bitmaps.
+  const allPreviews = chatLog ? chatLog.querySelectorAll("details.msg-frames") : null;
+  if (allPreviews && allPreviews.length > MAX_RETAINED_FRAME_PREVIEWS) {
+    const excess = allPreviews.length - MAX_RETAINED_FRAME_PREVIEWS;
+    for (let i = 0; i < excess; i += 1) {
+      const oldDet = allPreviews[i];
+      if (oldDet.dataset.pruned) continue;
+      oldDet.dataset.pruned = "1";
+      const oldGrid = oldDet.querySelector(".msg-frames-grid");
+      if (oldGrid) oldGrid.remove();
+      const oldSum = oldDet.querySelector("summary");
+      if (oldSum) oldSum.textContent += " (evicted from preview cache)";
+    }
+  }
 }
 
 function attachToolDetail(line, detail) {
@@ -2440,7 +2509,7 @@ function attachToolDetail(line, detail) {
 
 function attachRetryAction(line) {
   if (!line || line.querySelector(".retry-btn")) return;
-  const body = line.querySelector(".text") || line;
+  const body = line._bodyEl || line.querySelector(".text") || line;
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = "retry-btn";
@@ -2505,7 +2574,10 @@ function hydrateSessionPayload(parsed) {
     CHAT.progressState = ctx ? ctx.createProgressState() : { completed: [], unresolvedFailures: [] };
   }
   if (chatText) {
-    chatText.value = typeof parsed.draftText === "string" ? parsed.draftText : "";
+    const savedDraft = readDraft(CHAT.sessionId);
+    chatText.value = savedDraft !== null
+      ? savedDraft
+      : (typeof parsed.draftText === "string" ? parsed.draftText : "");
   }
   const entries = ctx ? ctx.sanitizeUiLog(parsed.uiLog, { maxEntries: 200 }) : [];
   rebuildChatLogFromUiLog(entries);
@@ -2672,19 +2744,19 @@ function queueSteeringMessage(raw) {
   return true;
 }
 
-function drainSteerQueueIntoHistory() {
+async function drainSteerQueueIntoHistory() {
   if (!CHAT.steerQueue.length) return false;
   const merged = CHAT.steerQueue.splice(0, CHAT.steerQueue.length).join("\n");
   renderSteerQueue();
   const uLine = pushChat("user", merged);
   const content = [{ type: "text", text: merged }];
-  const frames = grabFrames();
+  const frames = await grabFramesAsync();
   frames.forEach((f) => content.push({ type: "image_url", image_url: { url: f.url } }));
   attachFramesPreview(uLine, frames);
   CHAT.history.push({ role: "user", content: content });
   RebotTrace.trace("steer_injected", { text: merged, cameras: frames.map((f) => f.camera) });
   renderContextMeter();
-  saveChatNow();
+  scheduleSaveChat();
   return true;
 }
 
@@ -2758,9 +2830,9 @@ function createPhaseTracker(line, initialLabel) {
   render();
   timer = setInterval(render, 250);
   return {
-    set(nextPhase) {
+    set(nextPhase, immediate) {
       phase = nextPhase;
-      render();
+      if (immediate) render();
     },
     stop() {
       if (timer) { clearInterval(timer); timer = null; }
@@ -2784,6 +2856,7 @@ function applyConversationRevert(entry, mode) {
   rebuildChatLogFromUiLog(res.uiLog);
   if (res.restoredPrompt && chatText) {
     chatText.value = res.restoredPrompt;
+    saveDraftNow();
     chatText.focus();
   }
   RebotTrace.trace("chat_revert", {
@@ -2797,6 +2870,7 @@ function applyConversationRevert(entry, mode) {
       localStorage.removeItem(CHAT_SESSION_PREFIX + CHAT.sessionId);
       localStorage.removeItem(CHAT_STORAGE_KEY);
     } catch (_e) {}
+    if (!res.restoredPrompt) clearDraft(CHAT.sessionId);
   } else {
     saveChatNow();
   }
@@ -2806,6 +2880,7 @@ function applyConversationRevert(entry, mode) {
 
 function resetChatSession() {
   if (CHAT.busy) return;
+  clearDraft(CHAT.sessionId);
   CHAT.sessionId = newSessionId();
   CHAT.history = [];
   CHAT.uiLog = [];
@@ -2860,15 +2935,19 @@ function renderContextMeter(streamingChars) {
   const pctStr = (usage.percentExact > 0 && usage.percentExact < 10)
     ? usage.percentExact.toFixed(1) + "%"
     : usage.percent + "%";
-  chatCtxLabel.innerHTML = "";
-  const pctEl = document.createElement("span");
-  pctEl.className = "chat-ctx-pct";
-  pctEl.textContent = "Context " + pctStr;
-  const detail = document.createTextNode(
-    " · " + (usage.usedTokens ? prefix : "") + formatTokenCount(usage.usedTokens)
-    + " / " + formatTokenCount(usage.budgetTokens) + " tok" + frameNote
-  );
-  chatCtxLabel.append(pctEl, detail);
+  if (!chatCtxLabel._pctEl || !chatCtxLabel._pctEl.isConnected) {
+    chatCtxLabel.innerHTML = "";
+    const pctEl = document.createElement("span");
+    pctEl.className = "chat-ctx-pct";
+    const detail = document.createTextNode("");
+    chatCtxLabel.append(pctEl, detail);
+    chatCtxLabel._pctEl = pctEl;
+    chatCtxLabel._detailNode = detail;
+  }
+  chatCtxLabel._pctEl.textContent = "Context " + pctStr;
+  chatCtxLabel._detailNode.nodeValue = " · " + (usage.usedTokens ? prefix : "")
+    + formatTokenCount(usage.usedTokens) + " / " + formatTokenCount(usage.budgetTokens)
+    + " tok" + frameNote;
   if (chatCtxPill) chatCtxPill.hidden = !usage.compacted;
   if (chatCompactBtn) chatCompactBtn.disabled = CHAT.busy || !CHAT.history.length;
   chatCtxBar.title = "Prompt usage: " + usage.usedTokens + " / " + usage.budgetTokens
@@ -3012,6 +3091,7 @@ function pushChat(kind, text, restoredEntry) {
   const body = document.createElement("span");
   body.className = "text";
   body.textContent = text;
+  line._bodyEl = body;
   line.append(when, body);
   chatLog.appendChild(line);
   chatLog.scrollTop = chatLog.scrollHeight;
@@ -3039,7 +3119,7 @@ function addFeedback(line, execId, defaultSkillName, restoredState) {
     if (defaultSkillName) line._uiEntry.defaultSkillName = String(defaultSkillName).slice(0, 80);
     scheduleSaveChat();
   }
-  const body = line.querySelector(".text") || line;
+  const body = line._bodyEl || line.querySelector(".text") || line;
   const row = document.createElement("div");
   row.className = "feedback";
   const good = document.createElement("button");
@@ -3154,6 +3234,8 @@ function pushReasoning(text, turn, restoredEntry) {
   body.className = "text";
   details.append(summary, body);
   line.appendChild(details);
+  line._summaryEl = summary;
+  line._bodyEl = body;
   chatLog.appendChild(line);
   const entry = restoredEntry
     ? Object.assign({}, restoredEntry, { kind: "reasoning", text: String(text || ""), turn: turn || 1 })
@@ -3167,7 +3249,7 @@ function pushReasoning(text, turn, restoredEntry) {
 
 // The block grows while the model is thinking; the summary carries the size so
 // the transcript stays readable after it is collapsed.
-function updateReasoning(line, text, turn) {
+function updateReasoning(line, text, turn, skipScroll) {
   if (!line) return;
   const str = String(text || "");
   if (line._uiEntry) {
@@ -3175,29 +3257,29 @@ function updateReasoning(line, text, turn) {
     if (turn) line._uiEntry.turn = turn;
     if (!CHAT.busy) scheduleSaveChat();
   }
-  const summary = line.querySelector("summary");
-  const body = line.querySelector(".text");
+  const summary = line._summaryEl || line.querySelector("summary");
+  const body = line._bodyEl || line.querySelector(".text");
   if (summary) {
     summary.textContent = "Reasoning · turn " + turn + " · " + str.length
       + " chars";
   }
   if (body) body.textContent = str;
-  if (chatLog.scrollTop + chatLog.clientHeight >= chatLog.scrollHeight - 40) {
+  if (!skipScroll && chatLog.scrollTop + chatLog.clientHeight >= chatLog.scrollHeight - 40) {
     chatLog.scrollTop = chatLog.scrollHeight;
   }
 }
 
 // A tool line is rewritten in place when its result arrives, so the timestamp
 // has to survive: only the text changes.
-function setChatText(line, text) {
+function setChatText(line, text, skipScroll) {
   if (line && line._uiEntry) {
     line._uiEntry.text = String(text || "");
     if (!CHAT.busy) scheduleSaveChat();
   }
-  const body = line && line.querySelector(".text");
+  const body = line && (line._bodyEl || line.querySelector(".text"));
   if (body) body.textContent = text;
   else if (line) line.textContent = text;
-  if (chatLog.scrollTop + chatLog.clientHeight >= chatLog.scrollHeight - 40) {
+  if (!skipScroll && chatLog.scrollTop + chatLog.clientHeight >= chatLog.scrollHeight - 40) {
     chatLog.scrollTop = chatLog.scrollHeight;
   }
 }
@@ -3205,8 +3287,12 @@ function setChatText(line, text) {
 function updateSendButton() {
   const busy = CHAT.busy;
   const hasDraft = Boolean(chatText && chatText.value.trim());
+  const nextIcon = busy ? "stop" : "send";
   chatSend.classList.toggle("stop", busy);
-  chatSend.innerHTML = busy ? ICON_STOP : ICON_SEND;
+  if (chatSend.dataset.iconState !== nextIcon) {
+    chatSend.innerHTML = busy ? ICON_STOP : ICON_SEND;
+    chatSend.dataset.iconState = nextIcon;
+  }
   chatSend.title = busy ? "Stop the agent" : "Send";
   chatSend.setAttribute("aria-label", chatSend.title);
   chatSend.disabled = busy ? !CHAT.ready : (!CHAT.ready || !hasDraft);
@@ -3509,33 +3595,59 @@ function grabSmallRawFrame(camKey, maxDim) {
   return { url: drawn.canvas.toDataURL("image/jpeg", 0.78), width: drawn.width, height: drawn.height, camera: drawn.camera };
 }
 
-async function grabSmallRawFrameAsync(camKey, maxDim) {
-  const drawn = _drawSmallRawCanvas(camKey, maxDim);
-  if (!drawn) return null;
-  const blob = await new Promise((resolve) => drawn.canvas.toBlob(resolve, "image/jpeg", 0.78));
+async function canvasToJpegDataUrlAsync(canvas, quality) {
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
   if (!blob) return null;
-  const url = await new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     const fr = new FileReader();
     fr.onload = () => resolve(String(fr.result || ""));
     fr.onerror = () => reject(fr.error || new Error("blob read failed"));
     fr.readAsDataURL(blob);
   });
+}
+
+async function grabSmallRawFrameAsync(camKey, maxDim) {
+  const drawn = _drawSmallRawCanvas(camKey, maxDim);
+  if (!drawn) return null;
+  const url = await canvasToJpegDataUrlAsync(drawn.canvas, 0.78);
+  if (!url) return null;
   return { url: url, width: drawn.width, height: drawn.height, camera: drawn.camera };
 }
 
-function grabFrame(camKey) {
+const _frameScratch = {};
+function _drawAnnotatedFrameCanvas(camKey) {
   const ctx = cameraContext(camKey || "cam1");
   const vid = ctx.video;
   const width = vid.videoWidth;
   const height = vid.videoHeight;
   if (!width || !height) return null;
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const context = canvas.getContext("2d");
-  context.drawImage(vid, 0, 0, width, height);
-  drawFrameAnnotations(context, width, height, ctx.overlay, ctx.key === "cam2" ? "Cam 2" : "Cam 1");
-  return { url: canvas.toDataURL("image/jpeg", 0.82), width: width, height: height, camera: ctx.key };
+  let entry = _frameScratch[ctx.key];
+  if (!entry) {
+    const c = document.createElement("canvas");
+    entry = { canvas: c, ctx: c.getContext("2d") };
+    _frameScratch[ctx.key] = entry;
+  }
+  if (entry.canvas.width !== width || entry.canvas.height !== height) {
+    entry.canvas.width = width;
+    entry.canvas.height = height;
+  }
+  entry.ctx.drawImage(vid, 0, 0, width, height);
+  drawFrameAnnotations(entry.ctx, width, height, ctx.overlay, ctx.key === "cam2" ? "Cam 2" : "Cam 1");
+  return { canvas: entry.canvas, width: width, height: height, camera: ctx.key };
+}
+
+function grabFrame(camKey) {
+  const drawn = _drawAnnotatedFrameCanvas(camKey);
+  if (!drawn) return null;
+  return { url: drawn.canvas.toDataURL("image/jpeg", 0.82), width: drawn.width, height: drawn.height, camera: drawn.camera };
+}
+
+async function grabFrameAsync(camKey) {
+  const drawn = _drawAnnotatedFrameCanvas(camKey);
+  if (!drawn) return null;
+  const url = await canvasToJpegDataUrlAsync(drawn.canvas, 0.82);
+  if (!url) return null;
+  return { url: url, width: drawn.width, height: drawn.height, camera: drawn.camera };
 }
 
 function grabFrames() {
@@ -3543,6 +3655,14 @@ function grabFrames() {
   const f1 = grabFrame("cam1");
   if (f1) out.push(f1);
   const f2 = grabFrame("cam2");
+  if (f2) out.push(f2);
+  return out;
+}
+
+async function grabFramesAsync() {
+  const [f1, f2] = await Promise.all([grabFrameAsync("cam1"), grabFrameAsync("cam2")]);
+  const out = [];
+  if (f1) out.push(f1);
   if (f2) out.push(f2);
   return out;
 }
@@ -4873,7 +4993,35 @@ async function runAgent() {
           attempt > 0 ? "Retrying turn (concise mode)…" : "Waiting for model…");
         phaseTracker = createPhaseTracker(tLine,
           attempt > 0 ? "Retrying turn (concise mode)…" : "Waiting for model…");
-        activePhaseSetter = (msg) => { if (phaseTracker) phaseTracker.set(msg); };
+        activePhaseSetter = (msg) => { if (phaseTracker) phaseTracker.set(msg, true); };
+        let streamRaf = 0;
+        let reasoningDirty = false;
+        let contentDirty = false;
+        const flushStream = () => {
+          streamRaf = 0;
+          let touched = false;
+          if (reasoningDirty) {
+            reasoningDirty = false;
+            if (!draft.reasoningLine) draft.reasoningLine = pushReasoning("", step + 1);
+            updateReasoning(draft.reasoningLine, draft.reasoning, step + 1, true);
+            touched = true;
+          }
+          if (contentDirty) {
+            contentDirty = false;
+            const trimmed = draft.content.trim();
+            if (trimmed) {
+              if (!draft.contentLine) draft.contentLine = pushChat("agent", "");
+              setChatText(draft.contentLine, trimmed, true);
+              touched = true;
+            }
+          }
+          if (touched && chatLog.scrollTop + chatLog.clientHeight >= chatLog.scrollHeight - 40) {
+            chatLog.scrollTop = chatLog.scrollHeight;
+          }
+        };
+        const scheduleStreamFlush = () => {
+          if (!streamRaf) streamRaf = requestAnimationFrame(flushStream);
+        };
         try {
           turn = await postAgent(signal, (kind, text) => {
             streamedChars += String(text || "").length;
@@ -4886,8 +5034,8 @@ async function runAgent() {
             }
             if (kind === "reasoning") {
               draft.reasoning += text;
-              if (!draft.reasoningLine) draft.reasoningLine = pushReasoning("", step + 1);
-              updateReasoning(draft.reasoningLine, draft.reasoning, step + 1);
+              reasoningDirty = true;
+              scheduleStreamFlush();
               if (phaseTracker) {
                 phaseTracker.set("Reasoning… " + draft.reasoning.length + " chars · ~" + approxTokSec + " tok/s");
               }
@@ -4899,12 +5047,15 @@ async function runAgent() {
               // Do not render an empty/whitespace-only agent bubble while
               // tokens after </think> are still just leading newlines.
               if (draft.content.trim()) {
-                if (!draft.contentLine) draft.contentLine = pushChat("agent", "");
-                setChatText(draft.contentLine, draft.content.trim());
+                contentDirty = true;
+                scheduleStreamFlush();
               }
             }
           }, retryOpts);
+          if (streamRaf) { cancelAnimationFrame(streamRaf); streamRaf = 0; }
+          flushStream();
         } catch (error) {
+          if (streamRaf) { cancelAnimationFrame(streamRaf); streamRaf = 0; }
           if (phaseTracker) {
             phaseTracker.stop();
             phaseTracker = null;
@@ -5061,7 +5212,7 @@ async function runAgent() {
       if (!rawCalls.length) {
         addFeedback(draft.contentLine, lastExecId, activePromptText);
         // If the operator queued a steering/follow-up note while streaming, inject it and keep going!
-        if (drainSteerQueueIntoHistory()) {
+        if (await drainSteerQueueIntoHistory()) {
           continue;
         }
         RebotTrace.trace("task_end", { final_text: contentText, turns: step + 1,
@@ -5167,7 +5318,7 @@ async function runAgent() {
         break;
       }
       if (wantsFrame) {
-        const frames = grabFrames();
+        const frames = await grabFramesAsync();
         if (frames.length) {
           const content = [{ type: "text", text: "A fresh camera frame, taken just now." }];
           frames.forEach((f) => content.push({ type: "image_url", image_url: { url: f.url } }));
@@ -5185,7 +5336,7 @@ async function runAgent() {
         }
       }
       // Inject any operator steering messages queued while tools were executing.
-      drainSteerQueueIntoHistory();
+      await drainSteerQueueIntoHistory();
     }
     if (signal.aborted) {
       cancelUnansweredTools();
@@ -5253,8 +5404,16 @@ function applySuggestion(item) {
   chatText.value = item.insert;
   closeSuggest();
   updateSendButton();
-  scheduleSaveChat();
+  saveDraftNow();
   chatText.focus();
+}
+
+function updateSuggestActive() {
+  if (!chatSuggest) return;
+  const kids = chatSuggest.children;
+  for (let i = 0; i < kids.length; i += 1) {
+    kids[i].classList.toggle("active", i === suggestActiveIdx);
+  }
 }
 
 function renderSuggest() {
@@ -5270,7 +5429,7 @@ function renderSuggest() {
     return;
   }
   suggestActiveIdx = Math.min(suggestActiveIdx, items.length - 1);
-  chatSuggest.innerHTML = "";
+  const frag = document.createDocumentFragment();
   items.forEach((item, idx) => {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -5285,8 +5444,9 @@ function renderSuggest() {
       ev.preventDefault();
       applySuggestion(item);
     });
-    chatSuggest.appendChild(btn);
+    frag.appendChild(btn);
   });
+  chatSuggest.replaceChildren(frag);
   chatSuggest.hidden = false;
 }
 
@@ -5381,23 +5541,26 @@ async function sendChat() {
   const parsedCmd = window.RebotChatContext ? window.RebotChatContext.parseChatCommand(text) : null;
   if (parsedCmd) {
     chatText.value = "";
+    clearDraft(CHAT.sessionId);
     updateSendButton();
     await runSlashCommand(parsedCmd);
     return;
   }
   if (CHAT.busy) {
     chatText.value = "";
+    clearDraft(CHAT.sessionId);
     queueSteeringMessage(text);
     updateSendButton();
     return;
   }
   if (!CHAT.ready) return;
   chatText.value = "";
+  clearDraft(CHAT.sessionId);
   updateSendButton();
   const userLine = pushChat("user", text);
   await new Promise((resolve) => requestAnimationFrame(resolve));
   const content = [{ type: "text", text: text }];
-  const frames = grabFrames();
+  const frames = await grabFramesAsync();
   frames.forEach((f) => content.push({ type: "image_url", image_url: { url: f.url } }));
   attachFramesPreview(userLine, frames);
   const primary = frames[0] || null;
@@ -5407,7 +5570,7 @@ async function sendChat() {
     primary ? primary.url : null);
   CHAT.history.push({ role: "user", content: content });
   renderContextMeter();
-  saveChatNow();
+  scheduleSaveChat();
   await runAgent();
 }
 
@@ -5458,7 +5621,7 @@ if (frameLightbox) {
 }
 chatText.addEventListener("input", () => {
   updateSendButton();
-  scheduleSaveChat();
+  saveDraftNow();
   renderSuggest();
 });
 chatText.addEventListener("blur", () => {
@@ -5471,20 +5634,26 @@ const flushBeforeLeave = () => {
 window.addEventListener("beforeunload", flushBeforeLeave);
 window.addEventListener("pagehide", flushBeforeLeave);
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden") flushBeforeLeave();
+  if (document.visibilityState === "hidden") {
+    flushBeforeLeave();
+    if (healthPollTimer) { clearTimeout(healthPollTimer); healthPollTimer = null; }
+  } else {
+    healthLoop();
+  }
+  if (typeof syncPollLoops === "function") syncPollLoops();
 });
 chatText.addEventListener("keydown", (event) => {
   if (suggestItems.length && chatSuggest && !chatSuggest.hidden) {
     if (event.key === "ArrowDown") {
       event.preventDefault();
       suggestActiveIdx = (suggestActiveIdx + 1) % suggestItems.length;
-      renderSuggest();
+      updateSuggestActive();
       return;
     }
     if (event.key === "ArrowUp") {
       event.preventDefault();
       suggestActiveIdx = (suggestActiveIdx - 1 + suggestItems.length) % suggestItems.length;
-      renderSuggest();
+      updateSuggestActive();
       return;
     }
     if (event.key === "Tab") {
@@ -5870,6 +6039,8 @@ function initSidebarResizer() {
   } catch (_e) {}
   if (!chatResizer) return;
   let dragging = false;
+  let resizeRaf = 0;
+  let pendingWidth = null;
   chatResizer.addEventListener("pointerdown", (ev) => {
     if (ev.button !== 0) return;
     ev.preventDefault();
@@ -5880,19 +6051,31 @@ function initSidebarResizer() {
   });
   chatResizer.addEventListener("pointermove", (ev) => {
     if (!dragging) return;
-    const width = window.innerWidth - ev.clientX;
-    applySidebarWidth(width, false);
+    pendingWidth = window.innerWidth - ev.clientX;
+    if (!resizeRaf) {
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        if (pendingWidth !== null) {
+          applySidebarWidth(pendingWidth, false);
+          pendingWidth = null;
+        }
+      });
+    }
   });
   const finishDrag = (ev) => {
     if (!dragging) return;
     dragging = false;
+    if (resizeRaf) { cancelAnimationFrame(resizeRaf); resizeRaf = 0; }
     chatResizer.classList.remove("dragging");
     document.body.classList.remove("resizing-sidebar");
     if (chatResizer.releasePointerCapture && ev && ev.pointerId !== undefined) {
       try { chatResizer.releasePointerCapture(ev.pointerId); } catch (_e) {}
     }
-    const cur = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--chat-width"));
-    applySidebarWidth(Number.isFinite(cur) ? cur : SIDEBAR_DEFAULT_W, true);
+    const finalW = pendingWidth !== null
+      ? pendingWidth
+      : parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--chat-width"));
+    pendingWidth = null;
+    applySidebarWidth(Number.isFinite(finalW) ? finalW : SIDEBAR_DEFAULT_W, true);
   };
   chatResizer.addEventListener("pointerup", finishDrag);
   chatResizer.addEventListener("pointercancel", finishDrag);
@@ -6202,6 +6385,7 @@ function applyFusedMode() {
       fusedView.stop();
     }
   }
+  syncPollLoops();
   renderMarkersOnCam2();
 }
 
@@ -6245,6 +6429,7 @@ fusedObjBtn.addEventListener("click", () => {
   if (fusedView) fusedView.setShowHeightfield(state.showHeightfield);
   fusedObjBtn.textContent = "3D Objects: " + (state.showHeightfield ? "On" : "Off");
   fusedObjBtn.classList.toggle("on", state.showHeightfield);
+  syncPollLoops();
 });
 fusedSrcBtn.addEventListener("click", () => {
   if (!fusedView) return;
@@ -6259,10 +6444,23 @@ fusedResetBtn.addEventListener("click", () => {
   if (fusedView) fusedView.resetCamera();
 });
 
+let posePollTimer = null;
+let posePollInFlight = false;
+function schedulePosePoll(delayMs) {
+  if (posePollTimer) { clearTimeout(posePollTimer); posePollTimer = null; }
+  if (!isFusedVisible() || document.visibilityState !== "visible") return;
+  posePollTimer = setTimeout(posePollLoop, delayMs);
+}
+
 async function posePollLoop() {
-  if (isFusedVisible() && document.visibilityState === "visible") {
+  posePollTimer = null;
+  if (!isFusedVisible() || document.visibilityState !== "visible" || posePollInFlight) return;
+  if (state.health !== null) {
+    posePollInFlight = true;
     try {
-      const resp = await api(state.multiArm ? "/pose?arm=all" : "/pose");
+      const opts = (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function")
+        ? { signal: AbortSignal.timeout(4000) } : {};
+      const resp = await api(state.multiArm ? "/pose?arm=all" : "/pose", opts);
       if (resp.ok) {
         const data = await resp.json();
         const q = data && data.pose && Array.isArray(data.pose.q) ? data.pose.q : null;
@@ -6281,16 +6479,41 @@ async function posePollLoop() {
       }
     } catch (_err) {
       // Edge/planner offline; keep last pose or omit arm rendering cleanly.
+    } finally {
+      posePollInFlight = false;
     }
   }
-  setTimeout(posePollLoop, 1500);
+  schedulePosePoll(1500);
 }
 
+let heightmapPollTimer = null;
 let heightmapInFlight = false;
 let lastHeightmapFrameSig = "";
+function scheduleHeightmapPoll(delayMs) {
+  if (heightmapPollTimer) { clearTimeout(heightmapPollTimer); heightmapPollTimer = null; }
+  if (!fusedView || !isFusedVisible() || !state.showHeightfield || document.visibilityState !== "visible") return;
+  heightmapPollTimer = setTimeout(heightmapPollLoop, delayMs);
+}
+
+function syncPollLoops() {
+  if (isFusedVisible() && document.visibilityState === "visible") {
+    if (!posePollTimer && !posePollInFlight) posePollLoop();
+    if (fusedView && state.showHeightfield) {
+      if (!heightmapPollTimer && !heightmapInFlight) heightmapPollLoop();
+    } else if (heightmapPollTimer) {
+      clearTimeout(heightmapPollTimer);
+      heightmapPollTimer = null;
+    }
+  } else {
+    if (posePollTimer) { clearTimeout(posePollTimer); posePollTimer = null; }
+    if (heightmapPollTimer) { clearTimeout(heightmapPollTimer); heightmapPollTimer = null; }
+  }
+}
+
 async function heightmapPollLoop() {
-  if (fusedView && isFusedVisible() && state.showHeightfield
-      && document.visibilityState === "visible" && !heightmapInFlight) {
+  heightmapPollTimer = null;
+  if (!fusedView || !isFusedVisible() || !state.showHeightfield || document.visibilityState !== "visible") return;
+  if (!heightmapInFlight) {
     const cfg = window.RebotConfig ? window.RebotConfig.get() : null;
     const c1Cfg = cfg && cfg.cameras && cfg.cameras.cam1 ? cfg.cameras.cam1 : cfg;
     const c2Cfg = cfg && cfg.cameras && cfg.cameras.cam2 ? cfg.cameras.cam2 : null;
@@ -6346,7 +6569,7 @@ async function heightmapPollLoop() {
       }
     }
   }
-  setTimeout(heightmapPollLoop, 850);
+  scheduleHeightmapPoll(850);
 }
 
 /* -------------------------------------------------------------- library */
@@ -6372,7 +6595,8 @@ async function fetchLibrary() {
 
 async function saveExecutionAsSkill(execId, name, description) {
   const payload = { exec_id: execId, name: name, description: description || "" };
-  const frame = grabSmallRawFrame("cam1", 480) || grabSmallRawFrame("cam2", 480);
+  const frame = (await grabSmallRawFrameAsync("cam1", 480))
+    || (await grabSmallRawFrameAsync("cam2", 480));
   if (frame && frame.url) payload.thumbnail_b64 = frame.url;
   const resp = await api("/library/skills", {
     method: "POST",
@@ -6747,6 +6971,8 @@ function renderLibrary() {
         if (sk.thumbnail_url) {
           const img = document.createElement("img");
           img.className = "lib-thumb";
+          img.loading = "lazy";
+          img.decoding = "async";
           img.src = sk.thumbnail_url;
           img.alt = sk.name;
           top.appendChild(img);

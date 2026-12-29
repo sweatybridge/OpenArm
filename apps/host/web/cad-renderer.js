@@ -497,6 +497,16 @@
     let objVertexCount = 0;
     let objTriCount = 0;
     if (gl) {
+      glCanvas.addEventListener("webglcontextlost", (ev) => {
+        ev.preventDefault();
+        program = null;
+        objProgram = null;
+      });
+      gl.clearColor(0, 0, 0, 0);
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LESS);
+      gl.disable(gl.CULL_FACE);
+
       function compile(type, src) {
         const s = gl.createShader(type);
         gl.shaderSource(s, src);
@@ -515,6 +525,8 @@
         gl.attachShader(program, vs);
         gl.attachShader(program, fs);
         gl.linkProgram(program);
+        gl.deleteShader(vs);
+        gl.deleteShader(fs);
         if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
           throw new Error("WebGL link error: " + gl.getProgramInfoLog(program));
         }
@@ -538,6 +550,8 @@
         gl.attachShader(objProgram, ovs);
         gl.attachShader(objProgram, ofs);
         gl.linkProgram(objProgram);
+        gl.deleteShader(ovs);
+        gl.deleteShader(ofs);
         if (!gl.getProgramParameter(objProgram, gl.LINK_STATUS)) {
           throw new Error("WebGL obj link error: " + gl.getProgramInfoLog(objProgram));
         }
@@ -725,27 +739,51 @@
       }
     }
 
+    function poseCacheKey(q, basePose) {
+      let s = "";
+      if (Array.isArray(q)) {
+        for (let i = 0; i < q.length; i += 1) s += Number(q[i]).toFixed(4) + ",";
+      }
+      if (Array.isArray(basePose)) {
+        s += "|";
+        for (let i = 0; i < basePose.length; i += 1) s += Number(basePose[i]).toFixed(4) + ",";
+      }
+      return s;
+    }
+
     function drawModelParts(model, q, alpha, basePose) {
-      const { matrices } = computeLinkTransforms(
-        model.manifest.joints, q, model.manifest.gripper, basePose, model.manifest.joint_order
-      );
+      const key = poseCacheKey(q, basePose);
+      let matrices = model._cachedMatrices;
+      if (!matrices || model._cachedPoseKey !== key) {
+        matrices = computeLinkTransforms(
+          model.manifest.joints, q, model.manifest.gripper, basePose, model.manifest.joint_order
+        ).matrices;
+        model._cachedPoseKey = key;
+        model._cachedMatrices = matrices;
+        model._cachedPartMats = new Array(model.parts.length);
+        for (let i = 0; i < model.parts.length; i += 1) {
+          const part = model.parts[i];
+          const linkMat = matrices[part.link];
+          model._cachedPartMats[i] = linkMat
+            ? (part.localMat ? mat4Mul(linkMat, part.localMat) : linkMat)
+            : null;
+        }
+      }
+      const partMats = model._cachedPartMats;
       const stride = 6 * 4; // 6 floats = 24 bytes
       const aMul = Number.isFinite(Number(alpha)) ? Number(alpha) : 1.0;
 
       for (let i = 0; i < model.parts.length; i += 1) {
+        const modelMat = partMats[i];
+        if (!modelMat) continue;
         const part = model.parts[i];
-        const linkMat = matrices[part.link];
-        if (!linkMat) continue;
-        const modelMat = part.localMat ? mat4Mul(linkMat, part.localMat) : linkMat;
         gl.uniformMatrix4fv(loc.uModel, false, modelMat);
         gl.uniform4f(loc.uColor, part.rgba[0], part.rgba[1], part.rgba[2], part.rgba[3] * aMul);
         gl.uniform1f(loc.uSpec, part.spec);
         gl.uniform1f(loc.uShininess, part.shininess);
 
         gl.bindBuffer(gl.ARRAY_BUFFER, part.buffer);
-        gl.enableVertexAttribArray(loc.aPos);
         gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, stride, 0);
-        gl.enableVertexAttribArray(loc.aNorm);
         gl.vertexAttribPointer(loc.aNorm, 3, gl.FLOAT, false, stride, 12);
         gl.drawArrays(gl.TRIANGLES, 0, part.vertexCount);
       }
@@ -774,11 +812,7 @@
         glCanvas.height = h;
       }
       gl.viewport(0, 0, w, h);
-      gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      gl.enable(gl.DEPTH_TEST);
-      gl.depthFunc(gl.LESS);
-      gl.disable(gl.CULL_FACE);
 
       if (canObj) {
         gl.useProgram(objProgram);
@@ -800,6 +834,8 @@
         gl.useProgram(program);
         gl.uniformMatrix4fv(loc.uViewProj, false, viewProj);
         gl.uniform3f(loc.uEye, eyePos[0], eyePos[1], eyePos[2]);
+        gl.enableVertexAttribArray(loc.aPos);
+        gl.enableVertexAttribArray(loc.aNorm);
         if (canArm) {
           drawModelParts(primary, q, alpha, null);
         }

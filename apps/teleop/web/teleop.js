@@ -116,8 +116,11 @@
         i += 1; // resync on bad checksum
       }
     }
-    return { packets, remaining: buffer.slice(i) };
+    return { packets, remaining: i >= buffer.length ? EMPTY_U8 : buffer.slice(i) };
   }
+
+  const EMPTY_U8 = new Uint8Array(0);
+  const round5 = (v) => Math.round(v * 1e5) / 1e5;
 
   /**
    * Convert 6 raw 12-bit STS3215 encoder ticks (`[0..4095]`) to SO-101 joint radians.
@@ -125,11 +128,17 @@
    * gripper (ID 6) maps calibrated `[range_min, range_max]` to `[0.0, 1.5]` rad.
    */
   function ticksToRadians(ticksById, calibration) {
-    const byId = {};
+    let gCal = null;
     if (calibration && typeof calibration === "object") {
-      for (const entry of Object.values(calibration)) {
-        if (entry && typeof entry.id === "number") {
-          byId[entry.id] = entry;
+      if (calibration.gripper && calibration.gripper.id === 6) {
+        gCal = calibration.gripper;
+      } else {
+        for (const k in calibration) {
+          const entry = calibration[k];
+          if (entry && entry.id === 6) {
+            gCal = entry;
+            break;
+          }
         }
       }
     }
@@ -137,16 +146,15 @@
     for (let idx = 0; idx < 5; idx += 1) {
       const id = idx + 1;
       const raw = Number(ticksById[id] ?? STS_MIDPOINT);
-      q[idx] = Number(((raw - STS_MIDPOINT) * RAD_PER_TICK).toFixed(5));
+      q[idx] = round5((raw - STS_MIDPOINT) * RAD_PER_TICK);
     }
     const gripRaw = Number(ticksById[6] ?? STS_MIDPOINT);
-    const gCal = byId[6];
     if (gCal && typeof gCal.range_min === "number" && typeof gCal.range_max === "number" && gCal.range_max > gCal.range_min) {
       const frac = Math.max(0, Math.min(1, (gripRaw - gCal.range_min) / (gCal.range_max - gCal.range_min)));
-      q[5] = Number((frac * 1.5).toFixed(5));
+      q[5] = round5(frac * 1.5);
     } else {
       const rad = (gripRaw - STS_MIDPOINT) * RAD_PER_TICK;
-      q[5] = Number(Math.max(0, Math.min(1.5, rad)).toFixed(5));
+      q[5] = round5(Math.max(0, Math.min(1.5, rad)));
     }
     return q;
   }
@@ -158,11 +166,13 @@
       this.port = port;
       this.baudRate = baudRate;
       this.ids = ids.slice();
+      this._validIds = new Set(this.ids);
+      this._posSyncPacket = buildSyncReadPacket(ADDR_PRESENT_POSITION, 2, this.ids);
       this.calibration = null;
       this._writer = null;
       this._reader = null;
       this._pendingRead = null;
-      this._rxBuf = new Uint8Array(0);
+      this._rxBuf = EMPTY_U8;
       this._closed = false;
       this._onDisconnect = null;
       this._disconnectHandler = null;
@@ -315,7 +325,7 @@
 
     async _syncReadWithFallback(addr, count, syncTimeoutMs, singleTimeoutMs) {
       const byId = {};
-      const validIds = new Set(this.ids);
+      const validIds = this._validIds;
       const ingest = (packets) => {
         for (const pkt of packets) {
           if (validIds.has(pkt.id) && pkt.error === 0 && pkt.params.length >= count) {
@@ -323,7 +333,10 @@
           }
         }
       };
-      await this._write(buildSyncReadPacket(addr, count, this.ids));
+      const syncPkt = (addr === ADDR_PRESENT_POSITION && count === 2)
+        ? this._posSyncPacket
+        : buildSyncReadPacket(addr, count, this.ids);
+      await this._write(syncPkt);
       ingest(await this._readPackets(this.ids.length, syncTimeoutMs));
       for (const id of this.ids) {
         if (byId[id] !== undefined) continue;
@@ -418,13 +431,19 @@
     }
   }
 
+  function timeoutSignal(ms) {
+    return typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? AbortSignal.timeout(ms)
+      : undefined;
+  }
+
   async function fetchIceServers(token = "") {
     const fallback = [{ urls: ["stun:stun.l.google.com:19302"] }];
     if (typeof fetch !== "function") return fallback;
     try {
       const headers = {};
       if (token) headers["X-Rebot-Token"] = token;
-      const resp = await fetch("/teleop/ice", { headers });
+      const resp = await fetch("/teleop/ice", { headers, signal: timeoutSignal(3000) });
       if (!resp.ok) return fallback;
       const doc = await resp.json();
       if (doc && Array.isArray(doc.ice_servers) && doc.ice_servers.length > 0) {
@@ -548,6 +567,7 @@
       const resp = await fetch("/teleop/webrtc/offer", {
         method: "POST",
         headers,
+        signal: timeoutSignal(10000),
         body: JSON.stringify({
           sdp: pc.localDescription.sdp,
           type: pc.localDescription.type,
@@ -607,6 +627,7 @@
           const r = await fetch("/teleop/start", {
             method: "POST",
             headers: authHeaders(),
+            signal: timeoutSignal(10000),
             body: JSON.stringify({
               peer_id: peerId,
               arm,

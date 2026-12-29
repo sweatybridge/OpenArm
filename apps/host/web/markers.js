@@ -148,13 +148,24 @@
       return videoTools.screenPoint(video, stage, u, v);
     }
 
+    const pinPool = [];
+    let renderedCount = -1;
+
+    function syncPinNode(el, className, x, y, label, title) {
+      if (el.className !== className) el.className = className;
+      const tr = "translate3d(" + x + "px," + y + "px,0)";
+      if (el.style.transform !== tr) el.style.transform = tr;
+      if (el.textContent !== label) el.textContent = label;
+      if (title !== undefined && el.title !== title) el.title = title;
+    }
+
     function render() {
       if (!container) return;
       const frame = videoTools.placement ? videoTools.placement(video) : null;
       const hostRect = (stage && stage.getBoundingClientRect) ? stage.getBoundingClientRect() : null;
-      const frag = document.createDocumentFragment();
       const prefixed = showArmPrefix();
       const armOrdinals = {};
+      const specs = [];
       markers.forEach((marker) => {
         const arm = markerArm(marker);
         armOrdinals[arm] = (armOrdinals[arm] || 0) + 1;
@@ -163,41 +174,48 @@
         const pixel = projectedPixel(marker);
         const point = projectToScreen(frame, hostRect, pixel[0], pixel[1]);
         if (!point) return;
-        const pin = document.createElement("div");
         const act = (marker.target && marker.target.action)
           || (armOrd % 2 === 1 ? "grasp" : "release");
         const pinTone = (act === "grasp" || act === "press") ? "half"
           : (act === "release" ? "open" : "via");
         const armClass = arm !== "b601" ? (" arm-" + arm.replace(/[^a-z0-9_-]/g, "")) : "";
-        // Amber for grasp/press, green for release, blue for slide/hover/keep;
-        // a red outline marks a B601 target outside the planner's reach gate.
-        pin.className = "seq-pin " + pinTone + armClass
+        const cls = "seq-pin " + pinTone + armClass
           + (arm === "b601" && marker.radius > 0.75 ? " far" : "")
           + (marker.adjusted ? " adjusted" : "");
-        pin.style.transform = "translate3d(" + point.x + "px," + point.y + "px,0)";
-        pin.textContent = pinLabel;
         const defaultLabel = armOrd % 2 === 1 ? "close" : "open";
         const actLabel = (marker.target && marker.target.action) ? marker.target.action : defaultLabel;
         const yawNote = (marker.target && Number.isFinite(marker.target.yaw_deg))
           ? (" · yaw " + Math.round(marker.target.yaw_deg) + "°") : "";
-        pin.title = pinLabel + " (" + arm + ") · " + actLabel + yawNote
+        const title = pinLabel + " (" + arm + ") · " + actLabel + yawNote
           + (marker.adjusted ? " · adjusted to reachable point" : "");
-        frag.appendChild(pin);
-        // Via pins: dashed blue, lettered after their marker (1a / B1a / S1a).
+        specs.push({ cls: cls, x: point.x, y: point.y, label: pinLabel, title: title });
         (marker.vias || []).forEach((via, viaIndex) => {
           const viaPixel = pixelOf(via, via.tip);
           const viaPoint = projectToScreen(frame, hostRect, viaPixel[0], viaPixel[1]);
           if (!viaPoint) return;
-          const viaPin = document.createElement("div");
-          viaPin.className = "seq-pin via" + armClass;
-          viaPin.style.transform = "translate3d(" + viaPoint.x + "px," + viaPoint.y + "px,0)";
-          viaPin.textContent = pinLabel + String.fromCharCode(97 + viaIndex);
-          viaPin.title = "via " + String.fromCharCode(97 + viaIndex)
-            + " to reach " + pinLabel + " (" + arm + ") · pass-through";
-          frag.appendChild(viaPin);
+          const viaCode = String.fromCharCode(97 + viaIndex);
+          specs.push({
+            cls: "seq-pin via" + armClass,
+            x: viaPoint.x,
+            y: viaPoint.y,
+            label: pinLabel + viaCode,
+            title: "via " + viaCode + " to reach " + pinLabel + " (" + arm + ") · pass-through",
+          });
         });
       });
-      container.replaceChildren(frag);
+
+      const count = specs.length;
+      while (pinPool.length < count) pinPool.push(document.createElement("div"));
+      for (let i = 0; i < count; i += 1) {
+        const s = specs[i];
+        syncPinNode(pinPool[i], s.cls, s.x, s.y, s.label, s.title);
+      }
+      if (count !== renderedCount) {
+        const frag = document.createDocumentFragment();
+        for (let i = 0; i < count; i += 1) frag.appendChild(pinPool[i]);
+        container.replaceChildren(frag);
+        renderedCount = count;
+      }
       container.hidden = calibrating;
       container.classList.toggle("disabled", !enabled || busy);
       onRender(markers, !enabled || busy, calibrating);
@@ -335,6 +353,7 @@
 
       const current = generation;
       busy = true;
+      render();
       onChange();
       try {
         const target = await locate(tapped, Number.isFinite(tapHeight) ? tapHeight : 0);
@@ -387,8 +406,6 @@
         status("marker " + lbl + " (" + arm + ") at tip [" + point + "] m" + heightText + actNote,
           (target.action === "press" || (!target.action && armOrd % 2 === 1) || target.action === "grasp")
             ? "warn" : "good");
-        render();
-        onChange();
         return { ok: true, index: markers.length, arm: arm, armIndex: armOrd, label: lbl, marker: markers[markers.length - 1] };
       } catch (error) {
         status("marker not added: " + error.message, "bad");
@@ -425,6 +442,7 @@
 
       const current = generation;
       busy = true;
+      render();
       onChange();
       try {
         const target = await locate(tapped, Number.isFinite(tapHeight) ? tapHeight : 0);
@@ -442,8 +460,6 @@
         const heightText = Number.isFinite(tapHeight)
           ? " · " + Math.round(tapHeight * 1000) + " mm up" : "";
         status("via " + owner.vias.length + " to reach " + lbl + " (" + ownerArm + ") at tip [" + point + "] m" + heightText + " · pass-through", "good");
-        render();
-        onChange();
         return { ok: true, index: idx + 1, arm: ownerArm, armIndex: armOrd, label: lbl, via: owner.vias.length, marker: owner };
       } catch (error) {
         status("via not added: " + error.message, "bad");

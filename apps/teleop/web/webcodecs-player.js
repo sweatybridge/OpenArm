@@ -105,6 +105,18 @@
           this.droppedIncomplete += 1;
         }
         this._currentId = hdr.frameId;
+        if (hdr.chunkCount === 1) {
+          this._chunks = null;
+          this._received = 0;
+          this._meta = null;
+          return {
+            frameId: hdr.frameId,
+            isKey: hdr.isKey,
+            hasConfig: hdr.hasConfig,
+            tsUs: hdr.tsUs,
+            data: hdr.payload,
+          };
+        }
         this._chunks = new Array(hdr.chunkCount);
         this._received = 0;
         this._meta = hdr;
