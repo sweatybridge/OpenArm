@@ -313,6 +313,7 @@ def execute(store, cfg: ActivityConfig, exec_id: str, recorder_lock: threading.L
         guard_thread: threading.Thread | None = None
         play_dispatched = False
         play_returned = False
+        estop_attempted = False
         try:
             plan_row = store.plan_fetch(plan_id, cfg.plan_max_age_s)
             if plan_row is None:
@@ -346,7 +347,39 @@ def execute(store, cfg: ActivityConfig, exec_id: str, recorder_lock: threading.L
                 exec_body,
                 timeout=gateway_timeout, token=cfg.planner_token,
             )
-            play_returned = True
+            if not isinstance(payload, dict):
+                payload = {"ok": False, "error": "non-object planner response (HTTP %s)" % status}
+            tel_payload = payload.get("telemetry")
+            needs_estop = (status >= 500 or status < 200) and not isinstance(tel_payload, dict)
+            lock_held = False
+            estop_verified = False
+            if needs_estop:
+                estop_attempted = True
+                try:
+                    st_stop, pay_stop = http_json(
+                        cfg.planner.rstrip("/") + "/stop",
+                        {"arm": "all"},
+                        timeout=5,
+                        token=cfg.planner_token,
+                    )
+                    estop_verified = (
+                        st_stop == 200
+                        and isinstance(pay_stop, dict)
+                        and pay_stop.get("ok") is not False
+                    )
+                except Exception as stop_exc:  # noqa: BLE001
+                    logging.error(
+                        "execute %s: E-Stop /stop after planner HTTP %s error (%s); keeping 'playing' lock held fail-closed",
+                        exec_id, status, stop_exc,
+                    )
+                if not estop_verified:
+                    lock_held = True
+                    logging.error(
+                        "execute %s: planner returned HTTP %s with no telemetry and E-Stop was unverified; keeping 'playing' lock held fail-closed",
+                        exec_id, status,
+                    )
+            play_returned = (not needs_estop) or estop_verified
+
             with guard_lock:
                 guard_done.set()
             if guard_thread is not None:
@@ -359,7 +392,6 @@ def execute(store, cfg: ActivityConfig, exec_id: str, recorder_lock: threading.L
             aborted_by_guard = bool(guard_result.get("aborted_transit"))
             grasp_missed = bool(payload.get("grasp_missed"))
             stopped_early = bool(payload.get("stopped")) or aborted_by_guard or grasp_missed
-            tel_payload = payload.get("telemetry")
             edge_checks = tel_payload.get("grasp_checks") if isinstance(tel_payload, dict) else None
             if (status != 200 or not payload.get("ok") or payload.get("executed") is not True
                     or stopped_early):
@@ -368,32 +400,6 @@ def execute(store, cfg: ActivityConfig, exec_id: str, recorder_lock: threading.L
                     if aborted_by_guard
                     else payload.get("error") or payload.get("note") or "the gateway refused the play"
                 )
-                lock_held = False
-                if (status >= 500 or status < 200) and not isinstance(tel_payload, dict):
-                    stop_ok = False
-                    try:
-                        st_stop, pay_stop = http_json(
-                            cfg.planner.rstrip("/") + "/stop",
-                            {"arm": "all"},
-                            timeout=5,
-                            token=cfg.planner_token,
-                        )
-                        stop_ok = (
-                            st_stop == 200
-                            and isinstance(pay_stop, dict)
-                            and pay_stop.get("ok") is not False
-                        )
-                    except Exception as stop_exc:  # noqa: BLE001
-                        logging.error(
-                            "execute %s: E-Stop /stop after planner HTTP %s error (%s); keeping 'playing' lock held fail-closed",
-                            exec_id, status, stop_exc,
-                        )
-                    if not stop_ok:
-                        lock_held = True
-                        logging.error(
-                            "execute %s: planner returned HTTP %s with no telemetry and E-Stop was unverified; keeping 'playing' lock held fail-closed",
-                            exec_id, status,
-                        )
                 out = {"ok": False, "claimed": True, "executed": False,
                        "stopped": stopped_early,
                        "grasp_missed": grasp_missed,
@@ -412,7 +418,7 @@ def execute(store, cfg: ActivityConfig, exec_id: str, recorder_lock: threading.L
                     "no_recording": not has_recording}
         except BaseException as exc:
             stop_ok = False
-            if play_dispatched and not play_returned:
+            if play_dispatched and not play_returned and not estop_attempted:
                 try:
                     st_stop, pay_stop = http_json(
                         cfg.planner.rstrip("/") + "/stop",

@@ -305,6 +305,8 @@ def plan_group_request(body):
             else:
                 req_copy = dict(arm_body)
                 req_copy.pop("arm", None)
+                if arm_id != "b601":
+                    req_copy["arm"] = arm_id
                 raw_delay = req_copy.pop("start_delay_s", 0.0)
                 raw_grasp_hold = req_copy.pop("grasp_hold_s", 0.0)
                 if isinstance(raw_delay, bool):

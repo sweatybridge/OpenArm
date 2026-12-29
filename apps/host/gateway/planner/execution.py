@@ -26,6 +26,7 @@ from .state import (
     check_stop_epoch,
     current_pg_mirror,
     facade,
+    get_plan_arm,
     get_plan_epoch,
     get_plan_group_id,
     get_plan_partner_spec,
@@ -207,7 +208,7 @@ def execute_one(body):
 
     # P0-4: Strict arm identity check — never misroute a trajectory to a different arm or kind.
     req_arm = str(body.get("arm") or "").strip()
-    traj_arm_id = str(trajectory.get("arm_id") or "").strip()
+    traj_arm_id = get_plan_arm(plan_id, trajectory)
     traj_arm_kind = str(trajectory.get("arm_kind") or "").strip().lower()
     if req_arm:
         req_spec = get_arm_spec(req_arm)

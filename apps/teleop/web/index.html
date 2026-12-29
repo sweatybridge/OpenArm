@@ -609,13 +609,15 @@
           setStatus("leader error: " + msg, "bad");
         },
         onStop: (releaseResult) => {
+          const stopFailed = Boolean(releaseResult && releaseResult.ok === false);
+          if (stopFailed) {
+            showEstopFailed(releaseResult.error || "edge stop failed");
+          }
           if (myCtrlGen !== controlGen) return;
           controlGen += 1;
           activeControl = null;
           disengageTracking();
-          if (releaseResult && releaseResult.ok === false) {
-            showEstopFailed(releaseResult.error || "edge stop failed");
-          } else if (!hasEstopFailedBanner()) {
+          if (!stopFailed && !hasEstopFailedBanner()) {
             hudState.textContent = "state: idle";
             hudState.className = "pill mono";
             if (!statusBanner.classList.contains("bad")) {
@@ -719,7 +721,9 @@
           if (!hasEstopFailedBanner()) {
             hudState.textContent = "state: idle";
             hudState.className = "pill mono";
-            setStatus(activePeer ? "watching video" : "idle", activePeer ? "ok" : "");
+            if (!statusBanner.classList.contains("bad")) {
+              setStatus(activePeer ? "watching video" : "idle", activePeer ? "ok" : "");
+            }
           }
         }
       }

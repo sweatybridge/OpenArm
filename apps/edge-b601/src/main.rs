@@ -715,9 +715,15 @@ fn check_against_limits(raw: &TrajectoryFile, ids: &[u8]) -> Result<()> {
 }
 
 /// Refuse any feedforward torque or velocity that exceeds the tighter of the
-/// URDF joint limit and the configured motor model's MIT range — instead of
-/// letting `mit_frame()` silently clip it on the wire.
-fn check_against_models(trajectory: &Trajectory, models: &[Model], speed: f64) -> Result<()> {
+/// URDF joint limit, the configured motor model's MIT range, and (for motor 7)
+/// `gripper_max_torque` — instead of letting `mit_frame()` silently clip it on
+/// the wire or letting a trajectory crush a grasped object past the gripper cap.
+fn check_against_models(
+    trajectory: &Trajectory,
+    models: &[Model],
+    speed: f64,
+    gripper_max_torque: f64,
+) -> Result<()> {
     debug_assert_eq!(trajectory.ids.len(), models.len());
     let eff_speed = if speed.is_finite() && speed > 0.0 {
         speed
@@ -728,11 +734,14 @@ fn check_against_models(trajectory: &Trajectory, models: &[Model], speed: f64) -
         if let Some(tau) = &waypoint.tau {
             for (joint, value) in tau.iter().enumerate() {
                 let id = trajectory.ids[joint];
-                let limit = urdf_effort_limit(id).min(models[joint].torque);
+                let mut limit = urdf_effort_limit(id).min(models[joint].torque);
+                if id == GRIPPER_ID && gripper_max_torque.is_finite() && gripper_max_torque > 0.0 {
+                    limit = limit.min(gripper_max_torque);
+                }
                 if value.abs() > limit + 1e-6 {
                     bail!(
                         "{}: joint {} at waypoint {} commands feedforward torque {:+.3} Nm, \
-                         above the {:.1} Nm limit (URDF {:.1} Nm / {} {:.1} Nm)",
+                         above the {:.1} Nm limit (URDF {:.1} Nm / {} {:.1} Nm / gripper cap {:.1} Nm)",
                         trajectory.path.display(),
                         id,
                         index,
@@ -740,7 +749,12 @@ fn check_against_models(trajectory: &Trajectory, models: &[Model], speed: f64) -
                         limit,
                         urdf_effort_limit(id),
                         models[joint].name,
-                        models[joint].torque
+                        models[joint].torque,
+                        if id == GRIPPER_ID && gripper_max_torque > 0.0 {
+                            gripper_max_torque
+                        } else {
+                            limit
+                        }
                     );
                 }
             }
@@ -1960,6 +1974,8 @@ struct Arm<T: Transport> {
     tx_pace: Duration,
     /// Target open angle (rad) for motor 7 after ramping home.
     gripper_open_rad: f64,
+    /// Motor-7 feedforward torque ceiling (Nm); 0.0 defers to URDF/model limit.
+    gripper_max_torque: f64,
     /// When true (stall, stop, latched object), hold motor 7 instead of opening on shutdown.
     hold_gripper_on_shutdown: bool,
     /// When true (software stop/E-Stop or non-hardware abort), force torque disable on shutdown.
@@ -1999,6 +2015,7 @@ impl<T: Transport> Arm<T> {
             can_watchdog_ms: DEFAULT_CAN_WATCHDOG_MS,
             tx_pace: Duration::ZERO,
             gripper_open_rad: GRIPPER_OPEN_RAD,
+            gripper_max_torque: 0.0,
             hold_gripper_on_shutdown: false,
             disable_on_shutdown: false,
         }
@@ -2007,6 +2024,17 @@ impl<T: Transport> Arm<T> {
     fn with_runtime_safety(mut self, can_watchdog_ms: u32, tx_pace_us: u64) -> Self {
         self.can_watchdog_ms = can_watchdog_ms;
         self.tx_pace = Duration::from_micros(tx_pace_us);
+        if can_watchdog_ms > 0 {
+            let max_period = Duration::from_millis(u64::from(can_watchdog_ms / 3).max(10));
+            self.period = self.period.min(max_period);
+        }
+        self
+    }
+
+    fn with_gripper_max_torque(mut self, gripper_max_torque: f64) -> Self {
+        if gripper_max_torque.is_finite() && gripper_max_torque > 0.0 {
+            self.gripper_max_torque = gripper_max_torque;
+        }
         self
     }
 
@@ -2327,7 +2355,13 @@ impl<T: Transport> Arm<T> {
                     "motor {id} velocity {velocity} is non-finite or above {vel_limit:.1} rad/s"
                 );
             }
-            let tau_limit = urdf_effort_limit(id).min(model.torque);
+            let mut tau_limit = urdf_effort_limit(id).min(model.torque);
+            if id == GRIPPER_ID
+                && self.gripper_max_torque.is_finite()
+                && self.gripper_max_torque > 0.0
+            {
+                tau_limit = tau_limit.min(self.gripper_max_torque);
+            }
             if !torque.is_finite() || torque.abs() > tau_limit + 1e-6 {
                 bail!(
                     "motor {id} feedforward torque {torque} is non-finite or above {tau_limit:.1} Nm"
@@ -4648,6 +4682,28 @@ fn play_with_stop<T: Transport>(
             handle: wd_handle,
         };
 
+        if args.gripper_max_torque.is_finite() && args.gripper_max_torque > 0.0 {
+            arm.gripper_max_torque = if arm.gripper_max_torque > 0.0 {
+                arm.gripper_max_torque.min(args.gripper_max_torque)
+            } else {
+                args.gripper_max_torque
+            };
+        }
+        let mut keepalive_slice = arm.period.max(Duration::from_millis(5));
+        if arm.can_watchdog_ms > 0 {
+            let wd_slice = Duration::from_millis(u64::from(arm.can_watchdog_ms / 3).max(10));
+            keepalive_slice = keepalive_slice.min(wd_slice);
+        }
+        if eff_wd_ms > 0 {
+            let host_wd_slice = Duration::from_millis((eff_wd_ms / 3).max(10));
+            keepalive_slice = keepalive_slice.min(host_wd_slice);
+        }
+        if let Some(fb_s) = eff_fb_timeout_s {
+            if let Ok(fb_slice) = Duration::try_from_secs_f64((fb_s / 3.0).max(0.01)) {
+                keepalive_slice = keepalive_slice.min(fb_slice);
+            }
+        }
+
         let waypoints = &trajectory.raw.waypoints;
         let mut index = 0usize;
         let mut commands_sent = 0usize;
@@ -5075,7 +5131,20 @@ fn play_with_stop<T: Transport>(
             }
 
             let sample = args.track && sample_at.contains(&index);
-            let torques = waypoint.tau.as_deref();
+            let torques_buf: Option<Vec<f64>> = if let (Some(g), Some(_), Some(tau)) =
+                (gripper, latched_gripper, waypoint.tau.as_deref())
+            {
+                if g < tau.len() && tau[g] != 0.0 {
+                    let mut t_mod = tau.to_vec();
+                    t_mod[g] = 0.0;
+                    Some(t_mod)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let torques = torques_buf.as_deref().or(waypoint.tau.as_deref());
             let velocities = velocities_buf.as_deref().or(waypoint.v.as_deref());
             arm.command(&targets, torques, velocities, false)?;
             commands_sent += 1;
@@ -5279,9 +5348,84 @@ fn play_with_stop<T: Transport>(
             index += 1;
             if let Ok(wait_dur) = Duration::try_from_secs_f64(elapsed) {
                 if let Some(deadline) = t0.checked_add(wait_dur) {
-                    sleep_until_interruptible(deadline, || {
-                        is_stopped() || wd_tripped.load(Ordering::SeqCst)
-                    });
+                    loop {
+                        if is_stopped() || wd_tripped.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let slice_end = deadline.min(now + keepalive_slice);
+                        sleep_until_interruptible(slice_end, || {
+                            is_stopped() || wd_tripped.load(Ordering::SeqCst)
+                        });
+                        if is_stopped() || wd_tripped.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if Instant::now() + Duration::from_millis(2) < deadline {
+                            if arm.telemetry_active {
+                                if let Some(fault) = arm.bus.reader_fault() {
+                                    arm.hardware_fault = true;
+                                    bail!("{fault}");
+                                }
+                                if let Some(snap) = arm.bus.latest_telemetry() {
+                                    for joint in 0..arm.ids.len() {
+                                        if let Some(state) = snap.states[joint] {
+                                            held[joint] = state.position;
+                                            held_velocity[joint] = state.velocity;
+                                            held_torque[joint] = state.torque;
+                                        }
+                                        if snap.rx_seq[joint] > rx_seq[joint] {
+                                            rx_seq[joint] = snap.rx_seq[joint];
+                                            if let Some(at) = snap.rx_at[joint] {
+                                                rx_at[joint] = at;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let states = match arm.bus.poll_available(&arm.ids, &arm.models) {
+                                    Ok(states) => states,
+                                    Err(error) => {
+                                        arm.hardware_fault = true;
+                                        return Err(error);
+                                    }
+                                };
+                                let now_rx = Instant::now();
+                                for (joint, state) in states.iter().enumerate() {
+                                    if let Some(state) = state {
+                                        held[joint] = state.position;
+                                        held_velocity[joint] = state.velocity;
+                                        held_torque[joint] = state.torque;
+                                        rx_seq[joint] = rx_seq[joint].saturating_add(1);
+                                        rx_at[joint] = now_rx;
+                                    }
+                                }
+                            }
+                            if let Some(limit_s) = eff_fb_timeout_s {
+                                for joint in 0..arm.ids.len() {
+                                    let age_s = rx_at[joint].elapsed().as_secs_f64();
+                                    if age_s > limit_s {
+                                        arm.hardware_fault = true;
+                                        abort_reason = Some(format!(
+                                            "motor {} feedback stale for {:.3} s (rx_seq={}, limit {:.3} s)",
+                                            arm.ids[joint], age_s, rx_seq[joint], limit_s
+                                        ));
+                                        break;
+                                    }
+                                }
+                                if abort_reason.is_some() {
+                                    break;
+                                }
+                            }
+                            arm.command(&targets, torques, None, false)?;
+                            wd_last_ms.store(t0.elapsed().as_millis() as u64, Ordering::Release);
+                        }
+                    }
+                    if abort_reason.is_some() {
+                        break;
+                    }
                 }
             }
         }
@@ -5700,7 +5844,8 @@ fn run_teleop_loop<T: Transport>(
         .collect();
 
     let mut arm = Arm::new(bus, ids.clone(), models.clone(), kp, kd, hz as u32)
-        .with_runtime_safety(can_watchdog_ms, tx_pace_us);
+        .with_runtime_safety(can_watchdog_ms, tx_pace_us)
+        .with_gripper_max_torque(gripper_max_torque);
     if let Err(err) = arm.bring_up_cancellable(cancel) {
         let disable_failed = err.0.contains("torque disable failed");
         let cancelled = (cancel.load(Ordering::SeqCst) || interrupted()) && !arm.is_enabled();
@@ -7211,9 +7356,6 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
         Ok(models) => models,
         Err(error) => return (400, serde_json::json!({ "ok": false, "error": error.0 })),
     };
-    if let Err(error) = check_against_models(&trajectory, &models, 1.0) {
-        return (400, serde_json::json!({ "ok": false, "error": error.0 }));
-    }
 
     // Validate all client-supplied control parameters against server ceilings
     // and motor model limits BEFORE claiming the bus or spawning a child.
@@ -7255,6 +7397,9 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
         Ok(limit) => limit,
         Err(error) => return (400, serde_json::json!({ "ok": false, "error": error.0 })),
     };
+    if let Err(error) = check_against_models(&trajectory, &models, 1.0, gripper_max_torque) {
+        return (400, serde_json::json!({ "ok": false, "error": error.0 }));
+    }
 
     if let Some(raw_start) = request.query.get("start_at_ms") {
         if !raw_start.trim().is_empty() {
@@ -7846,7 +7991,12 @@ fn run() -> Result<i32> {
 
     let trajectory = load_trajectory(&args.trajectory)?;
     let models = parse_model_spec(&args.model_spec, &args.model, &trajectory.ids)?;
-    check_against_models(&trajectory, &models, args.speed.clamp(0.1, 5.0))?;
+    check_against_models(
+        &trajectory,
+        &models,
+        args.speed.clamp(0.1, 5.0),
+        args.gripper_max_torque,
+    )?;
 
     let (kp_base, kp_overrides) = parse_gain_spec(&args.kp_spec, 50.0, MAX_KP, "kp")?;
     let (kd_base, kd_overrides) = parse_gain_spec(&args.kd_spec, 3.0, MAX_KD, "kd")?;
@@ -7924,7 +8074,8 @@ fn run() -> Result<i32> {
         kd.clone(),
         trajectory.hz,
     )
-    .with_runtime_safety(args.can_watchdog_ms, args.tx_pace_us);
+    .with_runtime_safety(args.can_watchdog_ms, args.tx_pace_us)
+    .with_gripper_max_torque(args.gripper_max_torque);
     let _ = read_drift(&mut arm, &trajectory)?;
 
     if !args.execute {
@@ -10497,7 +10648,9 @@ mod tests {
         }"#;
         let traj = parse_inline(over_urdf_effort).unwrap();
         let models = vec![model("rs-06"), model("rs-00")];
-        let err = check_against_models(&traj, &models, 1.0).unwrap_err().to_string();
+        let err = check_against_models(&traj, &models, 1.0, 0.0)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("feedforward torque"), "{err}");
         assert!(err.contains("14.0 Nm"), "{err}");
 
@@ -10509,7 +10662,9 @@ mod tests {
             ]
         }"#;
         let traj_v = parse_inline(over_rs06_vel).unwrap();
-        let err_v = check_against_models(&traj_v, &models, 1.0).unwrap_err().to_string();
+        let err_v = check_against_models(&traj_v, &models, 1.0, 0.0)
+            .unwrap_err()
+            .to_string();
         assert!(err_v.contains("velocity"), "{err_v}");
         assert!(err_v.contains("20.0 rad/s"), "{err_v}");
     }
@@ -12984,9 +13139,9 @@ mod tests {
         }"#;
         let traj_imp = parse_inline(fast_implied).unwrap();
         let m2 = vec![model("rs-06"), model("rs-00")];
-        assert!(check_against_models(&traj_imp, &m2, 1.0).is_ok());
+        assert!(check_against_models(&traj_imp, &m2, 1.0, 0.0).is_ok());
         assert!(
-            check_against_models(&traj_imp, &m2, 5.0).is_err(),
+            check_against_models(&traj_imp, &m2, 5.0, 0.0).is_err(),
             "5.0x speed must reject implied 90 rad/s > 20 rad/s RS-06 limit"
         );
 
@@ -12998,9 +13153,9 @@ mod tests {
             ]
         }"#;
         let traj_v = parse_inline(fast_explicit_v).unwrap();
-        assert!(check_against_models(&traj_v, &m2, 1.0).is_ok());
+        assert!(check_against_models(&traj_v, &m2, 1.0, 0.0).is_ok());
         assert!(
-            check_against_models(&traj_v, &m2, 3.0).is_err(),
+            check_against_models(&traj_v, &m2, 3.0, 0.0).is_err(),
             "3.0x speed must reject scaled explicit v=24 rad/s > 20 rad/s RS-06 limit"
         );
     }
@@ -13147,6 +13302,209 @@ mod tests {
             (arm_col.last[0] - 0.5).abs() < 1e-6,
             "collision abort must pull overshot arm.last[0] back to measured 0.5 rad, got {}",
             arm_col.last[0]
+        );
+    }
+
+    #[test]
+    fn r6_p0_b601_gripper_tau_max_torque_and_slow_speed_keepalive() {
+        // 1. check_against_models & Arm::command must enforce gripper_max_torque on motor 7 tau.
+        let crush_json = r#"{
+            "format": "rebot-joint-trajectory", "ids": [2, 7], "control_hz": 50,
+            "waypoints": [
+                {"t": 0.0, "q": [0.0, 2.0], "tau": [0.0, -3.0]},
+                {"t": 0.02, "q": [0.0, 1.9], "tau": [0.0, -10.0]}
+            ]
+        }"#;
+        let crush_traj = parse_inline(crush_json).unwrap();
+        let models = vec![model("rs-06"), model("rs-00")];
+        let err = check_against_models(&crush_traj, &models, 1.0, 3.5)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("feedforward torque"), "{err}");
+        assert!(err.contains("3.5 Nm"), "{err}");
+
+        let mild_json = r#"{
+            "format": "rebot-joint-trajectory", "ids": [2, 7], "control_hz": 50,
+            "waypoints": [
+                {"t": 0.0, "q": [0.0, 2.0], "tau": [0.0, -1.0]},
+                {"t": 0.02, "q": [0.0, 1.9], "tau": [0.0, -2.0]}
+            ]
+        }"#;
+        let mild_traj = parse_inline(mild_json).unwrap();
+        assert!(check_against_models(&mild_traj, &models, 1.0, 3.5).is_ok());
+        assert!(check_against_models(&mild_traj, &models, 1.0, 0.5).is_err());
+
+        let mut arm_cap = Arm::new(
+            MockBus::new(&[(2, 0.0), (GRIPPER_ID, 2.0)]),
+            vec![2, GRIPPER_ID],
+            models.clone(),
+            vec![50.0, 50.0],
+            vec![3.0, 3.0],
+            50,
+        )
+        .with_gripper_max_torque(3.5);
+        arm_cap.bring_up().unwrap();
+        let before = arm_cap.bus.frames.borrow().len();
+        assert!(arm_cap.command(&[0.0, 2.0], Some(&[0.0, -4.0]), None, false).is_err());
+        assert_eq!(
+            arm_cap.bus.frames.borrow().len(),
+            before,
+            "Arm::command must reject motor-7 tau > gripper_max_torque atomically with 0 frames sent"
+        );
+        assert!(arm_cap.command(&[0.0, 2.0], Some(&[0.0, -3.0]), None, false).is_ok());
+
+        // 2. When gripper latches on stall/contact in play_with_stop, subsequent ticks must
+        //    zero motor-7 feedforward tau so latched grasp never receives crush torque.
+        let mock_latch = MockBus::new(&[(GRIPPER_ID, 2.0)]);
+        *mock_latch.blocked.borrow_mut() = Some((GRIPPER_ID, 2.0));
+        let mut arm_latch = Arm::new(
+            mock_latch,
+            vec![GRIPPER_ID],
+            vec![model("rs-00")],
+            vec![50.0],
+            vec![3.0],
+            50,
+        )
+        .with_gripper_max_torque(3.5);
+        arm_latch.bring_up().unwrap();
+        let mut latch_wps = Vec::new();
+        for i in 0..25 {
+            let t = i as f64 * 0.02;
+            let q = (2.0 - i as f64 * 0.08).max(0.5);
+            latch_wps.push(format!(r#"{{"t":{t:.3},"q":[{q:.4}],"tau":[-2.0]}}"#));
+        }
+        let latch_json = format!(
+            r#"{{"format":"rebot-joint-trajectory","ids":[7],"control_hz":50,"waypoints":[{}]}}"#,
+            latch_wps.join(",")
+        );
+        let latch_traj = parse_inline(&latch_json).unwrap();
+        let mut latch_args = Args::default();
+        latch_args.execute = true;
+        latch_args.gripper_stall = 0.06;
+        latch_args.gripper_stall_mode = GripperStallMode::Latch;
+        latch_args.gripper_max_torque = 3.5;
+        let mut logged = Vec::new();
+        let mut notes = LogNotes::default();
+        let stop_flag = AtomicBool::new(false);
+        let code = play_with_stop(
+            &mut arm_latch,
+            &latch_traj,
+            &latch_args,
+            &mut logged,
+            &mut notes,
+            &stop_flag,
+        )
+        .unwrap();
+        assert_eq!(code, 0, "latched gripper stall should complete cleanly");
+        assert!(
+            !notes.gripper_contacts.is_empty(),
+            "expected gripper stall latch contact event"
+        );
+        let frames = arm_latch.bus.frames.borrow();
+        let last_frame = frames.last().expect("expected gripper frames");
+        assert!(
+            last_frame.torque.abs() < 0.02,
+            "latched gripper must zero motor-7 feedforward tau, got {:.3} Nm",
+            last_frame.torque
+        );
+
+        // 3. Slow --speed 0.1 playback + tight can_watchdog_ms=120 must cap Arm::period and
+        //    send keepalive frames during the 0.5 s inter-waypoint sleep without starving the watchdog.
+        struct TimedBus {
+            inner: MockBus,
+            mit_times: RefCell<Vec<Instant>>,
+        }
+        impl Transport for TimedBus {
+            fn send(&self, id: u32, data: &[u8]) -> Result<()> {
+                if (id >> 24) == COMM_OPERATION_CONTROL {
+                    self.mit_times.borrow_mut().push(Instant::now());
+                }
+                self.inner.send(id, data)
+            }
+            fn drain(&self, budget: usize) -> Result<()> {
+                self.inner.drain(budget)
+            }
+            fn read_position(&self, id: u8, timeout: Duration) -> Result<f64> {
+                self.inner.read_position(id, timeout)
+            }
+            fn read_u32_param(&self, id: u8, index: u16, timeout: Duration) -> Result<u32> {
+                self.inner.read_u32_param(id, index, timeout)
+            }
+            fn write_u32_param(&self, id: u8, index: u16, value: u32) -> Result<()> {
+                self.inner.write_u32_param(id, index, value)
+            }
+            fn read_status(&self, model: Model, id: u8, timeout: Duration) -> Result<Option<State>> {
+                self.inner.read_status(model, id, timeout)
+            }
+            fn poll_states(
+                &self,
+                ids: &[u8],
+                models: &[Model],
+                timeout: Duration,
+            ) -> Result<Vec<Option<State>>> {
+                self.inner.poll_states(ids, models, timeout)
+            }
+        }
+        let slow_json = r#"{
+            "format": "rebot-joint-trajectory", "ids": [2], "control_hz": 10,
+            "waypoints": [
+                {"t": 0.0, "q": [0.0]},
+                {"t": 0.04, "q": [0.02]},
+                {"t": 0.08, "q": [0.04]}
+            ]
+        }"#;
+        let slow_traj = parse_inline(slow_json).unwrap();
+        let mut arm_slow = Arm::new(
+            TimedBus {
+                inner: MockBus::new(&[(2, 0.0)]),
+                mit_times: RefCell::new(Vec::new()),
+            },
+            vec![2],
+            vec![model("rs-06")],
+            vec![50.0],
+            vec![3.0],
+            10, // 100 ms raw period -> must be capped to <= 40 ms by can_watchdog_ms=120
+        )
+        .with_runtime_safety(120, 0);
+        assert!(
+            arm_slow.period <= Duration::from_millis(40),
+            "with_runtime_safety(120, 0) must cap arm.period <= 40 ms, got {:?}",
+            arm_slow.period
+        );
+        arm_slow.bring_up().unwrap();
+        arm_slow.bus.mit_times.borrow_mut().clear();
+        let mut slow_args = Args::default();
+        slow_args.execute = true;
+        slow_args.speed = 0.1; // 0.04 s / 0.1 = 400 ms per waypoint wait (> 120 ms watchdog!)
+        slow_args.can_watchdog_ms = 120;
+        slow_args.watchdog_ms = 200;
+        let mut slow_logged = Vec::new();
+        let mut slow_notes = LogNotes::default();
+        let slow_code = play_with_stop(
+            &mut arm_slow,
+            &slow_traj,
+            &slow_args,
+            &mut slow_logged,
+            &mut slow_notes,
+            &stop_flag,
+        )
+        .unwrap();
+        assert_eq!(slow_code, 0, "slow playback with keepalive must complete cleanly");
+        let times = arm_slow.bus.mit_times.borrow();
+        assert!(
+            times.len() >= 10,
+            "expected keepalive MIT frames during 800 ms slow playback, got only {}",
+            times.len()
+        );
+        let max_gap = times
+            .windows(2)
+            .map(|w| w[1].saturating_duration_since(w[0]))
+            .max()
+            .unwrap_or(Duration::ZERO);
+        assert!(
+            max_gap < Duration::from_millis(110),
+            "inter-frame CAN gap during slow playback must stay below 120 ms watchdog, got {:?}",
+            max_gap
         );
     }
 }

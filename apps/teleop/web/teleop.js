@@ -728,11 +728,15 @@
     let running = true;
     let sessionId = "";
     let claimed = null;
+    let inFlightRelease = null;
 
     async function stop({ emergency = false, notifyServer = true } = {}) {
       if (!running) {
         if (emergency && notifyServer) {
           return await peer.releaseControl({ sessionId, emergency: true });
+        }
+        if (notifyServer && inFlightRelease) {
+          return await inFlightRelease;
         }
         return { ok: true };
       }
@@ -741,6 +745,9 @@
       const releasePromise = notifyServer
         ? peer.releaseControl({ sessionId, emergency })
         : Promise.resolve({ ok: true });
+      if (notifyServer) {
+        inFlightRelease = releasePromise;
+      }
       await bus.close();
       const releaseResult = await releasePromise;
       onStop(releaseResult);

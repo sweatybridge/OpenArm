@@ -2322,7 +2322,80 @@ const { startLeaderControl, WebSerialFeetechBus } = require('./apps/teleop/web/t
         self.assertIn("if (doc.edge_ok === false || (doc.edge_errors && Object.keys(doc.edge_errors).length > 0))", js_src)
         idx_src = (repo_root / "apps" / "teleop" / "web" / "index.html").read_text(encoding="utf-8")
         self.assertIn("onStop: (releaseResult) => {", idx_src)
-        self.assertIn("if (releaseResult && releaseResult.ok === false)", idx_src)
+        self.assertIn("const stopFailed = Boolean(releaseResult && releaseResult.ok === false);", idx_src)
+
+    def test_r6_p1_concurrent_stop_awaits_in_flight_release_and_onstop_surfaces_failure(self):
+        import subprocess
+
+        repo_root = Path(__file__).resolve().parents[3]
+        node_script = r"""
+const { startLeaderControl, WebSerialFeetechBus } = require('./apps/teleop/web/teleop.js');
+(async () => {
+  let discCb = null;
+  let resolveRelease = null;
+  WebSerialFeetechBus.requestAndOpen = async () => ({
+    setDisconnectListener(fn) { discCb = fn; },
+    readRadians: async () => [0, 0, 0, 0, 0, 0],
+    close: async () => {},
+  });
+  const peer = {
+    peerId: 'p-r6',
+    isOpen: () => true,
+    claimControl: async () => ({ sessionId: 's-r6', arm: 'so101', mode: 'joint' }),
+    releaseControl: () => new Promise((resolve) => { resolveRelease = resolve; }),
+    sendPose: () => true,
+  };
+  let onStopArg = null;
+  const ctrl = await startLeaderControl({
+    peer,
+    arm: 'so101',
+    onError: () => {},
+    onStop: (res) => { onStopArg = res; },
+  });
+  // Trigger automatic USB-disconnect stop (releaseControl stays pending).
+  discCb();
+  await new Promise((r) => setTimeout(r, 10));
+  // Concurrent Disconnect Leader click calls stop({ emergency: false, notifyServer: true }).
+  let concurrentSettled = false;
+  const concurrentP = ctrl.stop({ emergency: false, notifyServer: true }).then((res) => {
+    concurrentSettled = true;
+    return res;
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  if (concurrentSettled) {
+    throw new Error('concurrent stop() returned synthetic ok:true before in-flight releaseControl resolved');
+  }
+  resolveRelease({ ok: false, status: 502, error: 'edge stop failed' });
+  const concurrentRes = await concurrentP;
+  if (!concurrentRes || concurrentRes.ok !== false || concurrentRes.status !== 502) {
+    throw new Error('concurrent stop() masked failure: ' + JSON.stringify(concurrentRes));
+  }
+  if (!onStopArg || onStopArg.ok !== false) {
+    throw new Error('onStop did not receive failed releaseResult: ' + JSON.stringify(onStopArg));
+  }
+  console.log('OK');
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+        proc = subprocess.run(
+            ["node", "-e", node_script],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("OK", proc.stdout)
+
+        idx_src = (repo_root / "apps" / "teleop" / "web" / "index.html").read_text(encoding="utf-8")
+        on_stop_idx = idx_src.index("onStop: (releaseResult) => {")
+        on_stop_body = idx_src[on_stop_idx : on_stop_idx + 450]
+        estop_pos = on_stop_body.index("showEstopFailed(")
+        gen_guard_pos = on_stop_body.index("if (myCtrlGen !== controlGen) return;")
+        self.assertLess(
+            estop_pos,
+            gen_guard_pos,
+            "onStop must call showEstopFailed before the myCtrlGen !== controlGen early return",
+        )
 
 
 if __name__ == "__main__":

@@ -863,6 +863,71 @@ class TestKinematicsAndSubstrateSafety(unittest.TestCase):
         self.assertIn("CASE WHEN COALESCE(($play.ok)::boolean, false) THEN ($play.body)::jsonb ELSE NULL END", sql)
         self.assertIn("COALESCE((p_response->>'lock_held')::boolean, false)", sql)
 
+    # Round 6 P1-1: E-Stop on planner 5xx/<200 runs BEFORE media/DB teardown, normalizes non-dict JSON,
+    #               and keeps 'playing' lock held fail-closed if teardown raises BaseException.
+    def test_r6_p1_estop_precedes_media_teardown_and_handles_non_dict_and_interrupt(self):
+        cfg = _make_activity_cfg(dry=False, execute=True, planner="http://127.0.0.1:8000")
+        events = []
+
+        class _Store:
+            def execution_claim_play(self, _eid):
+                return True
+
+            def execution_get(self, _eid):
+                return {"exec_id": "e6", "plan_id": "p6", "arm_id": "b601", "status": "playing"}
+
+            def plan_fetch(self, _pid, _max_age):
+                return {"expired": False, "bytes": b'{"waypoints":[]}'}
+
+            def execution_fail(self, eid, reason):
+                events.append(("execution_fail", eid, reason))
+
+        # 1. Planner 502 (non-dict JSON None) -> /stop MUST be called BEFORE _stop_and_ingest
+        #    and must return lock_held=True cleanly (no AttributeError).
+        def _planner_502_non_dict(url, body, **_kw):
+            if url.endswith("/execute"):
+                events.append(("execute", url))
+                return 502, None
+            events.append(("stop", url))
+            return 502, {"ok": False, "error": "edge unreachable"}
+
+        def _fake_stop_and_ingest(*_args, **_kwargs):
+            events.append(("stop_and_ingest",))
+            return None
+
+        with (
+            mock.patch.object(act_execute, "http_json", side_effect=_planner_502_non_dict),
+            mock.patch.object(act_execute, "_plan_grasp_check_spec", return_value=None),
+            mock.patch.object(act_execute, "_start_recorder", return_value=(None, None, None)),
+            mock.patch.object(act_execute, "_stop_and_ingest", side_effect=_fake_stop_and_ingest),
+        ):
+            res = act_execute.execute(_Store(), cfg, "e6", threading.Lock())
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("lock_held"))
+        order = [e[0] for e in events]
+        self.assertEqual(order, ["execute", "stop", "stop_and_ingest"],
+                         "E-Stop /stop must run BEFORE media/DB teardown (_stop_and_ingest)")
+
+        # 2. Planner 502 (unverified /stop) + KeyboardInterrupt during _stop_and_ingest ->
+        #    store.execution_fail MUST NOT be called (playing lock stays held fail-closed).
+        events.clear()
+
+        def _interrupt_ingest(*_args, **_kwargs):
+            events.append(("stop_and_ingest_interrupt",))
+            raise KeyboardInterrupt("operator interrupt during media ingest")
+
+        with (
+            mock.patch.object(act_execute, "http_json", side_effect=_planner_502_non_dict),
+            mock.patch.object(act_execute, "_plan_grasp_check_spec", return_value=None),
+            mock.patch.object(act_execute, "_start_recorder", return_value=(None, None, None)),
+            mock.patch.object(act_execute, "_stop_and_ingest", side_effect=_interrupt_ingest),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                act_execute.execute(_Store(), cfg, "e6", threading.Lock())
+        self.assertEqual([e[0] for e in events], ["execute", "stop", "stop_and_ingest_interrupt"])
+        self.assertFalse(any(e[0] == "execution_fail" for e in events),
+                         "must not call execution_fail when 5xx E-Stop was unverified and teardown was interrupted")
+
 
 if __name__ == "__main__":
     unittest.main()

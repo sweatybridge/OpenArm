@@ -1839,6 +1839,121 @@ class TestRound4GatewayAndUISafety(unittest.TestCase):
                     })
                 self.assertEqual(ctx_kind.exception.status, 409)
 
+    def test_r6_p1_move_stop_epoch_and_non_default_b601_arm_routing(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            reg = dict(_two_arm_registry())
+            reg["b601_right"] = multi_arm.ArmSpec(
+                arm_id="b601_right",
+                kind="b601",
+                edge_url="http://127.0.0.1:18089",
+                base_pose=(0.6, 0.0, 0.0, 0.0),
+            )
+            fake_b = _sample_b601_traj()
+            fake_s = _sample_so101_traj()
+            fake_s_summary = {"arm": "so101", "duration_s": 1.0, "waypoints": 2}
+            dumped_arms: list[str] = []
+
+            def _fake_dump_pose(arm="b601"):
+                dumped_arms.append(arm)
+                return {"ids": [1, 2, 3, 4, 5, 6, 7], "q": [0.0, 0.3, 0.4, 0.0, 0.2, 0.0, 2.0]}
+
+            class _FakeFilePlanner:
+                Options = planner_server._GatewayOptions
+
+                class PlanError(Exception):
+                    pass
+
+                @staticmethod
+                def plan(_pose, _target, _opts):
+                    return dict(fake_b), {"duration_s": 1.0, "waypoints": 2}
+
+                @staticmethod
+                def plan_sequence(_pose, _targets, _opts):
+                    return dict(fake_b), {"duration_s": 1.0, "waypoints": 2, "markers": 1}
+
+            played_arms: list[str] = []
+
+            def _fake_edge_req(method, path, body=None, timeout=15.0, arm="b601"):
+                if path.startswith("/play"):
+                    played_arms.append(arm)
+                    return 200, {"ok": True, "stopped": False, "telemetry": {}}
+                if path == "/health":
+                    return 200, {"ok": True, "can_up": True}
+                return 200, {"ok": True}
+
+            with (
+                mock.patch.object(planner_server, "OUT_DIR", out_dir),
+                mock.patch.object(planner_server, "EXECUTE", True),
+                mock.patch.object(planner_server, "SHADOW", False),
+                mock.patch.object(planner_server, "pg_mirror", return_value=None),
+                mock.patch.object(planner_server, "dump_pose", side_effect=_fake_dump_pose),
+                mock.patch("planner.planning._file_planner", return_value=_FakeFilePlanner),
+                mock.patch("planner.edge.get_arm_registry", return_value=reg),
+                mock.patch("planner.groups.get_arm_registry", return_value=reg),
+                mock.patch("planner.execution.get_arm_registry", return_value=reg),
+                mock.patch("planner.execution._call_edge_request", side_effect=_fake_edge_req),
+                mock.patch.object(multi_arm, "plan_so101_request", side_effect=lambda *_a, **_kw: (dict(fake_s), dict(fake_s_summary))),
+                mock.patch.object(multi_arm, "check_inter_arm_trajectories", return_value={"safe": True, "min_clearance_m": 0.25}),
+            ):
+                # 1. move_one(dry_run=True) binds creation stop_epoch so E-Stop invalidates POST /execute.
+                mv = planner_server.move_one({
+                    "q": [0.0, 0.3, 0.4, 0.0, 0.2, 0.0],
+                    "dry_run": True,
+                })
+                self.assertTrue(mv["ok"])
+                planner_server.bump_stop_epoch()
+                with self.assertRaises(planner_server.GatewayError) as ctx_mv:
+                    planner_server.execute_one({"id": mv["id"]})
+                self.assertEqual(ctx_mv.exception.status, 409)
+                self.assertTrue((ctx_mv.exception.extra or {}).get("stopped"))
+
+                # move_one rejects non-b601 arm with 400.
+                with self.assertRaises(planner_server.GatewayError) as ctx_mv_arm:
+                    planner_server.move_one({
+                        "arm": "so101",
+                        "q": [0.0, 0.3, 0.4, 0.0, 0.2, 0.0],
+                        "dry_run": True,
+                    })
+                self.assertEqual(ctx_mv_arm.exception.status, 400)
+
+                # 2. Single-arm plan_targets for non-default B601 arm 'b601_right' dumps 'b601_right',
+                #    stamps arm_id='b601_right', rejects execute on 'b601' (409), and executes on 'b601_right'.
+                dumped_arms.clear()
+                pl = planner_server.plan_targets({
+                    "arm": "b601_right",
+                    "targets": [{"tip": [0.3, 0.0, 0.2]}],
+                    "tip_offset_m": 0.035,
+                    "gripper": "none",
+                })
+                self.assertEqual(pl["arm"], "b601_right")
+                self.assertEqual(dumped_arms, ["b601_right"])
+
+                with self.assertRaises(planner_server.GatewayError) as ctx_wrong_arm:
+                    planner_server.execute_one({"id": pl["id"], "arm": "b601"})
+                self.assertEqual(ctx_wrong_arm.exception.status, 409)
+
+                ex = planner_server.execute_one({"id": pl["id"]})
+                self.assertTrue(ex["ok"])
+                self.assertEqual(played_arms, ["b601_right"])
+
+                # 3. plan_group_request for 'b601_right' forwards arm='b601_right' (never stripping to 'b601').
+                dumped_arms.clear()
+                grp = planner_server.plan_group_request({
+                    "sync": "simultaneous",
+                    "frame": "arm",
+                    "arms": {
+                        "b601_right": {
+                            "targets": [{"tip": [0.3, 0.0, 0.2]}],
+                            "tip_offset_m": 0.035,
+                            "gripper": "none",
+                        },
+                        "so101": {"targets": [{"tip": [0.2, 0.0, 0.1]}]},
+                    },
+                })
+                self.assertTrue(grp["ok"])
+                self.assertEqual(dumped_arms, ["b601_right"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

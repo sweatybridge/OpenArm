@@ -36,6 +36,7 @@ from .state import (
     current_pg_mirror,
     facade,
     get_stop_epoch,
+    mark_plan_arm,
     mark_plan_dry_run_only,
     mark_plan_epoch,
     mark_plan_rejected,
@@ -466,10 +467,12 @@ def plan_targets(body):
             if inter_arm is not None:
                 resp["inter_arm"] = inter_arm
             return resp
+    b601_arm_id = arm_id or str(cfg("PG_ARM") or "b601")
     targets, gripper = compact_targets(body)
     pose = body.get("pose")
     if pose is None:
-        pose = getattr(facade(), "dump_pose", dump_pose)()
+        dump_fn = getattr(facade(), "dump_pose", dump_pose)
+        pose = dump_fn(arm=b601_arm_id) if b601_arm_id != "b601" else dump_fn()
     elif not isinstance(pose, dict) or "ids" not in pose:
         raise GatewayError("'pose' must be a rebot-edge dump when supplied")
 
@@ -492,7 +495,7 @@ def plan_targets(body):
         target_arg = targets[0] if (gripper == "none" and not has_action) else targets
         try:
             res = mirror.store.plan_one(
-                cfg("PG_WORKSPACE"), pose, target_arg, _options_json(options), cfg("PG_ARM"))
+                cfg("PG_WORKSPACE"), pose, target_arg, _options_json(options), b601_arm_id)
         except Exception as error:
             status_code = 503 if _is_db_outage(error) else 422
             msg = str(error) if status_code == 503 else _clean_plan_error(error, options)
@@ -504,12 +507,13 @@ def plan_targets(body):
         if body.get("partner_static_q") is not None:
             try:
                 inter_arm = _check_partner_static_clearance(
-                    body, "b601", _load_plan_payload(plan_id)
+                    body, b601_arm_id, _load_plan_payload(plan_id)
                 )
             except GatewayError:
                 mark_plan_rejected(plan_id)
                 raise
             remember_plan_partner_spec(plan_id, body["partner_static_q"])
+        mark_plan_arm(plan_id, b601_arm_id)
         mark_plan_epoch(plan_id, plan_epoch)
         if has_pose_override:
             mark_plan_dry_run_only(plan_id)
@@ -528,7 +532,8 @@ def plan_targets(body):
         logging.info("plan %s (substrate): %d waypoints, %.2f s, %.2f s to compute",
                      plan_id, summary["waypoints"], summary["duration_s"],
                      time.time() - started)
-        resp = {"ok": True, "id": plan_id, "path": "pg:evidence.plan/%s" % plan_id,
+        resp = {"ok": True, "id": plan_id, "arm": b601_arm_id,
+                "path": "pg:evidence.plan/%s" % plan_id,
                 "bytes": 0, "summary": summary, "execute": execute_flag}
         if has_pose_override:
             resp["dry_run_only"] = True
@@ -552,9 +557,12 @@ def plan_targets(body):
         extra = {"advice": advice} if advice else None
         raise GatewayError(msg, 422, extra=extra) from error
 
-    inter_arm = _check_partner_static_clearance(body, "b601", payload)
+    inter_arm = _check_partner_static_clearance(body, b601_arm_id, payload)
     plan_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
+    payload["arm_id"] = b601_arm_id
+    payload["arm_kind"] = "b601"
     payload["stop_epoch"] = plan_epoch
+    mark_plan_arm(plan_id, b601_arm_id)
     mark_plan_epoch(plan_id, plan_epoch)
     if inter_arm is not None and isinstance(body.get("partner_static_q"), dict):
         remember_plan_partner_spec(plan_id, body["partner_static_q"])
@@ -598,7 +606,7 @@ def plan_targets(body):
             "Uncalibrated multi-turn twist: if required turns are unknown, prefer single-stroke "
             "90 deg twists with twist_probe_lift_mm=12 and inspect probe_result."
         )
-    resp = {"ok": True, "id": plan_id, "path": location, "bytes": size,
+    resp = {"ok": True, "id": plan_id, "arm": b601_arm_id, "path": location, "bytes": size,
             "summary": summary, "execute": execute_flag}
     if has_pose_override:
         resp["dry_run_only"] = True
@@ -690,8 +698,20 @@ def move_one(body):
             raise GatewayError("'hold' must be finite and >= 0", 400)
     hold = max(0.0, min(30.0, hold_val))
 
+    req_arm = str(body.get("arm") or "").strip()
+    if req_arm:
+        req_spec = get_arm_spec(req_arm)
+        if req_spec.kind != "b601":
+            raise GatewayError(
+                "POST /move only supports b601 arms (got '%s', kind=%s)" % (req_arm, req_spec.kind),
+                400,
+            )
+        arm_lock_id = req_spec.arm_id
+    else:
+        arm_lock_id = str(cfg("PG_ARM") or "b601")
+
     call_dump = getattr(facade(), "dump_pose", dump_pose)
-    current = call_dump()
+    current = call_dump(arm=arm_lock_id) if arm_lock_id != "b601" else call_dump()
     if not isinstance(current.get("q"), list) or len(current["q"]) < 6:
         raise GatewayError("the edge's pose has no q", 502)
     q_from = np.asarray([float(v) for v in current["q"]], dtype=float)
@@ -717,7 +737,6 @@ def move_one(body):
     kp_default = cfg("KP")
     kd_default = cfg("KD")
     play_timeout = cfg("PLAY_TIMEOUT")
-    arm_lock_id = str(cfg("PG_ARM") or "b601")
 
     mirror = current_pg_mirror()
     if mirror is not None:
@@ -728,7 +747,7 @@ def move_one(body):
         tgt_arg = [[float(v) for v in t] for t in targets]
         try:
             res = mirror.store.move_one(
-                cfg("PG_WORKSPACE"), pose_arg, tgt_arg, opts, cfg("PG_ARM"), plan_id=requested_id or None)
+                cfg("PG_WORKSPACE"), pose_arg, tgt_arg, opts, arm_lock_id, plan_id=requested_id or None)
         except Exception as error:
             status_code = 503 if _is_db_outage(error) else 422
             msg = str(error) if status_code == 503 else _clean_plan_error(error)
@@ -736,12 +755,18 @@ def move_one(body):
         move_id = res["plan_id"]
         summary = res["summary"]
         trajectory = res["payload"]
+        if isinstance(trajectory, dict):
+            trajectory["arm_id"] = arm_lock_id
+            trajectory["arm_kind"] = "b601"
+            trajectory["stop_epoch"] = start_epoch
+        mark_plan_arm(move_id, arm_lock_id)
+        mark_plan_epoch(move_id, start_epoch)
         seconds = summary.get("leg_seconds") or [summary["seconds"]]
         hold = summary["hold"]
         applied = summary["sag_mrad"]
         location = "pg:evidence.plan/%s" % move_id
         if dry_run:
-            return {"ok": True, "id": move_id, "dry_run": True, "path": location,
+            return {"ok": True, "id": move_id, "arm": arm_lock_id, "dry_run": True, "path": location,
                     "bytes": 0, "poses": summary["poses"],
                     "seconds": [round(float(v), 3) for v in seconds], "hold": hold,
                     "waypoints": len(trajectory["waypoints"]),
@@ -751,6 +776,7 @@ def move_one(body):
             return {
                 "ok": True,
                 "id": move_id,
+                "arm": arm_lock_id,
                 "executed": False,
                 "shadow": True,
                 "stopped": False,
@@ -777,9 +803,10 @@ def move_one(body):
         logging.info("moved (substrate) through %d pose(s), %.1f s, sag %s mrad",
                      len(targets), sum(seconds), applied)
         save_telemetry(move_id, payload.get("telemetry"))
-        answer = {"ok": True, "id": move_id, "seconds": round(sum(seconds), 2),
+        post_pose = call_dump(arm=arm_lock_id) if arm_lock_id != "b601" else call_dump()
+        answer = {"ok": True, "id": move_id, "arm": arm_lock_id, "seconds": round(sum(seconds), 2),
                   "hold": hold, "poses": summary["poses"], "sag_mrad": applied,
-                  "pose": call_dump()}
+                  "pose": post_pose}
         if payload.get("telemetry") is not None:
             answer["telemetry"] = payload["telemetry"]
         return answer
@@ -837,9 +864,9 @@ def move_one(body):
             parsed_given.append(float(gv))
         seconds = [max(value, parsed_given[index]) for index, value in enumerate(wanted)]
     else:
-        if isinstance(given, bool) or not isinstance(given, (int, float)) or not math.isfinite(float(given)):
+        if isinstance(given, bool) or not isinstance(given, (int, float)) or not math.isfinite(float(gv := given)):
             raise GatewayError("'seconds' must be a finite number", 400)
-        seconds = [max(value, float(given)) for value in wanted]
+        seconds = [max(value, float(gv)) for value in wanted]
     seconds = [max(sweep.MIN_SECONDS, min(sweep.MAX_SECONDS, value)) for value in seconds]
     limits = [[float(lo), float(hi)] for lo, hi in b601_ik.LIMITS] + [[-0.1, 5.0]]
     points = [np.append(pose, gripper) for pose in chain]
@@ -855,6 +882,11 @@ def move_one(body):
     except ValueError as error:
         raise GatewayError(str(error), 422) from error
 
+    trajectory["arm_id"] = arm_lock_id
+    trajectory["arm_kind"] = "b601"
+    trajectory["stop_epoch"] = start_epoch
+    mark_plan_arm(move_id, arm_lock_id)
+    mark_plan_epoch(move_id, start_epoch)
     raw = json.dumps(trajectory, separators=(",", ":"))
     out_dir = cfg("OUT_DIR")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -862,7 +894,7 @@ def move_one(body):
     path.write_text(raw, encoding="utf-8")
     location, size = str(path), path.stat().st_size
     if dry_run:
-        return {"ok": True, "id": move_id, "dry_run": True, "path": location,
+        return {"ok": True, "id": move_id, "arm": arm_lock_id, "dry_run": True, "path": location,
                 "bytes": size, "poses": len(targets),
                 "seconds": [round(float(value), 3) for value in seconds], "hold": hold,
                 "waypoints": len(trajectory["waypoints"]),
@@ -872,6 +904,7 @@ def move_one(body):
         return {
             "ok": True,
             "id": move_id,
+            "arm": arm_lock_id,
             "executed": False,
             "shadow": True,
             "stopped": False,
@@ -904,8 +937,9 @@ def move_one(body):
                  "sag compensation %s mrad", len(targets), sum(seconds), hold, applied)
     telemetry = payload.get("telemetry")
     save_telemetry(move_id, telemetry)
-    answer = {"ok": True, "id": move_id, "seconds": round(sum(seconds), 2), "hold": hold,
-              "poses": len(targets), "sag_mrad": applied, "pose": call_dump()}
+    post_pose = call_dump(arm=arm_lock_id) if arm_lock_id != "b601" else call_dump()
+    answer = {"ok": True, "id": move_id, "arm": arm_lock_id, "seconds": round(sum(seconds), 2), "hold": hold,
+              "poses": len(targets), "sag_mrad": applied, "pose": post_pose}
     if telemetry is not None:
         answer["telemetry"] = telemetry
         gs = summarize_grasp_telemetry(telemetry)
