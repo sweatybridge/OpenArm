@@ -283,7 +283,7 @@
     "  vec3 col = baseCol * (amb * 0.95 + diff1 * 0.78 + diff2 * 0.30)",
     "           + vec3(1.0, 0.99, 0.96) * spec1",
     "           + vec3(0.55, 0.72, 0.95) * rim;",
-    "  gl_FragColor = vec4(col, uColor.a);",
+    "  gl_FragColor = vec4(col * uColor.a, uColor.a);",
     "}",
   ].join("\n");
 
@@ -604,14 +604,22 @@
     function fetchVbo(url) {
       if (vboCache.has(url)) return vboCache.get(url);
       const p = (async () => {
-        const r = await fetchAuth(url);
-        if (!r.ok) return null;
-        const buf = await r.arrayBuffer();
-        const parsed = parseBinaryStl(buf);
-        const vbo = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-        gl.bufferData(gl.ARRAY_BUFFER, parsed.interleaved, gl.STATIC_DRAW);
-        return { buffer: vbo, vertexCount: parsed.vertexCount, triCount: parsed.triCount };
+        try {
+          const r = await fetchAuth(url);
+          if (!r.ok) {
+            vboCache.delete(url);
+            return null;
+          }
+          const buf = await r.arrayBuffer();
+          const parsed = parseBinaryStl(buf);
+          const vbo = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+          gl.bufferData(gl.ARRAY_BUFFER, parsed.interleaved, gl.STATIC_DRAW);
+          return { buffer: vbo, vertexCount: parsed.vertexCount, triCount: parsed.triCount };
+        } catch (err) {
+          vboCache.delete(url);
+          throw err;
+        }
       })();
       vboCache.set(url, p);
       return p;
@@ -648,19 +656,25 @@
           emitProgress(k);
 
           // Deduplicate unique STL URLs so repeated meshes (e.g. 5x STS3215 servos)
-          // are fetched and uploaded to WebGL only once.
+          // are fetched and uploaded to WebGL only once, reporting incremental progress.
+          const urlCounts = new Map();
           const uniqueUrls = [];
-          const seenUrls = new Set();
           for (const vis of visuals) {
-            if (!seenUrls.has(vis.url)) {
-              seenUrls.add(vis.url);
-              uniqueUrls.push(vis.url);
-            }
+            const prev = urlCounts.get(vis.url) || 0;
+            if (!prev) uniqueUrls.push(vis.url);
+            urlCounts.set(vis.url, prev + 1);
           }
           const BATCH = 4;
           for (let i = 0; i < uniqueUrls.length; i += BATCH) {
-            await Promise.all(uniqueUrls.slice(i, i + BATCH).map((u) => fetchVbo(u)));
+            await Promise.all(uniqueUrls.slice(i, i + BATCH).map(async (u) => {
+              const gpu = await fetchVbo(u);
+              if (gpu) {
+                m.loadedCount = Math.min(m.totalCount, m.loadedCount + (urlCounts.get(u) || 1));
+                emitProgress(k);
+              }
+            }));
           }
+          let builtCount = 0;
           for (const vis of visuals) {
             const gpu = await fetchVbo(vis.url);
             if (!gpu) continue;
@@ -680,15 +694,17 @@
               shininess: mat.shininess,
               localMat: localMat,
             });
-            m.loadedCount += 1;
+            builtCount += 1;
             m.totalTriangles += gpu.triCount;
           }
+          m.loadedCount = builtCount;
           m.state = m.parts.length > 0 ? "ready" : "unavailable";
           emitProgress(k);
           return statusObj(k);
         } catch (err) {
           m.state = "error";
           m.errorMsg = String((err && err.message) || err);
+          m.loadPromise = null;
           emitProgress(k);
           return statusObj(k);
         }

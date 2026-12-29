@@ -225,13 +225,18 @@
         }
       }
       this._disconnectHandler = null;
-      try {
-        if (this._reader) {
+      this._onDisconnect = null;
+      if (this._reader) {
+        try {
           await this._reader.cancel();
-          this._reader.releaseLock();
+        } catch {
+          // ignore close race
         }
-      } catch {
-        // ignore close race
+        try {
+          this._reader.releaseLock();
+        } catch {
+          // ignore release race
+        }
       }
       try {
         if (this._writer) {
@@ -248,6 +253,7 @@
       this._reader = null;
       this._writer = null;
       this._pendingRead = null;
+      this._rxBuf = new Uint8Array(0);
     }
 
     async _write(bytes) {
@@ -260,7 +266,7 @@
       // Reuse a single in-flight reader.read() across timeouts so timed-out
       // reads never orphan promises and silently swallow subsequent servo bytes.
       if (!this._pendingRead) {
-        this._pendingRead = this._reader.read().then(
+        const readPromise = this._reader.read().then(
           (res) => {
             this._pendingRead = null;
             return res;
@@ -270,6 +276,9 @@
             throw err;
           }
         );
+        // Prevent unhandled rejection if timeout wins the race and port unplugs later.
+        readPromise.catch(() => {});
+        this._pendingRead = readPromise;
       }
       let timerId;
       const timerPromise = new Promise((resolve) => {
@@ -456,12 +465,13 @@
       ? globalThis.RebotWebCodecsPlayer
       : (typeof window !== "undefined" ? window.RebotWebCodecsPlayer : null);
     let videoPlayer = null;
+    let videoChannel = null;
     if (videoCanvas && wcApi && wcApi.isSupported()) {
       videoPlayer = new wcApi.WebCodecsCanvasPlayer(videoCanvas, {
         onFrame: onVideoFrame,
         onError: onVideoError,
       });
-      const videoChannel = pc.createDataChannel("video", {
+      videoChannel = pc.createDataChannel("video", {
         ordered: false,
         maxRetransmits: 0,
       });
@@ -474,6 +484,9 @@
     }
 
     const closeVideo = () => {
+      if (videoChannel) {
+        videoChannel.onmessage = null;
+      }
       if (videoPlayer) {
         const vp = videoPlayer;
         videoPlayer = null;
@@ -489,11 +502,15 @@
     const fireClose = () => {
       if (closed) return;
       closed = true;
+      channel.onmessage = null;
+      channel.onclose = null;
+      pc.onconnectionstatechange = null;
       closeVideo();
       onClose();
     };
 
     channel.onmessage = (ev) => {
+      if (closed) return;
       try {
         const msg = JSON.parse(ev.data);
         if (msg && msg.type === "control_status") {
@@ -506,11 +523,6 @@
       }
     };
     channel.onclose = fireClose;
-    pc.onconnectionstatechange = () => {
-      if (["failed", "closed", "disconnected"].includes(pc.connectionState)) {
-        fireClose();
-      }
-    };
 
     try {
       const offer = await pc.createOffer();
@@ -518,13 +530,16 @@
 
       if (pc.iceGatheringState !== "complete") {
         await new Promise((resolve) => {
-          const timer = setTimeout(resolve, 3000);
-          pc.onicegatheringstatechange = () => {
-            if (pc.iceGatheringState === "complete") {
-              clearTimeout(timer);
-              resolve();
-            }
+          const ac = new AbortController();
+          const done = () => {
+            clearTimeout(timer);
+            ac.abort();
+            resolve();
           };
+          const timer = setTimeout(done, 3000);
+          pc.addEventListener("icegatheringstatechange", () => {
+            if (pc.iceGatheringState === "complete") done();
+          }, { signal: ac.signal });
         });
       }
 
@@ -547,24 +562,22 @@
       await pc.setRemoteDescription({ sdp: answer.sdp, type: answer.type });
       if (channel.readyState !== "open") {
         await new Promise((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error("DataChannel open timeout")), 10000);
-          channel.onopen = () => {
+          const ac = new AbortController();
+          const settle = (fn, arg) => {
             clearTimeout(timer);
-            resolve();
+            ac.abort();
+            fn(arg);
           };
-          channel.onerror = () => {
-            clearTimeout(timer);
-            reject(new Error("DataChannel error"));
-          };
-          pc.onconnectionstatechange = () => {
+          const timer = setTimeout(() => settle(reject, new Error("DataChannel open timeout")), 10000);
+          channel.addEventListener("open", () => settle(resolve), { signal: ac.signal });
+          channel.addEventListener("error", () => settle(reject, new Error("DataChannel error")), { signal: ac.signal });
+          pc.addEventListener("connectionstatechange", () => {
             if (pc.connectionState === "failed" || pc.connectionState === "closed") {
-              clearTimeout(timer);
-              reject(new Error(`WebRTC connection ${pc.connectionState}`));
+              settle(reject, new Error(`WebRTC connection ${pc.connectionState}`));
             }
-          };
+          }, { signal: ac.signal });
         });
       }
-      // Restore steady-state disconnect listener after open succeeds.
       pc.onconnectionstatechange = () => {
         if (["failed", "closed", "disconnected"].includes(pc.connectionState)) {
           fireClose();
@@ -678,12 +691,18 @@
         },
         stop() {
           closed = true;
+          channel.onmessage = null;
+          channel.onclose = null;
+          pc.onconnectionstatechange = null;
           closeVideo();
           pc.close();
         },
       };
     } catch (err) {
       closed = true;
+      channel.onmessage = null;
+      channel.onclose = null;
+      pc.onconnectionstatechange = null;
       closeVideo();
       try {
         pc.close();

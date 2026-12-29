@@ -397,6 +397,8 @@ function makeToolPair(id, name, resultObj, argsObj = {}) {
   assert.equal(ctx.evaluateExecutionPolicy("move_arm", { execute: true }, "dry").action, "dry_block");
   assert.equal(ctx.evaluateExecutionPolicy("run_library_item", { kind: "task", execute: true }, "confirm").action, "confirm");
   assert.equal(ctx.evaluateExecutionPolicy("run_library_item", { kind: "skill", execute: true }, "dry").action, "dry_block");
+  assert.equal(ctx.evaluateExecutionPolicy("move_arm", { execute: true }, undefined).action, "confirm");
+  assert.equal(ctx.evaluateExecutionPolicy("move_arm", { execute: true }, "bogus").action, "confirm");
 }
 
 // 10. Retry last turn, toolDetail sanitization, multi-session index & export, slash/@ commands.

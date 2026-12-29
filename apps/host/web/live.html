@@ -361,14 +361,13 @@
     </span>
     <span class="pop-wrap">
       <button class="chip" id="armMenuBtn" type="button" popovertarget="armMenu"
-              title="Gripper orientation, jaw width, reach band, and tap mode">Arm: horiz · 20 mm ▾</button>
+              title="Gripper orientation, jaw width, and reach band">Arm: horiz · 20 mm ▾</button>
       <div class="pop-menu" id="armMenu" popover="auto">
-        <div class="pop-label">Arm &amp; Tap</div>
+        <div class="pop-label">Arm</div>
         <button class="chip" id="gripperMode" type="button">Gripper: horizontal</button>
         <button class="chip on" id="gripWidth" type="button"
                 title="Toggle jaw close width: snug (20 mm) for plush/small objects vs wide (49 mm)">Grip: 20 mm</button>
         <button class="chip" id="reach" type="button">Reach: off</button>
-        <button class="chip" id="tapMode" type="button">Tap: plan</button>
       </div>
     </span>
   </span>
@@ -588,7 +587,6 @@ const cam2ModeButton = $("#cam2Mode");
 const reachButton = $("#reach");
 const gripperModeButton = $("#gripperMode");
 const gripWidthButton = $("#gripWidth");
-const tapModeButton = $("#tapMode");
 const viaModeButton = $("#viaMode");
 const clearButton = $("#clear");
 const reachCanvas = $("#reachCanvas");
@@ -647,7 +645,6 @@ const state = {
   cam2Mode: "handheld",     // "fixed" | "handheld"
   cam1ModeInit: false,
   cam2ModeInit: false,
-  tapMode: "plan",          // "plan": one tap plans one point; "markers": taps queue up
   topDown: false,           // false: horizontal + front entry; true: top-down (x+) + vertical descend
   snugGrip: true,           // true: close_width_mm=20 (plush/small); false: wide default (grasp_q=2.0)
   savedHeight: { horizontal: null, vertical: null },
@@ -959,18 +956,7 @@ const reachOverlay2 = window.ReachOverlay.create({
 });
 
 TapPlanner.setMode(state.cam1Mode);
-
-const planner = TapPlanner.create({
-  video: video,
-  stage: stage,
-  token: () => state.token,
-  source: "live",
-  height: () => heightControl.height,
-  planOptions: () => gripperPlanOptions(),
-  turn: () => streamTurnFor("cam1"),
-  onStatus: status,
-});
-planner.disable();
+TapPlanner.rig(() => state.token);
 
 let lastRenderedMarkers = [];
 let lastMarkersDisabled = false;
@@ -1038,7 +1024,7 @@ function renderMarkersOnCam2(entries, disabled, calibrating) {
   markersContainer2.replaceChildren(frag);
 }
 
-// A tap adds a marker (or plans one point), a drag sets the arm's height above
+// A tap adds a marker (or via), a drag sets the arm's height above
 // the tapped place. The badge and both reach bands follow it.
 const heightControl = window.HeightControl.create({
   stage: stage,
@@ -1050,19 +1036,8 @@ const heightControl = window.HeightControl.create({
       status("not planning: " + wrongFrame, "bad");
       return;
     }
-    if (state.tapMode === "markers") {
-      if (markersOverlay.viaMode) markersOverlay.addViaAt(x, y);
-      else markersOverlay.addAt(x, y);
-      return;
-    }
-    const tapped = RebotVideo.videoPoint(video, x, y);
-    if (!tapped) return;
-    if (state.cam1Mode === "fixed") {
-      planner.mark(tapped);
-      planner.plan(tapped);
-    } else {
-      planFromTap("cam1", tapped);
-    }
+    if (markersOverlay.viaMode) markersOverlay.addViaAt(x, y);
+    else markersOverlay.addAt(x, y);
   },
   onChange: (height) => {
     reachOverlay.setHeight(height);
@@ -1078,17 +1053,13 @@ const heightControl2 = window.HeightControl.create({
   onTap: async (x, y) => {
     const tapped = RebotVideo.videoPoint(video2, x, y);
     if (!tapped) return;
-    if (state.tapMode === "markers") {
-      try {
-        const res = await locateInCamera("cam2", tapped, heightControl.height);
-        if (markersOverlay.viaMode) markersOverlay.addViaTip(res.tip);
-        else markersOverlay.addTip(res.tip, { camera: "cam2", arm: state.activeArm });
-      } catch (err) {
-        status("Cam 2 marker not added: " + err.message, "bad");
-      }
-      return;
+    try {
+      const res = await locateInCamera("cam2", tapped, heightControl.height);
+      if (markersOverlay.viaMode) markersOverlay.addViaTip(res.tip);
+      else markersOverlay.addTip(res.tip, { camera: "cam2", arm: state.activeArm });
+    } catch (err) {
+      status("Cam 2 marker not added: " + err.message, "bad");
     }
-    await planFromTap("cam2", tapped);
   },
   onChange: (height) => {
     heightControl.setHeight(height);
@@ -1225,29 +1196,6 @@ async function locateInCamera(camKey, tap, height) {
   return { tip: tip.tip, pixel: tip.pixel, tap: tip.tap, camera: ctx.key };
 }
 
-async function planFromTap(camKey, tapped) {
-  try {
-    status("locating tap in " + camKey + "…", "");
-    const loc = await locateInCamera(camKey, tapped, heightControl.height);
-    const resp = await api("/sequence", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        targets: [{ tip: loc.tip, action: "hover" }],
-        options: gripperPlanOptions(),
-      }),
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok || !data.ok) {
-      throw new Error(data.error || ("plan failed: " + resp.status));
-    }
-    const pt = loc.tip.map((v) => Number(v).toFixed(3)).join(", ");
-    status(camKey + " plan ok: tip [" + pt + "] m (switch to Tap: markers to queue & move)", "good");
-  } catch (err) {
-    status(camKey + " plan failed: " + err.message, "bad");
-  }
-}
-
 /* --------------------------------------------------------------- actions */
 
 function renderArmSummary() {
@@ -1256,28 +1204,26 @@ function renderArmSummary() {
     state.topDown ? "top-down" : "horiz",
     state.snugGrip ? "20 mm" : "49 mm",
   ];
-  if (state.tapMode === "markers") bits.push("markers");
   if (reachOverlay && reachOverlay.visible) bits.push("reach");
   armMenuBtn.textContent = "Arm: " + bits.join(" · ") + " ▾";
-  armMenuBtn.classList.toggle("on", state.topDown || state.tapMode === "markers" || Boolean(reachOverlay && reachOverlay.visible));
+  armMenuBtn.classList.toggle("on", state.topDown || Boolean(reachOverlay && reachOverlay.visible));
 }
 
 function renderAction() {
-  const markers = state.tapMode === "markers";
   const hasMarkers = markersOverlay.count > 0;
   const activeArms = markersOverlay.activeArms || [];
   const isGroup = activeArms.length >= 2;
   const cantRun = state.busy || markersOverlay.busy || !hasMarkers;
   const anyPlaying = state.busy || Object.values(state.arms || {}).some((a) => a && a.playing);
-  moveButton.hidden = !markers;
+  moveButton.hidden = false;
   if (syncModeButton) {
-    syncModeButton.hidden = !(markers && isGroup);
+    syncModeButton.hidden = !isGroup;
     syncModeButton.textContent = "Sync: " + (state.syncMode === "rendezvous" ? "Rendezvous" : "Simultaneous");
     syncModeButton.disabled = state.busy;
   }
-  undoButton.hidden = !(markers && !isGroup);
-  viaModeButton.hidden = !markers;
-  clearButton.hidden = !markers;
+  undoButton.hidden = isGroup;
+  viaModeButton.hidden = false;
+  clearButton.hidden = false;
   if (stopAllButton) {
     stopAllButton.hidden = false;
     stopAllButton.disabled = false;
@@ -1296,26 +1242,9 @@ function renderAction() {
     ? (state.busyText || "Planning...") : "Undo";
   undoButton.disabled = cantRun;
   clearButton.disabled = state.busy || !hasMarkers;
-  tapModeButton.disabled = state.busy;
   viaModeButton.disabled = state.busy;
   renderClearanceBadge();
   renderArmSummary();
-}
-
-function applyTapMode() {
-  const markers = state.tapMode === "markers";
-  tapModeButton.textContent = "Tap: " + (markers ? "markers" : "plan");
-  tapModeButton.classList.toggle("on", markers);
-  markersOverlay.setEnabled(markers);
-  // Each mode's targets must not survive the switch: a stale "Move the arm"
-  // panel, or markers for points the operator has moved past, is worse than
-  // starting clean. Via mode is a markers-mode tap modifier; it resets too.
-  if (markers) planner.clear();
-  else markersOverlay.clear();
-  markersOverlay.setViaMode(false);
-  viaModeButton.textContent = "Via: off";
-  viaModeButton.classList.remove("on");
-  renderAction();
 }
 
 // `execute: false` plans and reports without moving anything: that is how the
@@ -1587,7 +1516,7 @@ async function runSequence(execute, options) {
     state.busy = false;
     state.busyAction = "";
     state.busyText = "";
-    markersOverlay.setEnabled(state.tapMode === "markers");
+    markersOverlay.setEnabled(true);
     heightControl.setEnabled(true);
     renderAction();
   }
@@ -1749,7 +1678,7 @@ async function runSequenceGroup(execute, options) {
     state.busy = false;
     state.busyAction = "";
     state.busyText = "";
-    markersOverlay.setEnabled(state.tapMode === "markers");
+    markersOverlay.setEnabled(true);
     heightControl.setEnabled(true);
     renderAction();
   }
@@ -1830,7 +1759,7 @@ async function executeApprovedPlan(planId, options) {
     state.busy = false;
     state.busyAction = "";
     state.busyText = "";
-    markersOverlay.setEnabled(state.tapMode === "markers");
+    markersOverlay.setEnabled(true);
     heightControl.setEnabled(true);
     renderAction();
   }
@@ -1914,7 +1843,7 @@ async function executeApprovedGroup(groupId, options) {
     state.busy = false;
     state.busyAction = "";
     state.busyText = "";
-    markersOverlay.setEnabled(state.tapMode === "markers");
+    markersOverlay.setEnabled(true);
     heightControl.setEnabled(true);
     renderAction();
   }
@@ -2208,6 +2137,7 @@ let RUNTIME_PROTOCOL_LINES = null;
           TOOL_ALLOWED_ARGS[name] = Object.keys(props);
         }
       }
+      _agentToolsChars = -1;
     }
   } catch (_err) {}
 })();
@@ -2640,7 +2570,7 @@ function switchChatSession(targetId) {
 
 function exportCurrentSession() {
   if (!window.RebotChatContext) return;
-  const overhead = systemPrompt().length + JSON.stringify(AGENT_TOOLS).length;
+  const overhead = systemPrompt().length + agentToolsChars();
   const usage = window.RebotChatContext.computeContextUsage(CHAT.history, {
     overheadChars: overhead,
     contextTokens: CHAT.contextTokens,
@@ -2909,7 +2839,7 @@ function formatTokenCount(n) {
 
 function renderContextMeter(streamingChars) {
   if (!chatCtxBar || !chatCtxLabel || !chatCtxFill || !window.RebotChatContext) return;
-  const overhead = systemPrompt().length + JSON.stringify(AGENT_TOOLS).length;
+  const overhead = systemPrompt().length + agentToolsChars();
   const usage = window.RebotChatContext.computeContextUsage(CHAT.history, {
     overheadChars: overhead,
     contextTokens: CHAT.contextTokens,
@@ -3004,7 +2934,7 @@ function prepareContext() {
   const ctxLimit = CHAT.contextTokens > 0 ? CHAT.contextTokens : CHAT.fallbackContextTokens;
   const reserve = CHAT.maxTokens > 0 ? CHAT.maxTokens : 2048;
   const promptBudget = Math.max(1024, ctxLimit - reserve - 256);
-  const overhead = systemPrompt().length + JSON.stringify(AGENT_TOOLS).length;
+  const overhead = systemPrompt().length + agentToolsChars();
   const current = window.RebotChatContext
     ? window.RebotChatContext.computeContextUsage(CHAT.history, {
       overheadChars: overhead,
@@ -4218,7 +4148,6 @@ async function toolAddMarker(args) {
 
   const hasTri = Number.isFinite(Number(args.u2)) && Number.isFinite(Number(args.v2));
   const camKey = hasTri ? "dual" : normalizeCameraName(args && args.camera);
-  ensureMarkersMode();
 
   let config;
   let tip;
@@ -4313,7 +4242,6 @@ async function toolAddVia(args) {
   }
   const armId = args.arm ? normalizeArmId(args.arm) : "";
   const height = heightFrom(args);
-  ensureMarkersMode();
   const located = window.BrowserLocate.tipTarget(ctx.calibration, ctx.T,
     u, v, ctx.config.plane_z, height, ctx.width, ctx.height, ctx.turn);
   const placed = markersOverlay.addViaTip(located.tip, camKey === "cam1" ? [u, v] : null, armId || undefined);
@@ -4705,13 +4633,6 @@ async function runToolDispatch(name, args) {
     default:
       return { ok: false, error: "no such tool: " + name };
   }
-}
-
-function ensureMarkersMode() {
-  if (state.tapMode === "markers") return;
-  state.tapMode = "markers";
-  applyTapMode();
-  status("agent: switched the page to markers", "warn");
 }
 
 function summariseCall(name, args) {
@@ -6023,7 +5944,8 @@ async function runManualMoveWithPolicy(options) {
   const isGroup = !reverse && activeArms.length >= 2;
   const singleArm = activeArms.length === 1 ? activeArms[0] : undefined;
   const label = isGroup ? "move_group" : (reverse ? "undo" : "move_arm");
-  const mode = CHAT.execMode;
+  const rawMode = CHAT.execMode;
+  const mode = (rawMode === "dry" || rawMode === "confirm" || rawMode === "auto") ? rawMode : "confirm";
   if (mode === "dry") {
     if (isGroup) {
       await runSequenceGroup(false, { sync: state.syncMode });
@@ -6171,17 +6093,6 @@ gripWidthButton.addEventListener("click", () => {
     ? "grip width: snug 20 mm (plush / small objects)"
     : "grip width: wide 49 mm (default grasp_q=2.0)", "warn");
 });
-tapModeButton.addEventListener("click", () => {
-  if (state.busy) {
-    status("wait for the sequence to finish", "warn");
-    return;
-  }
-  state.tapMode = state.tapMode === "markers" ? "plan" : "markers";
-  applyTapMode();
-  status(state.tapMode === "markers"
-    ? "taps add numbered markers; Move arm runs them in order"
-    : "taps plan one point; Move the arm from the plan panel", "warn");
-});
 viaModeButton.addEventListener("click", () => {
   if (state.busy) {
     status("wait for the sequence to finish", "warn");
@@ -6239,7 +6150,7 @@ const fusedView = window.FusedView ? window.FusedView.create({
   getArms: () => state.arms,
   getArmPoses: () => state.armPoses,
   getInterArmReport: () => state.interArmReport,
-  onPick: async (picked) => {
+  onPick: (picked) => {
     if (!picked || !Array.isArray(picked.tip)) return;
     let tip = picked.tip.slice(0, 3);
     let objNote = "";
@@ -6251,33 +6162,9 @@ const fusedView = window.FusedView ? window.FusedView.create({
       tip = [picked.x, picked.y, planeZ + autoH];
       objNote = " · auto-h " + Math.round(autoH * 1000) + " mm (obj H=" + Math.round(picked.objectHeightM * 1000) + " mm)";
     }
-    if (state.tapMode === "markers") {
-      if (markersOverlay.viaMode) markersOverlay.addViaTip(tip);
-      else markersOverlay.addTip(tip, { camera: "fused", arm: state.activeArm });
-      if (objNote) status("pinned marker (" + state.activeArm + ") from 3D object" + objNote, "good");
-      return;
-    }
-    try {
-      const reqBody = {
-        targets: [{ tip: tip, action: "hover" }],
-        options: gripperPlanOptions(),
-      };
-      if (state.activeArm && state.activeArm !== "b601") {
-        reqBody.arm = state.activeArm;
-        reqBody.frame = "world";
-      }
-      const resp = await api("/sequence", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(reqBody),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok || !data.ok) throw new Error(data.error || ("plan failed: " + resp.status));
-      const pt = tip.map((v) => Number(v).toFixed(3)).join(", ");
-      status("fused plan ok: tip [" + pt + "] m" + objNote + " (switch to Tap: markers to queue & move)", "good");
-    } catch (err) {
-      status("fused plan failed: " + err.message, "bad");
-    }
+    if (markersOverlay.viaMode) markersOverlay.addViaTip(tip);
+    else markersOverlay.addTip(tip, { camera: "fused", arm: state.activeArm });
+    if (objNote) status("pinned marker (" + state.activeArm + ") from 3D object" + objNote, "good");
   },
 }) : null;
 
@@ -6436,11 +6323,15 @@ async function heightmapPollLoop() {
           if (Array.isArray(state.armPoseQ) && state.armPoseQ.length >= 6) {
             payload.q = state.armPoseQ.slice(0, 6);
           }
-          const resp = await api("/heightmap", {
+          const hmOpts = {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
-          });
+          };
+          if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+            hmOpts.signal = AbortSignal.timeout(4000);
+          }
+          const resp = await api("/heightmap", hmOpts);
           if (resp.ok) {
             const data = await resp.json();
             if (data && data.ok) fusedView.setHeightfield(data);
@@ -6513,13 +6404,11 @@ function setLibRunStatus(text, kind, showStop) {
 }
 
 function previewTargetsOnStage(targets, options) {
-  ensureMarkersMode();
   markersOverlay.clear();
   if (options && options.tool_axis) {
     const wantTopDown = options.tool_axis === "x+";
     if (Boolean(state.topDown) !== wantTopDown) {
-      state.topDown = wantTopDown;
-      if (typeof renderArmMenu === "function") renderArmMenu();
+      setTopDownMode(wantTopDown, true);
     }
   }
   for (const tgt of targets || []) {
@@ -6615,22 +6504,26 @@ async function runSavedTask(task, execute) {
       const reader = resp.body.getReader();
       const dec = new TextDecoder();
       let finalPayload = null;
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        for (const ev of parser.feed(dec.decode(value, { stream: true }))) {
-          if (ev.event === "step_start" && ev.data) {
-            setLibRunStatus("▶ Step " + ev.data.index + "/" + ev.data.total + ": " + ev.data.label, "", true);
-          } else if (ev.event === "step_done" && ev.data) {
-            setLibRunStatus(
-              (ev.data.ok ? "✓ " : "✗ ") + "Step " + ev.data.index + "/" + ev.data.total + ": " + ev.data.label,
-              ev.data.ok ? "good" : "bad",
-              true
-            );
-          } else if (ev.event === "done" && ev.data) {
-            finalPayload = ev.data;
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          for (const ev of parser.feed(dec.decode(value, { stream: true }))) {
+            if (ev.event === "step_start" && ev.data) {
+              setLibRunStatus("▶ Step " + ev.data.index + "/" + ev.data.total + ": " + ev.data.label, "", true);
+            } else if (ev.event === "step_done" && ev.data) {
+              setLibRunStatus(
+                (ev.data.ok ? "✓ " : "✗ ") + "Step " + ev.data.index + "/" + ev.data.total + ": " + ev.data.label,
+                ev.data.ok ? "good" : "bad",
+                true
+              );
+            } else if (ev.event === "done" && ev.data) {
+              finalPayload = ev.data;
+            }
           }
         }
+      } finally {
+        reader.releaseLock();
       }
       if (finalPayload) {
         setLibRunStatus(
@@ -6978,7 +6871,8 @@ function renderLibrary() {
 }
 
 async function runLibraryWithPolicy(kind, item) {
-  const mode = CHAT.execMode;
+  const rawMode = CHAT.execMode;
+  const mode = (rawMode === "dry" || rawMode === "confirm" || rawMode === "auto") ? rawMode : "confirm";
   const label = kind === "skill" ? ("skill '" + item.name + "'") : ("task '" + item.name + "'");
   if (mode === "dry") {
     const res = kind === "skill"
@@ -6987,6 +6881,16 @@ async function runLibraryWithPolicy(kind, item) {
     setLibRunStatus("Dry-run lock active: previewed " + label + " only", "", false);
     status("dry-run lock blocked physical execution of " + label, "warn");
     return res;
+  }
+  if (item.rig_match === false) {
+    setLibRunStatus("Refused " + label + ": saved under a different rig calibration", "bad", false);
+    status("refusing live execution: " + label + " was saved under a different rig calibration", "bad");
+    return {
+      ok: false,
+      executed: false,
+      rig_match: false,
+      error: "Refusing live execution: saved under a different rig calibration.",
+    };
   }
   if (mode === "confirm") {
     const myStopGen = stopGen;
@@ -7131,7 +7035,8 @@ initToken();
 restoreChatState();
 RebotTrace.init({ session: CHAT.sessionId, token: () => state.token });
 RebotTrace.trace("session_start", { page: location.pathname, restored: CHAT.history.length > 0 });
-applyTapMode();
+markersOverlay.setEnabled(true);
+renderAction();
 applyFusedMode();
 renderAgent();
 initLibraryUI();

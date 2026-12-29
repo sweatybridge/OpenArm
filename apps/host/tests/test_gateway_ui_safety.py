@@ -1092,8 +1092,8 @@ class TestWebUISafetyStaticChecks(unittest.TestCase):
         self.assertIn('body: JSON.stringify({ arm: "all" })', phone_html)
 
         self.assertIn('RebotApi.postJson("/stop", { arm: "all" }', viewer_js)
-        self.assertIn('data-action="estop"', viewer_js)
-        self.assertIn("resultStopGen !== tapStopGen", viewer_js)
+        self.assertIn('estopButton.dataset.action = "estop"', viewer_js)
+        self.assertNotIn("onExecute", viewer_js)
 
         # P1-7
         self.assertIn("let stopGen = 0;", live_html)
@@ -1112,7 +1112,6 @@ class TestWebUISafetyStaticChecks(unittest.TestCase):
         # Round 2: rig_match gate in confirm flows + viewer.js Escape E-Stop
         self.assertIn("dryRes.rig_match === false", live_html)
         self.assertIn('ev.key === "Escape" && (running || posting)', viewer_js)
-        self.assertIn('ev.key === "Escape" && busy', viewer_js)
 
 
 class TestRound2GatewayAndUISafety(unittest.TestCase):
@@ -1422,10 +1421,11 @@ class TestRound3GatewayAndUISafety(unittest.TestCase):
 
     def test_r3_p1_3_escape_estop_active_during_tap_execute_and_library_skill_replay(self):
         viewer_js = (WEB_DIR / "viewer.js").read_text(encoding="utf-8")
-        # onExecute must set busy = true and clear it in finally
-        m = re.search(r"async function onExecute\b[\s\S]*?finally\s*\{\s*busy = false;", viewer_js)
-        self.assertIsNotNone(m, "TapPlanner.onExecute must set busy=true and clear it in finally")
-        self.assertIn("busy = true;", m.group(0))
+        # Rig onRun must track running/posting and clear both in finally for Escape E-Stop
+        m = re.search(r"async function onRun\b[\s\S]*?finally\s*\{\s*running = false;\s*posting = false;", viewer_js)
+        self.assertIsNotNone(m, "Rig onRun must set running/posting and clear both in finally")
+        self.assertIn("running = true;", m.group(0))
+        self.assertIn("posting = true;", m.group(0))
 
         live_html = (WEB_DIR / "live.html").read_text(encoding="utf-8")
         m_sk = re.search(r"async function replaySkill\b[\s\S]*?finally\s*\{[\s\S]*?LIB\.runningAbort", live_html)

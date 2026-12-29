@@ -654,7 +654,7 @@
   }
 
   function evaluateExecutionPolicy(toolName, args, mode) {
-    const cleanMode = VALID_EXEC_MODES.has(mode) ? mode : "auto";
+    const cleanMode = VALID_EXEC_MODES.has(mode) ? mode : "confirm";
     const name = String(toolName || "");
     const isPhysTool = name === "move_arm" || name === "move_group" || name === "run_library_item";
     const wantsExec = isPhysTool && Boolean(args && args.execute === true);

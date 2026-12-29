@@ -64,23 +64,27 @@
   .pill {
     background: rgba(12, 15, 20, 0.78); border: 1px solid var(--border);
     border-radius: 999px; padding: 4px 10px; font-size: 12px; color: var(--text);
-    backdrop-filter: blur(6px);
+    backdrop-filter: blur(6px); font-variant-numeric: tabular-nums;
   }
   .pill.ok { border-color: var(--ok); color: #bbf7d0; }
   .pill.warn { border-color: var(--warn); color: #fef3c7; }
   .pill.bad { border-color: var(--bad); color: #fecaca; }
+  #clutchBtn { min-width: 112px; }
   footer {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 14px;
+    display: flex; flex-wrap: nowrap; align-items: center; gap: 14px;
     padding: 8px 14px; background: var(--panel); border-top: 1px solid var(--border);
-    font-size: 12px; color: var(--muted);
+    font-size: 12px; color: var(--muted); overflow: hidden;
   }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  #footerServer { flex: 0 0 auto; white-space: nowrap; }
+  #footerJoints { flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
 <div class="shell">
   <header>
     <h1>reBot Teleop</h1>
+    <button id="estopBtn" class="danger" title="Stop teleop immediately and gently return home (Esc)">E-Stop</button>
     <label class="inline" id="armWrap">Arm
       <select id="armSelect" title="Follower arm target">
         <option value="so101">so101</option>
@@ -90,7 +94,6 @@
     <button id="watchBtn">Watch Video</button>
     <button id="connectBtn" class="primary">Connect Leader</button>
     <button id="clutchBtn" hidden title="Click or press Space to toggle between tracking and disengaged">Tracking: ON</button>
-    <button id="estopBtn" class="danger" title="Stop teleop immediately and gently return home (Esc)">E-Stop</button>
     <div class="spacer"></div>
     <label class="inline" id="tokenWrap" hidden>Token
       <input id="tokenInput" type="password" placeholder="REBOT_TOKEN" size="16" autocomplete="off">
@@ -248,6 +251,8 @@
 
   function resetVideoUI() {
     videoCanvas.hidden = true;
+    videoCanvas.width = 0;
+    videoCanvas.height = 0;
     placeholder.hidden = false;
     fpsFrames = 0;
     videoConnectedAt = 0;
@@ -405,11 +410,15 @@
           }
         },
         onVideoError: (err) => {
+          if (myPeerGen !== peerGen) return;
           console.warn("WebCodecs video decoder error:", err);
           const msg = (err && err.message) ? err.message : String(err || "decoder error");
           lastVideoError = msg;
         },
-        onControlStatus: handleControlStatus,
+        onControlStatus: (msg) => {
+          if (myPeerGen !== peerGen) return;
+          handleControlStatus(msg);
+        },
         onTelemetry: (t) => {
           if (!activeControl || myPeerGen !== peerGen) return;
           const lostControl = Boolean(
@@ -496,6 +505,11 @@
         );
       }
       return peer;
+    } catch (err) {
+      if (myPeerGen === peerGen && !activePeer && !activeControl && !hasEstopFailedBanner()) {
+        setStatus("idle");
+      }
+      throw err;
     } finally {
       peerConnecting = false;
       renderControls();

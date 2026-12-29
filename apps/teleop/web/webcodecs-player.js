@@ -85,6 +85,13 @@
       this.droppedIncomplete = 0;
     }
 
+    reset() {
+      this._currentId = -1;
+      this._chunks = null;
+      this._received = 0;
+      this._meta = null;
+    }
+
     push(rawBytes) {
       const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
       const hdr = parseChunkHeader(bytes);
@@ -123,6 +130,7 @@
         const meta = this._meta;
         this._chunks = null;
         this._received = 0;
+        this._meta = null;
         return {
           frameId: meta.frameId,
           isKey: meta.isKey,
@@ -150,6 +158,7 @@
       this._codec = null;
       this._configured = false;
       this._waitingForKey = true;
+      this._closed = false;
       this.decodedFrames = 0;
     }
 
@@ -221,34 +230,35 @@
     }
 
     feedPacket(rawBytes) {
+      if (this._closed) return false;
       const au = this._reassembler.push(rawBytes);
       if (!au) return false;
       // Only genuine IDR keyframes may seed or recover VideoDecoder after configure(),
       // decoder error, or queue drop; hardware decoders (e.g. VideoToolbox) reject P-slices tagged "key".
       const canSeed = au.isKey;
       const needsConfig = !this._configured || !this._decoder || this._decoder.state !== "configured";
-      if (needsConfig) {
-        if (!canSeed) return false;
-        this._ensureDecoder(extractAvcCodecFromAnnexB(au.data));
-      } else if (au.hasConfig) {
-        const nextCodec = extractAvcCodecFromAnnexB(au.data);
-        if (nextCodec !== this._codec) {
-          this._ensureDecoder(nextCodec);
-        }
-      }
-      let chunkType = au.isKey ? "key" : "delta";
-      if (this._waitingForKey) {
-        if (!canSeed) return false;
-        // WebCodecs requires the first EncodedVideoChunk after configure() to have type "key".
-        chunkType = "key";
-        this._waitingForKey = false;
-      }
-      if (this._decoder.decodeQueueSize > 2) {
-        // Never queue frames behind a stalled decode; drop until next IDR keyframe.
-        this._waitingForKey = true;
-        return false;
-      }
       try {
+        if (needsConfig) {
+          if (!canSeed) return false;
+          this._ensureDecoder(extractAvcCodecFromAnnexB(au.data));
+        } else if (au.hasConfig) {
+          const nextCodec = extractAvcCodecFromAnnexB(au.data);
+          if (nextCodec !== this._codec) {
+            this._ensureDecoder(nextCodec);
+          }
+        }
+        let chunkType = au.isKey ? "key" : "delta";
+        if (this._waitingForKey) {
+          if (!canSeed) return false;
+          // WebCodecs requires the first EncodedVideoChunk after configure() to have type "key".
+          chunkType = "key";
+          this._waitingForKey = false;
+        }
+        if (this._decoder.decodeQueueSize > 2) {
+          // Never queue frames behind a stalled decode; drop until next IDR keyframe.
+          this._waitingForKey = true;
+          return false;
+        }
         this._decoder.decode(
           new EncodedVideoChunk({
             type: chunkType,
@@ -265,6 +275,8 @@
     }
 
     close() {
+      this._closed = true;
+      this._reassembler.reset();
       this._resetDecoder();
     }
   }

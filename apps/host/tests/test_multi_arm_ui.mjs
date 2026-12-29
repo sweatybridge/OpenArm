@@ -300,13 +300,14 @@ test("live.html, phone.html, and viewer.js uphold P0-3, P1-6, P1-7, and P1-12 sa
   assert.ok(phoneHtml.includes("let stopGen = 0;"));
   assert.ok(phoneHtml.includes("myStopGen !== stopGen"));
 
-  // P1-6 on phone.html and viewer.js
+  // P1-6 on phone.html and viewer.js (Rig modal)
   const phoneStopTag = phoneHtml.match(/<button[^>]*id="stopAll"[^>]*>/);
   assert.ok(phoneStopTag && !/\bhidden\b/.test(phoneStopTag[0]), "phone.html must have always-visible #stopAll");
   assert.ok(phoneHtml.includes('body: JSON.stringify({ arm: "all" })'));
   assert.ok(viewerJs.includes('RebotApi.postJson("/stop", { arm: "all" }'));
-  assert.ok(viewerJs.includes('data-action="estop"'));
-  assert.ok(viewerJs.includes("resultStopGen !== tapStopGen"));
+  assert.ok(viewerJs.includes('estopButton.dataset.action = "estop"'));
+  assert.ok(viewerJs.includes('ev.key === "Escape" && (running || posting)'));
+  assert.ok(!viewerJs.includes("onExecute"), "legacy TapPlanner.onExecute path should be removed");
 
   // Validate inline JS syntax in phone.html and viewer.js
   const phoneScripts = [...phoneHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)];
