@@ -1954,6 +1954,141 @@ class TestRound4GatewayAndUISafety(unittest.TestCase):
                 self.assertTrue(grp["ok"])
                 self.assertEqual(dumped_arms, ["b601_right"])
 
+    def test_r7_p1_b601_world_frame_transform_and_capture_min_z_for_non_default_b601(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            reg = dict(_two_arm_registry())
+            reg["b601_right"] = multi_arm.ArmSpec(
+                arm_id="b601_right",
+                kind="b601",
+                edge_url="http://127.0.0.1:18089",
+                base_pose=(0.55, 0.0, 0.0, 0.0, 0.0, 0.0),
+            )
+            fake_b = _sample_b601_traj()
+            fake_s = _sample_so101_traj()
+            fake_s_summary = {"arm": "so101", "duration_s": 1.0, "waypoints": 2}
+            seen_targets: list[dict] = []
+
+            class _CaptureFilePlanner:
+                Options = planner_server._GatewayOptions
+
+                class PlanError(Exception):
+                    pass
+
+                @staticmethod
+                def plan(_pose, target, _opts):
+                    seen_targets.append(dict(target))
+                    return dict(fake_b), {"duration_s": 1.0, "waypoints": 2}
+
+                @staticmethod
+                def plan_sequence(_pose, targets, _opts):
+                    seen_targets.extend(dict(t) for t in targets)
+                    return dict(fake_b), {"duration_s": 1.0, "waypoints": 2, "markers": len(targets)}
+
+            with (
+                mock.patch.object(planner_server, "OUT_DIR", out_dir),
+                mock.patch.object(planner_server, "EXECUTE", True),
+                mock.patch.object(planner_server, "SHADOW", False),
+                mock.patch.object(planner_server, "pg_mirror", return_value=None),
+                mock.patch.object(
+                    planner_server,
+                    "dump_pose",
+                    return_value={"ids": [1, 2, 3, 4, 5, 6, 7], "q": [0.0, 0.3, 0.4, 0.0, 0.2, 0.0, 2.0]},
+                ),
+                mock.patch("planner.planning._file_planner", return_value=_CaptureFilePlanner),
+                mock.patch("planner.edge.get_arm_registry", return_value=reg),
+                mock.patch("planner.groups.get_arm_registry", return_value=reg),
+                mock.patch.object(multi_arm, "plan_so101_request", side_effect=lambda *_a, **_kw: (dict(fake_s), dict(fake_s_summary))),
+                mock.patch.object(multi_arm, "check_inter_arm_trajectories", return_value={"safe": True, "min_clearance_m": 0.25}),
+            ):
+                # 1. Single-arm POST /plan with arm='b601_right' and frame='world' converts tip & via via base_pose.
+                seen_targets.clear()
+                pl = planner_server.plan_targets({
+                    "arm": "b601_right",
+                    "frame": "world",
+                    "targets": [{"tip": [0.85, 0.0, 0.20], "via": [[0.85, 0.0, 0.30]]}],
+                    "tip_offset_m": 0.035,
+                    "gripper": "alternate",
+                })
+                self.assertTrue(pl["ok"])
+                self.assertEqual(len(seen_targets), 1)
+                self.assertAlmostEqual(seen_targets[0]["point"][0], 0.30, places=4)
+                self.assertAlmostEqual(seen_targets[0]["via"][0][0], 0.30, places=4)
+
+                # Invalid frame must be rejected with 400.
+                with self.assertRaises(planner_server.GatewayError) as ctx_frame:
+                    planner_server.plan_targets({
+                        "arm": "b601_right",
+                        "frame": "bogus",
+                        "targets": [{"tip": [0.85, 0.0, 0.20]}],
+                        "tip_offset_m": 0.035,
+                        "gripper": "none",
+                    })
+                self.assertEqual(ctx_frame.exception.status, 400)
+
+                # 2. plan_group_request with frame='world' and nested arm_body['frame']='world'
+                #    MUST convert b601_right tip ONCE (0.85 -> 0.30), never twice (not -0.25).
+                seen_targets.clear()
+                grp = planner_server.plan_group_request({
+                    "sync": "simultaneous",
+                    "frame": "world",
+                    "arms": {
+                        "b601_right": {
+                            "frame": "world",
+                            "targets": [{"tip": [0.85, 0.0, 0.20]}],
+                            "tip_offset_m": 0.035,
+                            "gripper": "none",
+                        },
+                        "so101": {"targets": [{"tip": [0.2, 0.0, 0.1]}]},
+                    },
+                })
+                self.assertTrue(grp["ok"])
+                self.assertEqual(len(seen_targets), 1)
+                self.assertAlmostEqual(seen_targets[0]["point"][0], 0.30, places=4)
+
+        # 3. capture._prepare_arm_sequence_body classifies 'b601_right' as B601 (enforcing app['min_z']=0.11,
+        #    forwarding arm='b601_right' and frame='world'), while 'so101' keeps plane_z+0.005=0.055.
+        from capture.planning import _prepare_arm_sequence_body
+
+        fake_app = {
+            "plane_z": 0.05,
+            "min_z": 0.11,
+            "vertical_min_z": 0.08,
+            "tool_axis": "horizontal",
+            "yaw": 0.0,
+            "tip_m": 0.035,
+            "_arms_cache": {"arms": {"b601_right": {"kind": "b601"}, "so101": {"kind": "so101"}}},
+        }
+        prep_low, err_low = _prepare_arm_sequence_body(
+            fake_app,
+            {"arm": "b601_right", "targets": [{"tip": [0.85, 0.0, 0.07]}]},
+            arm_id="b601_right",
+            frame="world",
+        )
+        self.assertIsNone(prep_low)
+        self.assertIsNotNone(err_low)
+        self.assertIn("0.110", err_low["error"])
+
+        prep_ok, err_ok = _prepare_arm_sequence_body(
+            fake_app,
+            {"arm": "b601_right", "targets": [{"tip": [0.85, 0.0, 0.15]}]},
+            arm_id="b601_right",
+            frame="world",
+        )
+        self.assertIsNone(err_ok)
+        self.assertEqual(prep_ok["plan_req"]["arm"], "b601_right")
+        self.assertEqual(prep_ok["plan_req"]["frame"], "world")
+        self.assertAlmostEqual(prep_ok["plan_req"]["options"]["min_z"], 0.11, places=4)
+
+        prep_so, err_so = _prepare_arm_sequence_body(
+            fake_app,
+            {"arm": "so101", "targets": [{"tip": [0.20, 0.0, 0.07]}]},
+            arm_id="so101",
+            frame="world",
+        )
+        self.assertIsNone(err_so)
+        self.assertAlmostEqual(prep_so["plan_req"]["options"]["min_z"], 0.055, places=4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

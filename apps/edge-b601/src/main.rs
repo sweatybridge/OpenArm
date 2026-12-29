@@ -5430,6 +5430,12 @@ fn play_with_stop<T: Transport>(
             }
         }
 
+        if abort_reason.is_none() && !is_stopped() && wd_tripped.load(Ordering::SeqCst) {
+            abort_reason = Some(format!(
+                "host command-completion watchdog tripped (>{eff_wd_ms} ms stall)"
+            ));
+        }
+
         drop(_wd_guard);
         if coalesced_ticks > 0 {
             notes.coalesced_ticks = Some(coalesced_ticks);
@@ -5811,6 +5817,14 @@ fn resolve_teleop_gains(
     Ok((kp, kd))
 }
 
+fn min_teleop_hz_for_can_watchdog(can_watchdog_ms: u32) -> u64 {
+    if can_watchdog_ms == 0 {
+        return 10;
+    }
+    let max_period_ms = u64::from(can_watchdog_ms / 3).max(10);
+    ((1000 + max_period_ms - 1) / max_period_ms).clamp(10, 100)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_teleop_loop<T: Transport>(
     bus: T,
@@ -5826,9 +5840,10 @@ fn run_teleop_loop<T: Transport>(
     lifecycle: Option<(&Arc<Mutex<ControlLifecycle>>, &Arc<Condvar>, u64)>,
     ready_tx: Option<mpsc::SyncSender<Result<Vec<f64>>>>,
 ) -> Result<()> {
+    let min_hz = min_teleop_hz_for_can_watchdog(can_watchdog_ms);
     let (hz, watchdog_ms, max_step_rad, gripper_max_torque, feedback_timeout_s) = {
         let s = slot.lock().unwrap_or_else(|e| e.into_inner());
-        let hz = s.hz.clamp(10, 100);
+        let hz = s.hz.clamp(min_hz, 100);
         (
             hz,
             s.watchdog_ms.clamp(100, MAX_TELEOP_WATCHDOG_MS),
@@ -5940,7 +5955,8 @@ fn run_teleop_loop<T: Transport>(
     }
 
     let period = Duration::try_from_secs_f64(1.0 / hz as f64)
-        .unwrap_or(Duration::from_millis(20));
+        .unwrap_or(Duration::from_millis(20))
+        .min(arm.period);
     let idle_abort = Duration::from_millis(watchdog_ms) + Duration::from_secs(TELEOP_IDLE_ABORT_S);
     let eff_fb_timeout_s = if feedback_timeout_s > 0.0 && feedback_timeout_s.is_finite() {
         Some(feedback_timeout_s.max(3.0 * period.as_secs_f64()))
@@ -6900,11 +6916,12 @@ fn handle_teleop_start(state: &ServerState, request: &Request) -> (u16, serde_js
         Ok(m) => m,
         Err(err) => return (500, serde_json::json!({ "ok": false, "error": err.0 })),
     };
+    let min_hz = min_teleop_hz_for_can_watchdog(state.args.can_watchdog_ms);
     let hz = parsed
         .get("hz")
         .and_then(|v| v.as_u64())
         .unwrap_or(DEFAULT_TELEOP_HZ)
-        .clamp(10, 100);
+        .clamp(min_hz, 100);
     let watchdog_ms = parsed
         .get("watchdog_ms")
         .and_then(|v| v.as_u64())
@@ -13506,5 +13523,199 @@ mod tests {
             "inter-frame CAN gap during slow playback must stay below 120 ms watchdog, got {:?}",
             max_gap
         );
+    }
+
+    #[test]
+    fn r7_p0_b601_teleop_watchdog_hz_floor_and_final_wait_wd_abort() {
+        // 1. min_teleop_hz_for_can_watchdog floors client hz against tight firmware CAN watchdogs,
+        //    and run_teleop_loop enforces it even when slot.hz == 10.
+        assert_eq!(min_teleop_hz_for_can_watchdog(0), 10);
+        assert_eq!(min_teleop_hz_for_can_watchdog(500), 10);
+        assert_eq!(min_teleop_hz_for_can_watchdog(120), 25);
+        assert_eq!(min_teleop_hz_for_can_watchdog(100), 31);
+
+        struct TeleopTimedBus {
+            inner: MockBus,
+            mit_times: Arc<Mutex<Vec<Instant>>>,
+        }
+        impl Transport for TeleopTimedBus {
+            fn send(&self, id: u32, data: &[u8]) -> Result<()> {
+                if (id >> 24) == COMM_OPERATION_CONTROL {
+                    self.mit_times.lock().unwrap().push(Instant::now());
+                }
+                self.inner.send(id, data)
+            }
+            fn drain(&self, budget: usize) -> Result<()> {
+                self.inner.drain(budget)
+            }
+            fn read_position(&self, id: u8, timeout: Duration) -> Result<f64> {
+                self.inner.read_position(id, timeout)
+            }
+            fn read_u32_param(&self, id: u8, index: u16, timeout: Duration) -> Result<u32> {
+                self.inner.read_u32_param(id, index, timeout)
+            }
+            fn write_u32_param(&self, id: u8, index: u16, value: u32) -> Result<()> {
+                self.inner.write_u32_param(id, index, value)
+            }
+            fn read_status(&self, model: Model, id: u8, timeout: Duration) -> Result<Option<State>> {
+                self.inner.read_status(model, id, timeout)
+            }
+            fn poll_states(
+                &self,
+                ids: &[u8],
+                models: &[Model],
+                timeout: Duration,
+            ) -> Result<Vec<Option<State>>> {
+                self.inner.poll_states(ids, models, timeout)
+            }
+        }
+
+        let mit_times = Arc::new(Mutex::new(Vec::new()));
+        let mut init_slot = TeleopSlot::default();
+        init_slot.hz = 10;
+        init_slot.watchdog_ms = 500;
+        init_slot.max_step_rad = 0.05;
+        init_slot.gripper_max_torque = 3.5;
+        init_slot.feedback_timeout_s = 0.5;
+        let slot = Arc::new(Mutex::new(init_slot));
+        let wake = Arc::new(Condvar::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let slot_t = Arc::clone(&slot);
+        let wake_t = Arc::clone(&wake);
+        let cancel_t = Arc::clone(&cancel);
+        let times_t = Arc::clone(&mit_times);
+        let handle = thread::spawn(move || {
+            let bus = TeleopTimedBus {
+                inner: MockBus::new(&[(2, 0.0)]),
+                mit_times: times_t,
+            };
+            run_teleop_loop(
+                bus,
+                vec![2],
+                vec![model("rs-06")],
+                vec![50.0],
+                vec![3.0],
+                120, // tight CAN watchdog -> must floor hz to 25 Hz (40 ms period)
+                0,
+                &slot_t,
+                &wake_t,
+                &cancel_t,
+                None,
+                Some(ready_tx),
+            )
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        mit_times.lock().unwrap().clear();
+        thread::sleep(Duration::from_millis(260));
+        cancel.store(true, Ordering::SeqCst);
+        wake.notify_all();
+        handle.join().unwrap().unwrap();
+        let times = mit_times.lock().unwrap();
+        assert!(
+            times.len() >= 5,
+            "teleop with can_watchdog_ms=120 & client hz=10 must floor to >=25 Hz, got only {} frames",
+            times.len()
+        );
+        let max_gap = times
+            .windows(2)
+            .map(|w| w[1].saturating_duration_since(w[0]))
+            .max()
+            .unwrap_or(Duration::ZERO);
+        assert!(
+            max_gap < Duration::from_millis(100),
+            "teleop inter-frame CAN gap must stay below 120 ms watchdog, got {:?}",
+            max_gap
+        );
+
+        // 2. Host watchdog tripping during the FINAL waypoint wait in play_with_stop must
+        //    still abort with exit code 1, notes.abort.is_some(), disable_on_shutdown=true,
+        //    and hold_gripper_on_shutdown=true.
+        struct SlowFinalKeepaliveBus {
+            inner: MockBus,
+            mit_count: std::cell::Cell<usize>,
+        }
+        impl Transport for SlowFinalKeepaliveBus {
+            fn send(&self, id: u32, data: &[u8]) -> Result<()> {
+                if (id >> 24) == COMM_OPERATION_CONTROL {
+                    let n = self.mit_count.get() + 1;
+                    self.mit_count.set(n);
+                    if n == 3 {
+                        // Stall during the final waypoint's keepalive frame so host-watchdog trips!
+                        thread::sleep(Duration::from_millis(140));
+                    }
+                }
+                self.inner.send(id, data)
+            }
+            fn drain(&self, budget: usize) -> Result<()> {
+                self.inner.drain(budget)
+            }
+            fn read_position(&self, id: u8, timeout: Duration) -> Result<f64> {
+                self.inner.read_position(id, timeout)
+            }
+            fn read_u32_param(&self, id: u8, index: u16, timeout: Duration) -> Result<u32> {
+                self.inner.read_u32_param(id, index, timeout)
+            }
+            fn write_u32_param(&self, id: u8, index: u16, value: u32) -> Result<()> {
+                self.inner.write_u32_param(id, index, value)
+            }
+            fn read_status(&self, model: Model, id: u8, timeout: Duration) -> Result<Option<State>> {
+                self.inner.read_status(model, id, timeout)
+            }
+            fn poll_states(
+                &self,
+                ids: &[u8],
+                models: &[Model],
+                timeout: Duration,
+            ) -> Result<Vec<Option<State>>> {
+                self.inner.poll_states(ids, models, timeout)
+            }
+        }
+        let final_wait_json = r#"{
+            "format": "rebot-joint-trajectory", "ids": [2], "control_hz": 50,
+            "waypoints": [
+                {"t": 0.0, "q": [0.0]},
+                {"t": 0.02, "q": [0.01]}
+            ]
+        }"#;
+        let final_traj = parse_inline(final_wait_json).unwrap();
+        let mut arm_wd = Arm::new(
+            SlowFinalKeepaliveBus {
+                inner: MockBus::new(&[(2, 0.0)]),
+                mit_count: std::cell::Cell::new(0),
+            },
+            vec![2],
+            vec![model("rs-06")],
+            vec![50.0],
+            vec![3.0],
+            50,
+        );
+        arm_wd.bring_up().unwrap();
+        arm_wd.bus.mit_count.set(0);
+        let mut wd_args = Args::default();
+        wd_args.execute = true;
+        wd_args.speed = 0.1; // final waypoint wait = 200 ms, eff_wd_ms = max(60, 50) = 60 ms
+        wd_args.watchdog_ms = 60;
+        let mut wd_logged = Vec::new();
+        let mut wd_notes = LogNotes::default();
+        let stop_flag = AtomicBool::new(false);
+        let wd_code = play_with_stop(
+            &mut arm_wd,
+            &final_traj,
+            &wd_args,
+            &mut wd_logged,
+            &mut wd_notes,
+            &stop_flag,
+        )
+        .unwrap();
+        assert_eq!(wd_code, 1, "final-wait watchdog trip must abort with exit code 1");
+        let abort_reason = wd_notes.abort.as_ref().map(|a| a.reason.as_str());
+        assert!(
+            abort_reason.map_or(false, |s| s.contains("watchdog tripped")),
+            "expected watchdog abort note, got {:?}",
+            abort_reason
+        );
+        assert!(arm_wd.disable_on_shutdown, "watchdog abort must set disable_on_shutdown");
+        assert!(arm_wd.hold_gripper_on_shutdown, "watchdog abort must set hold_gripper_on_shutdown");
     }
 }

@@ -430,6 +430,19 @@ async def _auto_orient_grasp_targets(app, planner_targets, raw_targets, sid=""):
     return applied
 
 
+def _is_b601_arm(app, arm_id: str | None) -> bool:
+    """Return True if `arm_id` is a B601-kind arm (including non-default IDs like 'b601_right')."""
+    aid = str(arm_id or "").strip()
+    if not aid or aid == "b601":
+        return True
+    arms_cache = (app.get("_arms_cache") or {}).get("arms")
+    if isinstance(arms_cache, dict):
+        entry = arms_cache.get(aid)
+        if isinstance(entry, dict) and entry.get("kind"):
+            return str(entry["kind"]).strip().lower() == "b601"
+    return not aid.lower().startswith("so101")
+
+
 def _prepare_arm_sequence_body(
     app,
     body: dict,
@@ -450,7 +463,7 @@ def _prepare_arm_sequence_body(
     if body.get("hover_m") is not None:
         raise web.HTTPBadRequest(text="hover_m is deprecated; send tip points")
 
-    is_b601 = (arm_id == "b601" or not arm_id)
+    is_b601 = _is_b601_arm(app, arm_id)
     raw_opts_in = body.get("options")
     if raw_opts_in is not None and not isinstance(raw_opts_in, dict):
         raise web.HTTPBadRequest(text="'options' must be a JSON object")
@@ -568,8 +581,11 @@ def _prepare_arm_sequence_body(
     if not is_b601:
         plan_req["arm"] = arm_id
         plan_req["frame"] = str(body.get("frame") or frame)
-    elif body.get("arm"):
+    elif body.get("arm") or (arm_id and arm_id != "b601"):
         plan_req["arm"] = arm_id
+        plan_req["frame"] = str(body.get("frame") or frame)
+    elif body.get("frame"):
+        plan_req["frame"] = str(body["frame"])
 
     return {
         "plan_req": plan_req,

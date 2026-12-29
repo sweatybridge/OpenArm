@@ -328,6 +328,8 @@ def plan_group_request(body):
                 req_copy["targets"] = multi_arm.convert_targets_frame(
                     arm_body.get("targets") or [], frame, base_pose
                 )
+                req_copy.pop("frame", None)
+                req_copy.pop("base_pose", None)
                 req_copy.setdefault("gripper", "none")
                 res = call_plan_targets(req_copy)
                 if res.get("id"):

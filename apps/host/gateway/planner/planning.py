@@ -469,6 +469,26 @@ def plan_targets(body):
             return resp
     b601_arm_id = arm_id or str(cfg("PG_ARM") or "b601")
     targets, gripper = compact_targets(body)
+    frame = str(body.get("frame") or "arm").strip().lower()
+    if frame not in ("arm", "world"):
+        raise GatewayError("'frame' must be 'world' or 'arm'", 400)
+    if frame == "world" or body.get("base_pose") is not None:
+        b601_spec = spec if arm_id else get_arm_spec(b601_arm_id)
+        try:
+            b601_base_pose = multi_arm.parse_base_pose(body.get("base_pose"), b601_spec.base_pose)
+        except ValueError as error:
+            raise GatewayError(str(error), 400) from error
+        if frame == "world":
+            for tgt in targets:
+                tgt["point"] = [
+                    round(float(v), 6)
+                    for v in so101_ik.transform_world_to_arm(tgt["point"], b601_base_pose)
+                ]
+                if isinstance(tgt.get("via"), list):
+                    tgt["via"] = [
+                        [round(float(v), 6) for v in so101_ik.transform_world_to_arm(vp, b601_base_pose)]
+                        for vp in tgt["via"]
+                    ]
     pose = body.get("pose")
     if pose is None:
         dump_fn = getattr(facade(), "dump_pose", dump_pose)
