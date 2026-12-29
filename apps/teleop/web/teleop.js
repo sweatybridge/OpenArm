@@ -604,7 +604,12 @@
           });
           const doc = await r.json().catch(() => ({}));
           if (!r.ok || !doc.ok) {
-            throw new Error(doc.error || `failed to claim control (${r.status})`);
+            const err = new Error(doc.error || `failed to claim control (${r.status})`);
+            if (doc.edge_ok === false || (doc.edge_errors && Object.keys(doc.edge_errors).length > 0)) {
+              err.estopFailed = true;
+              err.estopError = err.message;
+            }
+            throw err;
           }
           return {
             sessionId: doc.session_id,
@@ -738,7 +743,7 @@
         : Promise.resolve({ ok: true });
       await bus.close();
       const releaseResult = await releasePromise;
-      onStop();
+      onStop(releaseResult);
       return releaseResult;
     }
 
@@ -775,9 +780,9 @@
               ? "WebRTC peer disconnected during start"
               : "SO-101 leader USB cable disconnected during connect")
       );
-      if (wasCanceled && (!releaseRes || !releaseRes.ok)) {
+      if (!releaseRes || !releaseRes.ok) {
         err.estopFailed = true;
-        err.estopError = (releaseRes && releaseRes.error) || "unknown error";
+        err.estopError = (releaseRes && releaseRes.error) || "edge stop failed";
       }
       throw err;
     }

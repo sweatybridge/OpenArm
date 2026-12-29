@@ -269,8 +269,11 @@ async def handle_teleop_start(request: web.Request) -> web.Response:
         if edge_failed:
             detail = str(res.get("edge_error") or res.get("edge_errors") or "edge stop failed")
             _broadcast_control_status(request.app, reason="stop_failed", detail=detail)
-        else:
-            _broadcast_control_status(request.app, reason="controller_disconnected")
+            return web.json_response(
+                {"ok": False, "edge_ok": False, "error": f"peer disconnected during start; {detail}"},
+                status=502,
+            )
+        _broadcast_control_status(request.app, reason="controller_disconnected")
         return web.json_response({"ok": False, "error": "peer disconnected during start"}, status=409)
 
     _broadcast_control_status(request.app, reason="started")

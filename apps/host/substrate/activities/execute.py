@@ -368,14 +368,43 @@ def execute(store, cfg: ActivityConfig, exec_id: str, recorder_lock: threading.L
                     if aborted_by_guard
                     else payload.get("error") or payload.get("note") or "the gateway refused the play"
                 )
-                return {"ok": False, "claimed": True, "executed": False,
-                        "stopped": stopped_early,
-                        "grasp_missed": grasp_missed,
-                        "error": err_msg,
-                        "telemetry": tel_payload,
-                        "grasp_check": guard_result or (edge_checks[-1] if edge_checks else None),
-                        "recording": recording, "recording_error": recording_error,
-                        "no_recording": not has_recording}
+                lock_held = False
+                if (status >= 500 or status < 200) and not isinstance(tel_payload, dict):
+                    stop_ok = False
+                    try:
+                        st_stop, pay_stop = http_json(
+                            cfg.planner.rstrip("/") + "/stop",
+                            {"arm": "all"},
+                            timeout=5,
+                            token=cfg.planner_token,
+                        )
+                        stop_ok = (
+                            st_stop == 200
+                            and isinstance(pay_stop, dict)
+                            and pay_stop.get("ok") is not False
+                        )
+                    except Exception as stop_exc:  # noqa: BLE001
+                        logging.error(
+                            "execute %s: E-Stop /stop after planner HTTP %s error (%s); keeping 'playing' lock held fail-closed",
+                            exec_id, status, stop_exc,
+                        )
+                    if not stop_ok:
+                        lock_held = True
+                        logging.error(
+                            "execute %s: planner returned HTTP %s with no telemetry and E-Stop was unverified; keeping 'playing' lock held fail-closed",
+                            exec_id, status,
+                        )
+                out = {"ok": False, "claimed": True, "executed": False,
+                       "stopped": stopped_early,
+                       "grasp_missed": grasp_missed,
+                       "error": err_msg,
+                       "telemetry": tel_payload,
+                       "grasp_check": guard_result or (edge_checks[-1] if edge_checks else None),
+                       "recording": recording, "recording_error": recording_error,
+                       "no_recording": not has_recording}
+                if lock_held:
+                    out["lock_held"] = True
+                return out
             return {"ok": True, "claimed": True, "executed": True,
                     "exec_id": exec_id, "telemetry": tel_payload,
                     "grasp_check": guard_result or (edge_checks[-1] if edge_checks else None),

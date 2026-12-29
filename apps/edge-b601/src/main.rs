@@ -2531,15 +2531,20 @@ impl<T: Transport> Arm<T> {
     /// Targets are clamped to hardware joint limits (never coasting further
     /// outside if already outside at entry, zeroing velocity if clamped).
     fn brake_to_rest(&mut self, seconds: f64) -> Result<()> {
+        const MAX_BRAKE_COAST_RAD: f64 = 0.15;
         let v0 = self.last_vel.clone();
         let max_v = v0.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         if !max_v.is_finite() || max_v <= 0.05 {
             return Ok(());
         }
         let dt = self.period.as_secs_f64();
-        let steps = (seconds / dt).round().max(1.0) as u32;
+        // Scale braking time at high velocities so no joint coasts more than MAX_BRAKE_COAST_RAD
+        // past the E-Stop pose while keeping full `seconds` smooth braking at normal speeds.
+        let eff_seconds = seconds.min(2.0 * MAX_BRAKE_COAST_RAD / max_v);
+        let steps = (eff_seconds / dt).round().max(1.0) as u32;
         let hold_tau = self.last_tau.clone();
-        let mut q = self.last.clone();
+        let q0 = self.last.clone();
+        let mut q = q0.clone();
         let t0 = Instant::now();
         for step in 1..=steps {
             if !self.telemetry_active {
@@ -2554,8 +2559,16 @@ impl<T: Transport> Arm<T> {
             for j in 0..q.len() {
                 let id = self.ids[j];
                 let (hw_lo, hw_hi) = b601_trajectory_hardware_limits(id);
-                let eff_lo = if q[j].is_finite() { hw_lo.min(q[j]) } else { hw_lo };
-                let eff_hi = if q[j].is_finite() { hw_hi.max(q[j]) } else { hw_hi };
+                let eff_lo = if q0[j].is_finite() {
+                    hw_lo.min(q0[j]).max(q0[j] - MAX_BRAKE_COAST_RAD)
+                } else {
+                    hw_lo
+                };
+                let eff_hi = if q0[j].is_finite() {
+                    hw_hi.max(q0[j]).min(q0[j] + MAX_BRAKE_COAST_RAD)
+                } else {
+                    hw_hi
+                };
                 let mut vj = v0[j] * scale;
                 let candidate = q[j] + vj * dt;
                 let clamped = candidate.clamp(eff_lo, eff_hi);
@@ -2640,6 +2653,8 @@ impl<T: Transport> Arm<T> {
             if self.last[g].is_finite() {
                 if self.hold_gripper_on_shutdown {
                     home[g] = self.last[g];
+                    self.last_vel[g] = 0.0;
+                    self.last_tau[g] = 0.0;
                 } else if open_after_home {
                     home[g] = self.last[g].max(home[g]).min(self.gripper_open_rad);
                 }
@@ -5034,6 +5049,8 @@ fn play_with_stop<T: Transport>(
                             // shut_down() then ramps the arm home and drops torque.
                             arm.start[gripper] = held[gripper];
                             arm.last[gripper] = held[gripper];
+                            arm.last_vel[gripper] = 0.0;
+                            arm.last_tau[gripper] = 0.0;
                             arm.hold_gripper_on_shutdown = true;
                             notes.gripper_stall = Some(LogGripperStall {
                                 t: elapsed,
@@ -5214,6 +5231,19 @@ fn play_with_stop<T: Transport>(
                     if gap > args.max_follow_error {
                         follow_err_ticks[joint] = follow_err_ticks[joint].saturating_add(1);
                         if follow_err_ticks[joint] >= PLAY_FOLLOW_ERR_DEBOUNCE_TICKS {
+                            // Never coast deeper into a detected collision during brake_to_rest,
+                            // and pull any overshot non-gripper joint back to its measured pose
+                            // so the return ramp backs off the obstacle immediately.
+                            arm.last_vel.fill(0.0);
+                            for j in 0..arm.ids.len() {
+                                if arm.ids[j] != GRIPPER_ID
+                                    && held[j].is_finite()
+                                    && (arm.last[j] - held[j]).abs() > args.max_follow_error
+                                {
+                                    let (hw_lo, hw_hi) = b601_trajectory_hardware_limits(arm.ids[j]);
+                                    arm.last[j] = held[j].clamp(hw_lo, hw_hi);
+                                }
+                            }
                             abort_reason = Some(format!(
                                 "motor {} is not following: commanded {:+.3}, measured {:+.3} \
                                  ({:.2} rad behind for {} consecutive ticks, limit {:.2} rad)",
@@ -5274,6 +5304,8 @@ fn play_with_stop<T: Transport>(
             // keep the latched opening through the return ramp instead of crushing it.
             arm.start[gripper] = latched_q;
             arm.last[gripper] = latched_q;
+            arm.last_vel[gripper] = 0.0;
+            arm.last_tau[gripper] = 0.0;
             arm.hold_gripper_on_shutdown = true;
         }
 
@@ -5290,6 +5322,8 @@ fn play_with_stop<T: Transport>(
                         arm.start[gripper] = arm.last[gripper];
                     }
                 }
+                arm.last_vel[gripper] = 0.0;
+                arm.last_tau[gripper] = 0.0;
                 arm.hold_gripper_on_shutdown = true;
             }
             arm.disable_on_shutdown = true;
@@ -5314,6 +5348,8 @@ fn play_with_stop<T: Transport>(
                             arm.start[gripper] = arm.last[gripper];
                         }
                     }
+                    arm.last_vel[gripper] = 0.0;
+                    arm.last_tau[gripper] = 0.0;
                 }
                 arm.hold_gripper_on_shutdown = true;
             }
@@ -12966,6 +13002,151 @@ mod tests {
         assert!(
             check_against_models(&traj_v, &m2, 3.0).is_err(),
             "3.0x speed must reject scaled explicit v=24 rad/s > 20 rad/s RS-06 limit"
+        );
+    }
+
+    #[test]
+    fn r5_p0_b601_brake_coast_bound_and_zero_vel_on_stall_and_follow_error() {
+        // 1. Arm::brake_to_rest(0.25) at valid high velocity (v=20 rad/s on RS-06) must never
+        //    coast more than MAX_BRAKE_COAST_RAD (0.15 rad) past q0.
+        let mut arm_fast = Arm::new(
+            MockBus::new(&[(2, 0.5)]),
+            vec![2],
+            vec![model("rs-06")],
+            vec![50.0],
+            vec![3.0],
+            50,
+        );
+        arm_fast.bring_up().unwrap();
+        arm_fast.command(&[0.5], Some(&[0.0]), Some(&[20.0]), false).unwrap();
+        arm_fast.brake_to_rest(0.25).unwrap();
+        assert!(
+            (arm_fast.last[0] - 0.5).abs() <= 0.15 + 1e-6,
+            "brake_to_rest at 20 rad/s must cap coast excursion to <= 0.15 rad, got {}",
+            arm_fast.last[0] - 0.5
+        );
+
+        // 2. shut_down_inner with hold_gripper_on_shutdown=true and stale closing last_vel=-2.0
+        //    must zero gripper vel/tau and never drive gripper below held position.
+        let mut arm_grip = Arm::new(
+            MockBus::new(&[(1, 0.0), (GRIPPER_ID, 2.0)]),
+            vec![1, GRIPPER_ID],
+            vec![model("rs-06"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 3.0],
+            50,
+        );
+        arm_grip.bring_up().unwrap();
+        arm_grip
+            .command(&[0.1, 2.0], Some(&[0.0, -1.0]), Some(&[1.0, -2.0]), false)
+            .unwrap();
+        arm_grip.hold_gripper_on_shutdown = true;
+        let frames_before = arm_grip.bus.frames.borrow().len();
+        arm_grip.shut_down_inner(false, false, false).unwrap();
+        // Verify every MIT frame sent to motor 7 during shut_down stayed >= 1.99 rad with vel == 0.
+        let grip_frames: Vec<MockFrame> = arm_grip.bus.frames.borrow()[frames_before..]
+            .iter()
+            .copied()
+            .filter(|f| f.device == GRIPPER_ID)
+            .collect();
+        assert!(
+            grip_frames.iter().all(|f| f.position >= 1.99 && f.velocity.abs() < 1e-3),
+            "held gripper must never coast deeper into closed jam during shut_down, saw: {grip_frames:?}"
+        );
+
+        // 3. max_follow_error collision abort in play_with_stop with v=+4.0 rad/s must zero
+        //    arm.last_vel and pull overshot arm.last[0] back to measured held[0].
+        struct StuckBus {
+            inner: MockBus,
+            stuck_q: f64,
+        }
+        impl Transport for StuckBus {
+            fn send(&self, id: u32, data: &[u8]) -> Result<()> {
+                self.inner.send(id, data)
+            }
+            fn drain(&self, budget: usize) -> Result<()> {
+                self.inner.drain(budget)
+            }
+            fn read_position(&self, id: u8, timeout: Duration) -> Result<f64> {
+                if id == 2 {
+                    Ok(self.stuck_q)
+                } else {
+                    self.inner.read_position(id, timeout)
+                }
+            }
+            fn read_u32_param(&self, id: u8, index: u16, timeout: Duration) -> Result<u32> {
+                self.inner.read_u32_param(id, index, timeout)
+            }
+            fn write_u32_param(&self, id: u8, index: u16, value: u32) -> Result<()> {
+                self.inner.write_u32_param(id, index, value)
+            }
+            fn read_status(&self, model: Model, id: u8, timeout: Duration) -> Result<Option<State>> {
+                let mut st = self.inner.read_status(model, id, timeout)?;
+                if id == 2 {
+                    if let Some(ref mut s) = st {
+                        s.position = self.stuck_q;
+                    }
+                }
+                Ok(st)
+            }
+            fn poll_states(
+                &self,
+                ids: &[u8],
+                models: &[Model],
+                timeout: Duration,
+            ) -> Result<Vec<Option<State>>> {
+                let mut out = self.inner.poll_states(ids, models, timeout)?;
+                for (i, &id) in ids.iter().enumerate() {
+                    if id == 2 {
+                        if let Some(ref mut s) = out[i] {
+                            s.position = self.stuck_q;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        let mut wps = Vec::new();
+        for i in 0..20 {
+            let t = i as f64 * 0.02;
+            let q = 0.5 + (i as f64 * 0.06).min(0.60);
+            wps.push(format!(r#"{{"t":{t:.3},"q":[{q:.4}],"v":[4.0]}}"#));
+        }
+        let traj_json = format!(
+            r#"{{"format":"rebot-joint-trajectory","ids":[2],"control_hz":50,"waypoints":[{}]}}"#,
+            wps.join(",")
+        );
+        let traj = parse_inline(&traj_json).unwrap();
+        let mut arm_col = Arm::new(
+            StuckBus {
+                inner: MockBus::new(&[(2, 0.5)]),
+                stuck_q: 0.5,
+            },
+            vec![2],
+            vec![model("rs-06")],
+            vec![50.0],
+            vec![3.0],
+            50,
+        );
+        arm_col.bring_up().unwrap();
+        let mut args = Args::default();
+        args.execute = true;
+        args.max_follow_error = 0.25;
+        let mut logged = Vec::new();
+        let mut notes = LogNotes::default();
+        let stop_flag = AtomicBool::new(false);
+        let code = play_with_stop(&mut arm_col, &traj, &args, &mut logged, &mut notes, &stop_flag)
+            .unwrap();
+        assert_eq!(code, 1, "max_follow_error must abort with exit code 1");
+        assert!(
+            arm_col.last_vel.iter().all(|&v| v == 0.0),
+            "collision abort must zero arm.last_vel, got {:?}",
+            arm_col.last_vel
+        );
+        assert!(
+            (arm_col.last[0] - 0.5).abs() < 1e-6,
+            "collision abort must pull overshot arm.last[0] back to measured 0.5 rad, got {}",
+            arm_col.last[0]
         );
     }
 }

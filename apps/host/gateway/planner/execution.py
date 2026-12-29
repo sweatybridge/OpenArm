@@ -26,6 +26,7 @@ from .state import (
     check_stop_epoch,
     current_pg_mirror,
     facade,
+    get_plan_epoch,
     get_plan_group_id,
     get_plan_partner_spec,
     get_stop_epoch,
@@ -271,6 +272,10 @@ def execute_one(body):
         )
 
     start_epoch = get_stop_epoch()
+    plan_epoch = get_plan_epoch(plan_id, trajectory)
+    if plan_epoch is not None:
+        check_stop_epoch(plan_epoch, context="plan %s" % plan_id)
+        start_epoch = plan_epoch
     req_epoch = body.get("stop_epoch")
     if req_epoch is not None:
         if isinstance(req_epoch, bool) or not isinstance(req_epoch, int):

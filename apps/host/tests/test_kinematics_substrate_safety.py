@@ -803,6 +803,66 @@ class TestKinematicsAndSubstrateSafety(unittest.TestCase):
                     )
         self.assertEqual(stopped, [True], "auto_calibrate.run MUST call arm.stop() on interrupted move_sequence")
 
+    # Round 5 P1-1: Planner 5xx with no telemetry triggers E-Stop and returns lock_held=True when /stop fails;
+    #               0004_workflows.sql gates $play.body on $play.ok and holds playing lock on lock_held=true.
+    def test_r5_p1_planner_5xx_estop_and_sql_lock_held_retention(self):
+        cfg = _make_activity_cfg(dry=False, execute=True, planner="http://127.0.0.1:8000")
+        calls = []
+
+        class _Store:
+            def execution_claim_play(self, _eid):
+                return True
+
+            def execution_get(self, _eid):
+                return {"exec_id": "e5", "plan_id": "p5", "arm_id": "b601", "status": "playing"}
+
+            def plan_fetch(self, _pid, _max_age):
+                return {"expired": False, "bytes": b'{"waypoints":[]}'}
+
+            def execution_fail(self, eid, reason):
+                calls.append(("fail", eid, reason))
+
+        # 1a. Planner 502 (no telemetry) + /stop fails (502) -> /stop called AND lock_held=True returned
+        def _planner_502_stop_502(url, body, **_kw):
+            calls.append(("http", url))
+            if url.endswith("/execute"):
+                return 502, {"ok": False, "error": "edge socket dropped mid-play"}
+            return 502, {"ok": False, "error": "stop failed"}
+
+        with (
+            mock.patch.object(act_execute, "http_json", side_effect=_planner_502_stop_502),
+            mock.patch.object(act_execute, "_plan_grasp_check_spec", return_value=None),
+            mock.patch.object(act_execute, "_start_recorder", return_value=(None, None, None)),
+        ):
+            res = act_execute.execute(_Store(), cfg, "e5", threading.Lock())
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("lock_held"), "must return lock_held=True when planner 5xx has no telemetry and /stop fails")
+        self.assertTrue(any(c[0] == "http" and c[1].endswith("/stop") for c in calls))
+
+        # 1b. Planner 502 (no telemetry) + /stop succeeds (200 ok:true) -> lock_held not set
+        calls.clear()
+
+        def _planner_502_stop_200(url, body, **_kw):
+            calls.append(("http", url))
+            if url.endswith("/execute"):
+                return 502, {"ok": False, "error": "edge socket dropped mid-play"}
+            return 200, {"ok": True}
+
+        with (
+            mock.patch.object(act_execute, "http_json", side_effect=_planner_502_stop_200),
+            mock.patch.object(act_execute, "_plan_grasp_check_spec", return_value=None),
+            mock.patch.object(act_execute, "_start_recorder", return_value=(None, None, None)),
+        ):
+            res2 = act_execute.execute(_Store(), cfg, "e5", threading.Lock())
+        self.assertFalse(res2["ok"])
+        self.assertFalse(res2.get("lock_held", False))
+        self.assertTrue(any(c[0] == "http" and c[1].endswith("/stop") for c in calls))
+
+        # 2. Verify 0004_workflows.sql gates $play.body on $play.ok and holds lock on lock_held=true
+        sql = (SUBSTRATE / "migrations" / "0004_workflows.sql").read_text(encoding="utf-8")
+        self.assertIn("CASE WHEN COALESCE(($play.ok)::boolean, false) THEN ($play.body)::jsonb ELSE NULL END", sql)
+        self.assertIn("COALESCE((p_response->>'lock_held')::boolean, false)", sql)
+
 
 if __name__ == "__main__":
     unittest.main()

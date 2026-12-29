@@ -2197,6 +2197,133 @@ const { startLeaderControl, WebSerialFeetechBus } = require('./apps/teleop/web/t
         self.assertIn('if (!hasEstopFailedBanner()) {\n            hudState.textContent = "state: idle";', idx_src)
         self.assertIn('if (!h.execute && !activeControl && !activePeer && !hasEstopFailedBanner())', idx_src)
 
+    def test_r5_p1_start_disconnect_502_and_client_stop_failure_propagation(self):
+        import asyncio
+        import subprocess
+        from aiohttp.test_utils import TestClient, TestServer
+        import teleop_server
+        import teleop_video
+
+        # 1. Owning peer disconnects right as manager.start() commits AND rollback edge /teleop/stop
+        #    fails -> handle_teleop_start MUST return HTTP 502 with edge_ok: False.
+        arms = {"so101": multi_arm.ArmSpec("so101", "so101", "http://127.0.0.1:8082")}
+        start_entered = threading.Event()
+        release_start = threading.Event()
+
+        def fake_edge_disc_fail(spec, method, path, body=None, timeout=5.0):
+            if path == "/teleop/start":
+                start_entered.set()
+                release_start.wait(timeout=3.0)
+                return 200, {"ok": True, "initial_q": [0.0] * 6}
+            if path == "/teleop/stop":
+                return 500, {"ok": False, "error": "edge wedged"}
+            return 200, {"ok": True}
+
+        mgr = teleop.TeleopManager(lambda: arms, lambda: True, edge_request_fn=fake_edge_disc_fail)
+
+        class _FakePeer:
+            def send_event(self, ev):
+                pass
+
+        async def _run_http():
+            app = teleop_server.create_app(
+                token="",
+                execute=True,
+                arms=arms,
+                manager=mgr,
+                default_video_source=teleop_video.VideoSourceSpec(mode="none"),
+            )
+            app[teleop_server.APP_PEERS]["p1"] = _FakePeer()
+            async with TestClient(TestServer(app)) as client:
+                task = asyncio.create_task(client.post("/teleop/start", json={"arm": "so101", "peer_id": "p1"}))
+                await asyncio.to_thread(start_entered.wait, 2.0)
+                # Peer disconnects right as start finishes (without aborting via mgr.stop yet)
+                app[teleop_server.APP_PEERS].pop("p1", None)
+                release_start.set()
+                resp = await task
+                self.assertEqual(resp.status, 502)
+                doc = await resp.json()
+                self.assertFalse(doc["ok"])
+                self.assertIs(doc.get("edge_ok"), False)
+
+        asyncio.run(_run_http())
+
+        # 2. JS: non-cancel start rollback failure tags err.estopFailed, and automatic
+        #    USB-disconnect stop passes releaseResult={ok:false} to onStop(releaseResult).
+        repo_root = Path(__file__).resolve().parents[3]
+        node_script = r"""
+const { startLeaderControl, WebSerialFeetechBus } = require('./apps/teleop/web/teleop.js');
+(async () => {
+  // 2a. Peer closes during claimControl (wasCanceled === false) & rollback stop fails -> err.estopFailed === true
+  let open = true;
+  WebSerialFeetechBus.requestAndOpen = async () => ({
+    setDisconnectListener() {},
+    readRadians: async () => [0, 0, 0, 0, 0, 0],
+    close: async () => {},
+  });
+  const peerA = {
+    peerId: 'pa',
+    isOpen: () => open,
+    claimControl: async () => { open = false; return { sessionId: 'sa', arm: 'so101', mode: 'joint' }; },
+    releaseControl: async () => ({ ok: false, status: 502, error: 'edge stop failed' }),
+    sendPose: () => true,
+  };
+  let caughtA = null;
+  try {
+    await startLeaderControl({ peer: peerA, arm: 'so101', isCancelled: () => false });
+  } catch (e) {
+    caughtA = e;
+  }
+  if (!caughtA || caughtA.estopFailed !== true) {
+    throw new Error('non-cancel rollback stop failure did not set err.estopFailed=true');
+  }
+
+  // 2b. Leader USB disconnect triggers stop() and passes failed releaseResult to onStop(releaseResult)
+  let discCb = null;
+  WebSerialFeetechBus.requestAndOpen = async () => ({
+    setDisconnectListener(fn) { discCb = fn; },
+    readRadians: async () => [0, 0, 0, 0, 0, 0],
+    close: async () => {},
+  });
+  const peerB = {
+    peerId: 'pb',
+    isOpen: () => true,
+    claimControl: async () => ({ sessionId: 'sb', arm: 'so101', mode: 'joint' }),
+    releaseControl: async () => ({ ok: false, status: 502, error: 'usb disconnect edge fail' }),
+    sendPose: () => true,
+  };
+  let stopArg = null;
+  await startLeaderControl({
+    peer: peerB,
+    arm: 'so101',
+    onError: () => {},
+    onStop: (res) => { stopArg = res; },
+  });
+  discCb();
+  await new Promise((r) => setTimeout(r, 30));
+  if (!stopArg || stopArg.ok !== false) {
+    throw new Error('onStop did not receive failed releaseResult: ' + JSON.stringify(stopArg));
+  }
+  console.log('OK');
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+        proc = subprocess.run(
+            ["node", "-e", node_script],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("OK", proc.stdout)
+
+        # 3. Verify claimControl tags edge_ok === false and index.html onStop surfaces showEstopFailed
+        js_src = (repo_root / "apps" / "teleop" / "web" / "teleop.js").read_text(encoding="utf-8")
+        self.assertIn("if (doc.edge_ok === false || (doc.edge_errors && Object.keys(doc.edge_errors).length > 0))", js_src)
+        idx_src = (repo_root / "apps" / "teleop" / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("onStop: (releaseResult) => {", idx_src)
+        self.assertIn("if (releaseResult && releaseResult.ok === false)", idx_src)
+
 
 if __name__ == "__main__":
     unittest.main()

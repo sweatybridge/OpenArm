@@ -412,6 +412,7 @@ _CONSUMED_PLANS: dict[str, float] = {}
 _CONSUMED_GROUPS: dict[str, float] = {}
 _DRY_RUN_ONLY_PLANS: dict[str, bool] = {}
 _GROUP_MEMBER_PLANS: dict[str, str] = {}
+_PLAN_EPOCHS: dict[str, int] = {}
 _REJECTED_PLANS: dict[str, bool] = {}
 _PLAN_PARTNER_SPEC: dict[str, dict] = {}
 
@@ -597,6 +598,23 @@ def get_plan_group_id(plan_id: str, payload: dict | None = None) -> str | None:
             return gid
     with _PLAN_META_LOCK:
         return _GROUP_MEMBER_PLANS.get(str(plan_id or ""))
+
+
+def mark_plan_epoch(plan_id: str, epoch: int) -> None:
+    if not plan_id or isinstance(epoch, bool):
+        return
+    with _PLAN_META_LOCK:
+        _bounded_put(_PLAN_EPOCHS, str(plan_id), int(epoch))
+
+
+def get_plan_epoch(plan_id: str, payload: dict | None = None) -> int | None:
+    if isinstance(payload, dict):
+        raw = payload.get("stop_epoch")
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return int(raw)
+    with _PLAN_META_LOCK:
+        val = _PLAN_EPOCHS.get(str(plan_id or ""))
+        return int(val) if val is not None else None
 
 
 def mark_plan_rejected(plan_id: str) -> None:

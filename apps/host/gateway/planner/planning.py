@@ -37,6 +37,7 @@ from .state import (
     facade,
     get_stop_epoch,
     mark_plan_dry_run_only,
+    mark_plan_epoch,
     mark_plan_rejected,
     new_id,
     parse_ik_advice,
@@ -378,6 +379,7 @@ def plan_targets(body):
     """One planning route for one or many tip points (B601 or SO-101)."""
     if not isinstance(body, dict):
         raise GatewayError("body must be a JSON object", 400)
+    plan_epoch = get_stop_epoch()
     execute_flag = cfg("EXECUTE")
     has_pose_override = (
         body.get("pose") is not None
@@ -425,6 +427,8 @@ def plan_targets(body):
                 except GatewayError:
                     mark_plan_rejected(plan_id)
                     raise
+                payload["stop_epoch"] = plan_epoch
+                mark_plan_epoch(plan_id, plan_epoch)
                 if has_pose_override:
                     payload["dry_run_only"] = True
                     mark_plan_dry_run_only(plan_id)
@@ -439,6 +443,8 @@ def plan_targets(body):
                     raise GatewayError(str(error), 422) from error
                 inter_arm = _check_partner_static_clearance(body, spec.arm_id, payload)
                 plan_id = new_id()
+                payload["stop_epoch"] = plan_epoch
+                mark_plan_epoch(plan_id, plan_epoch)
                 if has_pose_override:
                     payload["dry_run_only"] = True
                     mark_plan_dry_run_only(plan_id)
@@ -504,6 +510,7 @@ def plan_targets(body):
                 mark_plan_rejected(plan_id)
                 raise
             remember_plan_partner_spec(plan_id, body["partner_static_q"])
+        mark_plan_epoch(plan_id, plan_epoch)
         if has_pose_override:
             mark_plan_dry_run_only(plan_id)
         summary = res["summary"]
@@ -547,6 +554,8 @@ def plan_targets(body):
 
     inter_arm = _check_partner_static_clearance(body, "b601", payload)
     plan_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
+    payload["stop_epoch"] = plan_epoch
+    mark_plan_epoch(plan_id, plan_epoch)
     if inter_arm is not None and isinstance(body.get("partner_static_q"), dict):
         remember_plan_partner_spec(plan_id, body["partner_static_q"])
     if has_pose_override:
@@ -971,6 +980,8 @@ def home_arm_request(body):
         except GatewayError:
             mark_plan_rejected(plan_id)
             raise
+        payload["stop_epoch"] = start_epoch
+        mark_plan_epoch(plan_id, start_epoch)
         if has_pose_override:
             payload["dry_run_only"] = True
             mark_plan_dry_run_only(plan_id)
@@ -985,6 +996,8 @@ def home_arm_request(body):
             raise GatewayError(str(error), 422) from error
         inter_arm = _check_partner_static_clearance(body, spec.arm_id, payload)
         plan_id = new_id()
+        payload["stop_epoch"] = start_epoch
+        mark_plan_epoch(plan_id, start_epoch)
         if has_pose_override:
             payload["dry_run_only"] = True
             mark_plan_dry_run_only(plan_id)

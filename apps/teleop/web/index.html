@@ -608,15 +608,19 @@
           console.warn("leader serial error:", err);
           setStatus("leader error: " + msg, "bad");
         },
-        onStop: () => {
+        onStop: (releaseResult) => {
           if (myCtrlGen !== controlGen) return;
           controlGen += 1;
           activeControl = null;
           disengageTracking();
-          hudState.textContent = "state: idle";
-          hudState.className = "pill mono";
-          if (!statusBanner.classList.contains("bad")) {
-            setStatus(activePeer ? "watching video" : "idle", activePeer ? "ok" : "");
+          if (releaseResult && releaseResult.ok === false) {
+            showEstopFailed(releaseResult.error || "edge stop failed");
+          } else if (!hasEstopFailedBanner()) {
+            hudState.textContent = "state: idle";
+            hudState.className = "pill mono";
+            if (!statusBanner.classList.contains("bad")) {
+              setStatus(activePeer ? "watching video" : "idle", activePeer ? "ok" : "");
+            }
           }
           renderControls();
         },

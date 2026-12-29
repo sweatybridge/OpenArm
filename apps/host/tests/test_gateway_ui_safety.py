@@ -1731,6 +1731,114 @@ class TestRound4GatewayAndUISafety(unittest.TestCase):
         self.assertIn('CHAT.toolInFlight = true;\n      let res;\n      try {\n        res = await runToolWithPolicy("run_library_item"', live_html)
         self.assertIn('const ac = args.execute === true ? new AbortController() : null;\n  if (ac && typeof LIB !== "undefined") LIB.runningAbort = ac;', live_html)
 
+    def test_r5_p1_creation_stop_epoch_binding_and_cross_arm_forgery_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            fake_b = _sample_b601_traj()
+            fake_s = _sample_so101_traj()
+            fake_s_summary = {"arm": "so101", "duration_s": 1.0, "waypoints": 2}
+
+            # 1. Pre-E-Stop single-arm plan and group MUST be refused (409) after /stop even
+            #    when POST /execute or POST /execute_group omits stop_epoch; shadow=True stays allowed.
+            def _fake_plan_targets(body):
+                pid = planner_server.new_id()
+                (out_dir / f"{pid}.json").write_text(json.dumps(dict(fake_b)), encoding="utf-8")
+                return {"ok": True, "id": pid, "summary": {"duration_s": 1.0, "waypoints": 2}}
+
+            with (
+                mock.patch.object(planner_server, "OUT_DIR", out_dir),
+                mock.patch.object(planner_server, "EXECUTE", True),
+                mock.patch.object(planner_server, "SHADOW", False),
+                mock.patch.object(planner_server, "pg_mirror", return_value=None),
+                mock.patch.object(planner_server, "plan_targets", side_effect=_fake_plan_targets),
+                mock.patch("planner.edge.get_arm_registry", return_value=_two_arm_registry()),
+                mock.patch("planner.groups.get_arm_registry", return_value=_two_arm_registry()),
+                mock.patch.object(multi_arm, "plan_so101_request", side_effect=lambda *_a, **_kw: (dict(fake_s), dict(fake_s_summary))),
+                mock.patch.object(multi_arm, "check_inter_arm_trajectories", return_value={"safe": True, "min_clearance_m": 0.2}),
+            ):
+                # Plan single-arm SO-101 trajectory via real plan_targets (outside mock)
+                from planner import planning as planner_planning
+                p_single = planner_planning.plan_targets({
+                    "arm": "so101",
+                    "targets": [{"tip": [0.2, 0.0, 0.1]}],
+                })
+                # Plan multi-arm group via plan_group_request
+                p_group = planner_server.plan_group_request({
+                    "sync": "rendezvous",
+                    "frame": "arm",
+                    "arms": {
+                        "b601": {"targets": [{"tip": [0.3, 0.0, 0.2]}], "gripper": "none"},
+                        "so101": {"targets": [{"tip": [0.2, 0.0, 0.1]}]},
+                    },
+                })
+                # E-Stop occurs before execute!
+                planner_server.bump_stop_epoch()
+
+                with self.assertRaises(planner_server.GatewayError) as ctx_s:
+                    planner_server.execute_one({"id": p_single["id"]})
+                self.assertEqual(ctx_s.exception.status, 409)
+                self.assertTrue((ctx_s.exception.extra or {}).get("stopped"))
+
+                # Shadow audit of the same pre-E-Stop plan is still permitted
+                sh_s = planner_server.execute_one({"id": p_single["id"], "shadow": True})
+                self.assertTrue(sh_s["ok"] and sh_s["shadow"])
+
+                with self.assertRaises(planner_server.GatewayError) as ctx_g:
+                    planner_server.execute_group_request({"group_id": p_group["group_id"]})
+                self.assertEqual(ctx_g.exception.status, 409)
+                self.assertTrue((ctx_g.exception.extra or {}).get("stopped"))
+
+                # Shadow audit of the same pre-E-Stop group is still permitted
+                sh_g = planner_server.execute_group_request({"group_id": p_group["group_id"], "shadow": True})
+                self.assertTrue(sh_g["ok"] and sh_g["shadow"])
+
+                # 2a. Nested arm mismatch (arms.b601.arm = "so101" or arms.so101.arm = "b601") -> 400
+                with self.assertRaises(planner_server.GatewayError) as ctx_nest1:
+                    planner_server.plan_group_request({
+                        "sync": "simultaneous",
+                        "arms": {
+                            "b601": {"arm": "so101", "targets": [{"tip": [0.22, 0.0, 0.10]}]},
+                            "so101": {"targets": [{"tip": [0.22, 0.0, 0.10]}]},
+                        },
+                    })
+                self.assertEqual(ctx_nest1.exception.status, 400)
+
+                with self.assertRaises(planner_server.GatewayError) as ctx_nest2:
+                    planner_server.plan_group_request({
+                        "sync": "simultaneous",
+                        "arms": {
+                            "b601": {"targets": [{"tip": [0.3, 0.0, 0.2]}]},
+                            "so101": {"arm": "b601", "targets": [{"tip": [0.22, 0.0, 0.10]}]},
+                        },
+                    })
+                self.assertEqual(ctx_nest2.exception.status, 400)
+
+            # 2b. Even if planner returns an SO-101 6-DOF trajectory under b601 slot, refuse with 409
+            def _forged_so101_plan(body):
+                pid = planner_server.new_id()
+                (out_dir / f"{pid}.json").write_text(json.dumps(dict(fake_s)), encoding="utf-8")
+                return {"ok": True, "id": pid, "summary": {"duration_s": 1.0, "waypoints": 2}}
+
+            with (
+                mock.patch.object(planner_server, "OUT_DIR", out_dir),
+                mock.patch.object(planner_server, "EXECUTE", True),
+                mock.patch.object(planner_server, "SHADOW", False),
+                mock.patch.object(planner_server, "pg_mirror", return_value=None),
+                mock.patch.object(planner_server, "plan_targets", side_effect=_forged_so101_plan),
+                mock.patch("planner.edge.get_arm_registry", return_value=_two_arm_registry()),
+                mock.patch("planner.groups.get_arm_registry", return_value=_two_arm_registry()),
+                mock.patch.object(multi_arm, "plan_so101_request", side_effect=lambda *_a, **_kw: (dict(fake_s), dict(fake_s_summary))),
+            ):
+                with self.assertRaises(planner_server.GatewayError) as ctx_kind:
+                    planner_server.plan_group_request({
+                        "sync": "simultaneous",
+                        "arms": {
+                            "b601": {"targets": [{"tip": [0.3, 0.0, 0.2]}]},
+                            "so101": {"targets": [{"tip": [0.22, 0.0, 0.10]}]},
+                        },
+                    })
+                self.assertEqual(ctx_kind.exception.status, 409)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -271,11 +271,22 @@ BEGIN
   END IF;
 
   IF sha IS NULL THEN
-    UPDATE evidence.execution
-       SET status = 'dead',
-           error = COALESCE(p_response->>'error', 'no telemetry after play'),
-           updated_at = now()
-     WHERE exec_id = p_exec_id AND status IN ('pending','playing');
+    IF ex.status = 'playing'
+       AND play_dl IS NOT NULL
+       AND play_dl > now()
+       AND (NOT (p_response ? 'claimed') OR COALESCE((p_response->>'lock_held')::boolean, false)) THEN
+      UPDATE evidence.execution
+         SET error = COALESCE(NULLIF(p_response->>'error', ''), NULLIF(error, ''), 'unverified play lock held until play_deadline'),
+             record_deadline = GREATEST(COALESCE(record_deadline, play_dl), play_dl),
+             updated_at = now()
+       WHERE exec_id = p_exec_id;
+    ELSE
+      UPDATE evidence.execution
+         SET status = 'dead',
+             error = COALESCE(p_response->>'error', 'no telemetry after play'),
+             updated_at = now()
+       WHERE exec_id = p_exec_id AND status IN ('pending','playing');
+    END IF;
     RETURN execution_get(p_exec_id);
   END IF;
 
@@ -1254,7 +1265,10 @@ BEGIN
 
   play := df.seq(
     df.as(df.http(url || '/execute', 'POST', body, '{}'::jsonb, play_tout), 'play'),
-    df.sql(format('SELECT execution_after_play(%L, ($play.body)::jsonb)', p_exec_id))
+    df.sql(format(
+      'SELECT execution_after_play(%L, CASE WHEN COALESCE(($play.ok)::boolean, false) THEN ($play.body)::jsonb ELSE NULL END)',
+      p_exec_id
+    ))
   );
 
   wait := df.loop(df.sleep(greatest(1, COALESCE(p_poll_s, 2))),

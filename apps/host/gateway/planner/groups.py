@@ -23,10 +23,12 @@ from .state import (
     check_stop_epoch,
     current_pg_mirror,
     facade,
+    get_plan_epoch,
     get_stop_epoch,
     is_plan_dry_run_only,
     is_plan_rejected,
     mark_plan_dry_run_only,
+    mark_plan_epoch,
     mark_plan_group_member,
     mark_plan_rejected,
     new_id,
@@ -234,6 +236,7 @@ def plan_group_request(body):
     if not math.isfinite(min_clearance_m) or min_clearance_m < 0.0:
         raise GatewayError("'min_clearance_m' must be a non-negative finite number")
 
+    plan_epoch = get_stop_epoch()
     reg = get_arm_registry()
     base_poses_override = body.get("base_poses") if isinstance(body.get("base_poses"), dict) else {}
     planned_trajs = {}
@@ -261,6 +264,12 @@ def plan_group_request(body):
                                    % (arm_id, ", ".join(sorted(reg))), 404)
             if not isinstance(arm_body, dict):
                 raise GatewayError("arms.%s must be a JSON object" % arm_id)
+            nested_arm = str(arm_body.get("arm") or "").strip()
+            if nested_arm and nested_arm != arm_id:
+                raise GatewayError(
+                    "arms.%s.arm (%r) disagrees with arm key %r" % (arm_id, nested_arm, arm_id),
+                    400,
+                )
             if arm_body.get("pose") is not None or arm_body.get("base_pose") is not None:
                 any_pose_override = True
             spec = reg[arm_id]
@@ -269,6 +278,7 @@ def plan_group_request(body):
 
             if spec.kind == "so101":
                 req_copy = dict(arm_body)
+                req_copy.pop("arm", None)
                 raw_delay = req_copy.pop("start_delay_s", 0.0)
                 if isinstance(raw_delay, bool):
                     raise GatewayError("arms.%s.start_delay_s must be a number" % arm_id)
@@ -294,6 +304,7 @@ def plan_group_request(body):
                 planned_summaries[arm_id] = summary
             else:
                 req_copy = dict(arm_body)
+                req_copy.pop("arm", None)
                 raw_delay = req_copy.pop("start_delay_s", 0.0)
                 raw_grasp_hold = req_copy.pop("grasp_hold_s", 0.0)
                 if isinstance(raw_delay, bool):
@@ -320,6 +331,20 @@ def plan_group_request(body):
                 if res.get("id"):
                     intermediate_plan_ids.append(str(res["id"]))
                 traj_doc = _load_plan_payload(res["id"])
+                got_kind = str(traj_doc.get("arm_kind") or "b601").strip().lower()
+                if got_kind != spec.kind:
+                    raise GatewayError(
+                        "arms.%s planned trajectory arm_kind %r disagrees with expected kind %r"
+                        % (arm_id, got_kind, spec.kind),
+                        409,
+                    )
+                got_ids = traj_doc.get("ids") or []
+                if spec.kind == "b601" and len(got_ids) != 7:
+                    raise GatewayError(
+                        "arms.%s planned trajectory has %d joint ids (expected 7 for b601)"
+                        % (arm_id, len(got_ids)),
+                        409,
+                    )
                 if grasp_hold_s > 0.0:
                     try:
                         traj_doc = so101_ik.insert_dwell_at_grasp(traj_doc, grasp_hold_s)
@@ -404,6 +429,7 @@ def plan_group_request(body):
     group_id = new_id()
     for tdoc in planned_trajs.values():
         tdoc["group_id"] = group_id
+        tdoc["stop_epoch"] = plan_epoch
         if any_pose_override:
             tdoc["dry_run_only"] = True
     plan_ids = {arm_id: new_id() for arm_id in planned_trajs}
@@ -444,6 +470,7 @@ def plan_group_request(body):
             "align": align_mode,
             "frame": frame,
             "created_at": time.time(),
+            "stop_epoch": plan_epoch,
             "base_poses": resolved_base_poses,
             "plans": plan_ids,
             "summaries": planned_summaries,
@@ -454,8 +481,10 @@ def plan_group_request(body):
         _persist_group_record(group_id, record)
         rv_id = record.get("rendezvous_id")
 
+    mark_plan_epoch(group_id, plan_epoch)
     for pid in plan_ids.values():
         mark_plan_group_member(pid, group_id)
+        mark_plan_epoch(pid, plan_epoch)
     if any_pose_override:
         mark_plan_dry_run_only(group_id)
         for pid in plan_ids.values():
@@ -567,11 +596,18 @@ def execute_group_request(body):
         is_plan_dry_run_only(pid, arm_trajs[aid]) for aid, pid in record["plans"].items()
     ):
         raise GatewayError(
-            "plan group %s was created with a synthetic 'pose' override and is dry-run only" % group_id,
+            "plan group %s was created with a synthetic 'pose' or 'base_poses' override and is dry-run only" % group_id,
             409,
         )
 
     start_epoch = get_stop_epoch()
+    plan_epochs = [get_plan_epoch(group_id, record)] + [
+        get_plan_epoch(pid, arm_trajs[aid]) for aid, pid in record["plans"].items()
+    ]
+    for pe in plan_epochs:
+        if pe is not None:
+            check_stop_epoch(pe, context="group %s" % group_id)
+            start_epoch = pe
     req_epoch = body.get("stop_epoch")
     if req_epoch is not None:
         if isinstance(req_epoch, bool) or not isinstance(req_epoch, int):
