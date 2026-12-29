@@ -275,6 +275,16 @@ def plan_group_request(body):
             spec = reg[arm_id]
             base_pose = multi_arm.parse_base_pose(base_poses_override.get(arm_id), spec.base_pose)
             resolved_base_poses[arm_id] = list(base_pose)
+            raw_arm_frame = arm_body.get("frame")
+            if raw_arm_frame is not None and not isinstance(raw_arm_frame, str):
+                raise GatewayError("arms.%s.frame must be 'world' or 'arm'" % arm_id, 400)
+            arm_frame = (
+                raw_arm_frame.strip().lower()
+                if isinstance(raw_arm_frame, str) and raw_arm_frame.strip()
+                else frame
+            )
+            if arm_frame not in ("world", "arm"):
+                raise GatewayError("arms.%s.frame must be 'world' or 'arm'" % arm_id, 400)
 
             if spec.kind == "so101":
                 req_copy = dict(arm_body)
@@ -288,7 +298,7 @@ def plan_group_request(body):
                     raise GatewayError("arms.%s.start_delay_s must be a number" % arm_id) from error
                 if not math.isfinite(delay_s) or not (0.0 <= delay_s <= 120.0):
                     raise GatewayError("arms.%s.start_delay_s must be in [0, 120]" % arm_id)
-                req_copy.setdefault("frame", frame)
+                req_copy["frame"] = arm_frame
                 req_copy["base_pose"] = list(base_pose)
                 try:
                     traj_doc, summary = multi_arm.plan_so101_request(req_copy, spec)
@@ -326,7 +336,7 @@ def plan_group_request(body):
                 if not math.isfinite(grasp_hold_s) or not (0.0 <= grasp_hold_s <= 120.0):
                     raise GatewayError("arms.%s.grasp_hold_s must be in [0, 120]" % arm_id)
                 req_copy["targets"] = multi_arm.convert_targets_frame(
-                    arm_body.get("targets") or [], frame, base_pose
+                    arm_body.get("targets") or [], arm_frame, base_pose
                 )
                 req_copy.pop("frame", None)
                 req_copy.pop("base_pose", None)
@@ -620,6 +630,15 @@ def execute_group_request(body):
 
     so101_fast = parse_optional_bool(body, "fast", default=False)
     so101_speed = parse_optional_speed(body, "speed")
+    sync_mode = str(record.get("sync") or "simultaneous").strip().lower()
+    if sync_mode == "simultaneous" and (
+        so101_fast or (so101_speed is not None and abs(so101_speed - 1.0) > 1e-6)
+    ):
+        raise GatewayError(
+            "single-arm 'speed'/'fast' scaling is forbidden for sync='simultaneous' groups "
+            "(invalidates time-synchronized inter-arm collision checks)",
+            400,
+        )
     b601_query = _b601_play_query(body) if any(s.kind != "so101" for s in arm_specs.values()) else ""
 
     def query_for(spec: multi_arm.ArmSpec) -> str:

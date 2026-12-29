@@ -394,6 +394,16 @@ def plan_targets(body):
     if arm_id:
         spec = get_arm_spec(arm_id)
         if spec.kind == "so101":
+            raw_so101_frame = body.get("frame")
+            if raw_so101_frame is not None and not isinstance(raw_so101_frame, str):
+                raise GatewayError("'frame' must be 'world' or 'arm'", 400)
+            so101_frame = (
+                raw_so101_frame.strip().lower()
+                if isinstance(raw_so101_frame, str) and raw_so101_frame.strip()
+                else "arm"
+            )
+            if so101_frame not in ("arm", "world"):
+                raise GatewayError("'frame' must be 'world' or 'arm'", 400)
             started = time.time()
             mirror = current_pg_mirror()
             pg_plan_res = None
@@ -403,7 +413,7 @@ def plan_targets(body):
                     if pose is None:
                         pose = multi_arm.dump_arm_pose(spec)
                     opts = dict(body.get("options")) if isinstance(body.get("options"), dict) else {}
-                    opts["frame"] = str(body.get("frame") or "arm").lower()
+                    opts["frame"] = so101_frame
                     opts["base_pose"] = list(multi_arm.parse_base_pose(body.get("base_pose"), spec.base_pose))
                     if body.get("start_delay_s") is not None and "start_delay_s" not in opts:
                         opts["start_delay_s"] = body["start_delay_s"]
@@ -439,7 +449,7 @@ def plan_targets(body):
                 location, size = "pg:evidence.plan/%s" % plan_id, 0
             else:
                 try:
-                    payload, summary = multi_arm.plan_so101_request(body, spec)
+                    payload, summary = multi_arm.plan_so101_request({**body, "frame": so101_frame}, spec)
                 except (ValueError, RuntimeError) as error:
                     raise GatewayError(str(error), 422) from error
                 inter_arm = _check_partner_static_clearance(body, spec.arm_id, payload)
@@ -469,7 +479,14 @@ def plan_targets(body):
             return resp
     b601_arm_id = arm_id or str(cfg("PG_ARM") or "b601")
     targets, gripper = compact_targets(body)
-    frame = str(body.get("frame") or "arm").strip().lower()
+    raw_frame = body.get("frame")
+    if raw_frame is not None and not isinstance(raw_frame, str):
+        raise GatewayError("'frame' must be 'world' or 'arm'", 400)
+    frame = (
+        raw_frame.strip().lower()
+        if isinstance(raw_frame, str) and raw_frame.strip()
+        else "arm"
+    )
     if frame not in ("arm", "world"):
         raise GatewayError("'frame' must be 'world' or 'arm'", 400)
     if frame == "world" or body.get("base_pose") is not None:

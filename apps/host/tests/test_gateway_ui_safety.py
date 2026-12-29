@@ -2089,6 +2089,138 @@ class TestRound4GatewayAndUISafety(unittest.TestCase):
         self.assertIsNone(err_so)
         self.assertAlmostEqual(prep_so["plan_req"]["options"]["min_z"], 0.055, places=4)
 
+    def test_r8_p1_simultaneous_speed_refusal_and_per_arm_frame_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            reg = dict(_two_arm_registry())
+            reg["b601_right"] = multi_arm.ArmSpec(
+                arm_id="b601_right",
+                kind="b601",
+                edge_url="http://127.0.0.1:18089",
+                base_pose=(0.55, 0.0, 0.0, 0.0, 0.0, 0.0),
+            )
+            fake_b = _sample_b601_traj()
+            fake_s = _sample_so101_traj()
+            fake_s_summary = {"arm": "so101", "duration_s": 1.0, "waypoints": 2}
+            seen_b_targets: list[dict] = []
+            seen_so_frames: list[str] = []
+
+            class _CaptureFilePlanner:
+                Options = planner_server._GatewayOptions
+
+                class PlanError(Exception):
+                    pass
+
+                @staticmethod
+                def plan(_pose, target, _opts):
+                    seen_b_targets.append(dict(target))
+                    return dict(fake_b), {"duration_s": 1.0, "waypoints": 2}
+
+                @staticmethod
+                def plan_sequence(_pose, targets, _opts):
+                    seen_b_targets.extend(dict(t) for t in targets)
+                    return dict(fake_b), {"duration_s": 1.0, "waypoints": 2, "markers": len(targets)}
+
+            def _capture_so101(req_body, _spec):
+                seen_so_frames.append(str(req_body.get("frame")))
+                return dict(fake_s), dict(fake_s_summary)
+
+            with (
+                mock.patch.object(planner_server, "OUT_DIR", out_dir),
+                mock.patch.object(planner_server, "EXECUTE", True),
+                mock.patch.object(planner_server, "SHADOW", False),
+                mock.patch.object(planner_server, "pg_mirror", return_value=None),
+                mock.patch.object(
+                    planner_server,
+                    "dump_pose",
+                    return_value={"ids": [1, 2, 3, 4, 5, 6, 7], "q": [0.0, 0.3, 0.4, 0.0, 0.2, 0.0, 2.0]},
+                ),
+                mock.patch("planner.planning._file_planner", return_value=_CaptureFilePlanner),
+                mock.patch("planner.edge.get_arm_registry", return_value=reg),
+                mock.patch("planner.groups.get_arm_registry", return_value=reg),
+                mock.patch.object(multi_arm, "plan_so101_request", side_effect=_capture_so101),
+                mock.patch.object(multi_arm, "check_inter_arm_trajectories", return_value={"safe": True, "min_clearance_m": 0.25}),
+            ):
+                # 1a. Per-arm B601 frame='world' under top-level frame='arm' MUST transform (0.85 -> 0.30).
+                seen_b_targets.clear()
+                seen_so_frames.clear()
+                grp_sim = planner_server.plan_group_request({
+                    "sync": "simultaneous",
+                    "frame": "arm",
+                    "arms": {
+                        "b601_right": {
+                            "frame": "world",
+                            "targets": [{"tip": [0.85, 0.0, 0.20]}],
+                            "tip_offset_m": 0.035,
+                            "gripper": "none",
+                        },
+                        "so101": {"targets": [{"tip": [0.20, 0.0, 0.10]}]},
+                    },
+                })
+                self.assertTrue(grp_sim["ok"])
+                self.assertAlmostEqual(seen_b_targets[0]["point"][0], 0.30, places=4)
+                self.assertEqual(seen_so_frames, ["arm"])
+
+                # 1b. Per-arm B601 frame='arm' under top-level frame='world' MUST NOT transform (stays 0.30),
+                #     and empty arms.so101.frame="" MUST inherit top-level frame='world'.
+                seen_b_targets.clear()
+                seen_so_frames.clear()
+                grp_rv = planner_server.plan_group_request({
+                    "sync": "rendezvous",
+                    "frame": "world",
+                    "arms": {
+                        "b601_right": {
+                            "frame": "arm",
+                            "targets": [{"tip": [0.30, 0.0, 0.20]}],
+                            "tip_offset_m": 0.035,
+                            "gripper": "none",
+                        },
+                        "so101": {"frame": "", "targets": [{"tip": [0.20, 0.0, 0.10]}]},
+                    },
+                })
+                self.assertTrue(grp_rv["ok"])
+                self.assertAlmostEqual(seen_b_targets[0]["point"][0], 0.30, places=4)
+                self.assertEqual(seen_so_frames, ["world"])
+
+                # 1c. Invalid per-arm frame in plan_group_request and single-arm SO-101 plan_targets -> 400.
+                with self.assertRaises(planner_server.GatewayError) as ctx_gf:
+                    planner_server.plan_group_request({
+                        "sync": "simultaneous",
+                        "frame": "world",
+                        "arms": {
+                            "b601_right": {"frame": "base", "targets": [{"tip": [0.30, 0.0, 0.20]}]},
+                            "so101": {"targets": [{"tip": [0.20, 0.0, 0.10]}]},
+                        },
+                    })
+                self.assertEqual(ctx_gf.exception.status, 400)
+
+                with self.assertRaises(planner_server.GatewayError) as ctx_sf:
+                    planner_server.plan_targets({
+                        "arm": "so101",
+                        "frame": "wrold",
+                        "targets": [{"tip": [0.20, 0.0, 0.10]}],
+                    })
+                self.assertEqual(ctx_sf.exception.status, 400)
+
+                # 2. execute_group_request MUST reject speed != 1.0 and fast=True for sync='simultaneous' (400),
+                #    while still allowing them for sync='rendezvous'.
+                with self.assertRaises(planner_server.GatewayError) as ctx_sp:
+                    planner_server.execute_group_request({"group_id": grp_sim["group_id"], "speed": 2.0})
+                self.assertEqual(ctx_sp.exception.status, 400)
+
+                with self.assertRaises(planner_server.GatewayError) as ctx_fa:
+                    planner_server.execute_group_request({"group_id": grp_sim["group_id"], "fast": True})
+                self.assertEqual(ctx_fa.exception.status, 400)
+
+                # Rendezvous group still permits speed=1.5 (mock edge execution).
+                with mock.patch.object(
+                    multi_arm,
+                    "arm_edge_request",
+                    return_value=(200, {"ok": True, "executed": True, "stopped": False, "telemetry": {}}),
+                ):
+                    rv_res = planner_server.execute_group_request({"group_id": grp_rv["group_id"], "speed": 1.5})
+                self.assertTrue(rv_res["ok"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
