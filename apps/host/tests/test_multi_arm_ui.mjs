@@ -62,6 +62,13 @@ test("markers.js supports per-arm tagging, arm-scoped vias, and per-arm clearing
     hidden: false,
     classList: { toggle() {} },
     appendChild(child) { children.push(child); },
+    replaceChildren(...nodes) {
+      children.length = 0;
+      for (const n of nodes) {
+        if (n && Array.isArray(n._children)) children.push(...n._children);
+        else children.push(n);
+      }
+    },
     set innerHTML(v) { if (v === "") children.length = 0; },
   });
   const container = fakeEl();
@@ -70,7 +77,13 @@ test("markers.js supports per-arm tagging, arm-scoped vias, and per-arm clearing
     setTimeout() { return 0; },
     RebotVideo: { screenPoint: (_v, _s, u, v) => ({ x: u, y: v }) },
   };
-  globalThis.document = { createElement: () => fakeEl() };
+  globalThis.document = {
+    createElement: () => fakeEl(),
+    createDocumentFragment: () => {
+      const frag = { _children: [], appendChild(c) { frag._children.push(c); } };
+      return frag;
+    },
+  };
 
   delete require.cache[require.resolve(path.join(WEB_DIR, "markers.js"))];
   const MarkerSequence = require(path.join(WEB_DIR, "markers.js"));

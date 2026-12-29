@@ -117,23 +117,19 @@
     let src = document.createElement("canvas");
     src.width = width;
     src.height = height;
-    src.getContext("2d").putImageData(new ImageData(pixels, width, height), 0, 0);
-    let w = width;
-    let h = height;
-    for (let i = 0; i < steps; i += 1) {
-      const dst = document.createElement("canvas");
-      dst.width = h;
-      dst.height = w;
-      const ctx = dst.getContext("2d");
-      ctx.translate(h, 0);
-      ctx.rotate(Math.PI / 2);
-      ctx.drawImage(src, 0, 0);
-      src = dst;
-      const swap = w;
-      w = h;
-      h = swap;
-    }
-    return { data: src.getContext("2d").getImageData(0, 0, w, h).data, width: w, height: h };
+    src.getContext("2d", { willReadFrequently: true }).putImageData(new ImageData(pixels, width, height), 0, 0);
+    const odd = (steps % 2) === 1;
+    const w = odd ? height : width;
+    const h = odd ? width : height;
+    const dst = document.createElement("canvas");
+    dst.width = w;
+    dst.height = h;
+    const ctx = dst.getContext("2d", { willReadFrequently: true });
+    if (steps === 1) { ctx.translate(w, 0); ctx.rotate(Math.PI / 2); }
+    else if (steps === 2) { ctx.translate(w, h); ctx.rotate(Math.PI); }
+    else if (steps === 3) { ctx.translate(0, h); ctx.rotate(-Math.PI / 2); }
+    ctx.drawImage(src, 0, 0);
+    return { data: ctx.getImageData(0, 0, w, h).data, width: w, height: h };
   }
 
   function solveTagDetailed(pixels, width, height, calibration, markerOrMarkers, planeZ, turn) {

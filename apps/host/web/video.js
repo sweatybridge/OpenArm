@@ -40,14 +40,18 @@
     };
   }
 
+  function screenPointWithRects(frame, hostRect, u, v) {
+    if (!frame || !hostRect) return null;
+    return {
+      x: frame.offsetX - hostRect.left + u * frame.scale,
+      y: frame.offsetY - hostRect.top + v * frame.scale,
+    };
+  }
+
   function screenPoint(video, stage, u, v) {
     const frame = placement(video);
     if (!frame) return null;
-    const host = stage.getBoundingClientRect();
-    return {
-      x: frame.offsetX - host.left + u * frame.scale,
-      y: frame.offsetY - host.top + v * frame.scale,
-    };
+    return screenPointWithRects(frame, stage.getBoundingClientRect(), u, v);
   }
 
   function drawFrame(video) {
@@ -61,12 +65,26 @@
     return canvas;
   }
 
+  let readbackCanvas = null;
+  let readbackCtx = null;
+
   function grabImageData(video) {
-    const canvas = drawFrame(video);
+    const width = video.videoWidth;
+    const height = video.videoHeight;
+    if (!width || !height) throw new Error("the camera has no frame yet");
+    if (!readbackCanvas) {
+      readbackCanvas = document.createElement("canvas");
+      readbackCtx = readbackCanvas.getContext("2d", { willReadFrequently: true });
+    }
+    if (readbackCanvas.width !== width || readbackCanvas.height !== height) {
+      readbackCanvas.width = width;
+      readbackCanvas.height = height;
+    }
+    readbackCtx.drawImage(video, 0, 0, width, height);
     return {
-      data: canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data,
-      width: canvas.width,
-      height: canvas.height,
+      data: readbackCtx.getImageData(0, 0, width, height).data,
+      width: width,
+      height: height,
     };
   }
 
@@ -79,26 +97,16 @@
     return { blob: blob, width: canvas.width, height: canvas.height };
   }
 
-  if (typeof window !== "undefined") {
-    window.RebotVideo = {
-      placement: placement,
-      videoPoint: videoPoint,
-      viewportPoint: viewportPoint,
-      screenPoint: screenPoint,
-      drawFrame: drawFrame,
-      grabImageData: grabImageData,
-      grabBlob: grabBlob,
-    };
-  }
-  if (typeof module !== "undefined" && module.exports) {
-    module.exports = {
-      placement: placement,
-      videoPoint: videoPoint,
-      viewportPoint: viewportPoint,
-      screenPoint: screenPoint,
-      drawFrame: drawFrame,
-      grabImageData: grabImageData,
-      grabBlob: grabBlob,
-    };
-  }
+  const api = {
+    placement: placement,
+    videoPoint: videoPoint,
+    viewportPoint: viewportPoint,
+    screenPoint: screenPoint,
+    screenPointWithRects: screenPointWithRects,
+    drawFrame: drawFrame,
+    grabImageData: grabImageData,
+    grabBlob: grabBlob,
+  };
+  if (typeof window !== "undefined") window.RebotVideo = api;
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
 })();

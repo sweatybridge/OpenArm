@@ -30,6 +30,7 @@ async def handle_live(request: web.Request) -> web.StreamResponse:
 
 
 WEB_JS_ASSETS = frozenset({
+    "common.css",
     "viewer.js", "api.js", "video.js", "reach-config.js", "geometry.js",
     "b601-model.js", "so101-model.js", "reach.js", "aruco.js", "markers.js",
     "height.js", "locate.js", "ekf.js", "stream.js", "chat-context.js",
@@ -272,8 +273,9 @@ async def handle_web_js(request: web.Request) -> web.StreamResponse:
     script = WEB_DIR / name
     if not script.is_file():
         return web.Response(text="%s is missing next to capture_server.py" % name, status=500)
+    ctype = "text/css" if name.endswith(".css") else "text/javascript"
     return web.Response(text=script.read_text(encoding="utf-8"),
-                        content_type="text/javascript",
+                        content_type=ctype,
                         headers={"Cache-Control": "no-store"})
 
 

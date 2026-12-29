@@ -307,7 +307,11 @@
   /* -------------------------------------------- 3D heightfield helpers */
 
   function decodeBase64Bytes(b64) {
+    if (typeof window !== "undefined" && window.ReachGeometry && window.ReachGeometry.decodeBase64Bytes) {
+      return window.ReachGeometry.decodeBase64Bytes(b64);
+    }
     if (typeof b64 !== "string" || !b64.length) return new Uint8Array(0);
+    if (typeof Uint8Array.fromBase64 === "function") return Uint8Array.fromBase64(b64);
     if (typeof atob === "function") {
       const bin = atob(b64);
       const out = new Uint8Array(bin.length);
@@ -540,8 +544,21 @@
       topZoom = 1.0;
     }
 
+    let cachedCssSize = null;
+    if (typeof ResizeObserver === "function") {
+      new ResizeObserver((entries) => {
+        const cr = entries[0] && entries[0].contentRect;
+        if (cr && cr.width > 0 && cr.height > 0) {
+          cachedCssSize = { width: cr.width, height: cr.height };
+        }
+      }).observe(canvas);
+    }
+
     function sizeCanvas() {
-      const rect = canvas.getBoundingClientRect();
+      const rect = cachedCssSize || canvas.getBoundingClientRect();
+      if (!cachedCssSize && rect.width > 0 && rect.height > 0) {
+        cachedCssSize = { width: rect.width, height: rect.height };
+      }
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const w = Math.max(1, Math.round(rect.width * dpr));
       const h = Math.max(1, Math.round(rect.height * dpr));
@@ -552,6 +569,8 @@
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       return { width: rect.width, height: rect.height };
     }
+
+    let tableIsBlank = false;
 
     function fuseTableTexture(cams, planeZ) {
       const activeSources = [];
@@ -595,13 +614,15 @@
 
       const dst = tableImg.data;
       if (!activeSources.length) {
-        // Clean dark slate table backdrop when no calibrated camera is streaming yet.
-        for (let i = 0; i < dst.length; i += 4) {
-          dst[i] = 20; dst[i + 1] = 25; dst[i + 2] = 32; dst[i + 3] = 255;
+        // Clean dark slate table backdrop drawn once when no calibrated camera is streaming yet.
+        if (!tableIsBlank) {
+          tableCtx.fillStyle = "#141920";
+          tableCtx.fillRect(0, 0, TEX_W, TEX_H);
+          tableIsBlank = true;
         }
-        tableCtx.putImageData(tableImg, 0, 0);
         return 0;
       }
+      tableIsBlank = false;
 
       const count = TEX_W * TEX_H;
       if (activeSources.length === 1) {
@@ -1523,7 +1544,7 @@
       });
     }
 
-    function drawHoverReticle(proj, planeZ) {
+    function drawHoverReticle(proj, planeZ, size) {
       if (!hoverPoint) return;
       const sp = proj.project(hoverPoint);
       if (!sp) return;
@@ -1552,8 +1573,10 @@
         + (objH >= 0.01 ? (" · obj H=" + (objH * 100).toFixed(1) + " cm") : "");
       ctx.font = "600 11px ui-monospace, SFMono-Regular, Consolas, monospace";
       const tw = ctx.measureText(label).width;
-      const bx = clamp(sp.x + 12, 8, canvas.getBoundingClientRect().width - tw - 18);
-      const by = clamp(sp.y - 24, 8, canvas.getBoundingClientRect().height - 26);
+      const cw = (size && size.width) || (cachedCssSize ? cachedCssSize.width : canvas.width);
+      const ch = (size && size.height) || (cachedCssSize ? cachedCssSize.height : canvas.height);
+      const bx = clamp(sp.x + 12, 8, cw - tw - 18);
+      const by = clamp(sp.y - 24, 8, ch - 26);
       ctx.fillStyle = "rgba(11, 13, 16, 0.85)";
       ctx.fillRect(bx, by, tw + 12, 20);
       ctx.fillStyle = "#bae6fd";
@@ -1595,6 +1618,7 @@
     function render(now) {
       rafId = 0;
       if (!active) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       // Cap at ~20 fps so dual video readback + 3D render stays light on CPU.
       if (now && lastDrawAt && (now - lastDrawAt) < 48) {
         rafId = requestAnimationFrame(render);
@@ -1623,7 +1647,7 @@
       drawSecondaryArms(proj, planeZ);
       drawHeightfieldLabels(proj);
       drawMarkers(proj, getMarkers(), planeZ);
-      drawHoverReticle(proj, planeZ);
+      drawHoverReticle(proj, planeZ, size);
       drawClearanceHud(size);
 
       // Subtle footer legend inside the fused canvas.
@@ -1767,6 +1791,14 @@
         topZoom = clamp(topZoom / factor, 0.6, 3.5);
       }
     }, { passive: false });
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible" && active && !rafId) {
+          rafId = requestAnimationFrame(render);
+        }
+      });
+    }
 
     return {
       start: function () {

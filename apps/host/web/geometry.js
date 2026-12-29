@@ -7,6 +7,26 @@
   "use strict";
 
   /* --------------------------------------------------------- 3x3 / 3-vector */
+  function clamp(v, lo, hi) {
+    return Math.max(lo, Math.min(hi, v));
+  }
+
+  function decodeBase64Bytes(b64) {
+    if (typeof b64 !== "string" || !b64.length) return new Uint8Array(0);
+    if (typeof Uint8Array.fromBase64 === "function") return Uint8Array.fromBase64(b64);
+    if (typeof atob === "function") {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+    if (typeof Buffer !== "undefined") {
+      const buf = Buffer.from(b64, "base64");
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    }
+    return new Uint8Array(0);
+  }
+
   function identity() {
     return [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
   }
@@ -307,7 +327,9 @@
 
   if (typeof window !== "undefined") {
     window.ReachGeometry = {
-      identity: identity, matMul: matMul, matVec: matVec, transpose: transpose,
+      clamp: clamp,
+    decodeBase64Bytes: decodeBase64Bytes,
+    identity: identity, matMul: matMul, matVec: matVec, transpose: transpose,
       rpyToMatrix: rpyToMatrix, axisAngle: axisAngle,
       rotationError: rotationError, rotationFromPose: rotationFromPose,
       blendOrientation: blendOrientation,
@@ -319,7 +341,9 @@
   }
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
-      identity: identity, matMul: matMul, matVec: matVec, transpose: transpose,
+      clamp: clamp,
+    decodeBase64Bytes: decodeBase64Bytes,
+    identity: identity, matMul: matMul, matVec: matVec, transpose: transpose,
       rpyToMatrix: rpyToMatrix, axisAngle: axisAngle,
       rotationError: rotationError, rotationFromPose: rotationFromPose,
       blendOrientation: blendOrientation,

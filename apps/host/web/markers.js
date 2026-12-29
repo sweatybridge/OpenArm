@@ -75,7 +75,7 @@
     let calibrating = false;
     let viaMode = false;            // taps attach vias to the last marker
     let generation = 0;             // invalidates a locate that a clear overtook
-    let projectionTimer = 0;
+    // Re-projection is driven by marker edits, resize, and handheld onPose updates (no 30 Hz polling).
 
     function markerArm(marker) {
       return normArmId((marker && (marker.arm || (marker.target && marker.target.arm))) || "b601");
@@ -141,17 +141,18 @@
       return pixelOf(marker, marker.target.tip);
     }
 
-    function scheduleProjection() {
-      if (projectionTimer || !markers.length || !projectPoint) return;
-      projectionTimer = window.setTimeout(() => {
-        projectionTimer = 0;
-        if (markers.length && !calibrating) render();
-      }, 33);
+    function projectToScreen(frame, hostRect, u, v) {
+      if (videoTools.screenPointWithRects && frame && hostRect) {
+        return videoTools.screenPointWithRects(frame, hostRect, u, v);
+      }
+      return videoTools.screenPoint(video, stage, u, v);
     }
 
     function render() {
       if (!container) return;
-      container.innerHTML = "";
+      const frame = videoTools.placement ? videoTools.placement(video) : null;
+      const hostRect = (stage && stage.getBoundingClientRect) ? stage.getBoundingClientRect() : null;
+      const frag = document.createDocumentFragment();
       const prefixed = showArmPrefix();
       const armOrdinals = {};
       markers.forEach((marker) => {
@@ -160,21 +161,20 @@
         const armOrd = armOrdinals[arm];
         const pinLabel = prefixed ? (armPrefix(arm) + armOrd) : String(armOrd);
         const pixel = projectedPixel(marker);
-        const point = videoTools.screenPoint(video, stage, pixel[0], pixel[1]);
+        const point = projectToScreen(frame, hostRect, pixel[0], pixel[1]);
         if (!point) return;
         const pin = document.createElement("div");
         const act = (marker.target && marker.target.action)
           || (armOrd % 2 === 1 ? "grasp" : "release");
         const pinTone = (act === "grasp" || act === "press") ? "half"
           : (act === "release" ? "open" : "via");
-        const armClass = arm !== "b601" ? (" arm-" + arm.replace(/[^a-z0-9_-]/g, "")) : " arm-b601";
+        const armClass = arm !== "b601" ? (" arm-" + arm.replace(/[^a-z0-9_-]/g, "")) : "";
         // Amber for grasp/press, green for release, blue for slide/hover/keep;
         // a red outline marks a B601 target outside the planner's reach gate.
         pin.className = "seq-pin " + pinTone + armClass
           + (arm === "b601" && marker.radius > 0.75 ? " far" : "")
           + (marker.adjusted ? " adjusted" : "");
-        pin.style.left = point.x + "px";
-        pin.style.top = point.y + "px";
+        pin.style.transform = "translate3d(" + point.x + "px," + point.y + "px,0)";
         pin.textContent = pinLabel;
         const defaultLabel = armOrd % 2 === 1 ? "close" : "open";
         const actLabel = (marker.target && marker.target.action) ? marker.target.action : defaultLabel;
@@ -182,26 +182,25 @@
           ? (" · yaw " + Math.round(marker.target.yaw_deg) + "°") : "";
         pin.title = pinLabel + " (" + arm + ") · " + actLabel + yawNote
           + (marker.adjusted ? " · adjusted to reachable point" : "");
-        container.appendChild(pin);
+        frag.appendChild(pin);
         // Via pins: dashed blue, lettered after their marker (1a / B1a / S1a).
         (marker.vias || []).forEach((via, viaIndex) => {
           const viaPixel = pixelOf(via, via.tip);
-          const viaPoint = videoTools.screenPoint(video, stage, viaPixel[0], viaPixel[1]);
+          const viaPoint = projectToScreen(frame, hostRect, viaPixel[0], viaPixel[1]);
           if (!viaPoint) return;
           const viaPin = document.createElement("div");
           viaPin.className = "seq-pin via" + armClass;
-          viaPin.style.left = viaPoint.x + "px";
-          viaPin.style.top = viaPoint.y + "px";
+          viaPin.style.transform = "translate3d(" + viaPoint.x + "px," + viaPoint.y + "px,0)";
           viaPin.textContent = pinLabel + String.fromCharCode(97 + viaIndex);
           viaPin.title = "via " + String.fromCharCode(97 + viaIndex)
             + " to reach " + pinLabel + " (" + arm + ") · pass-through";
-          container.appendChild(viaPin);
+          frag.appendChild(viaPin);
         });
       });
+      container.replaceChildren(frag);
       container.hidden = calibrating;
       container.classList.toggle("disabled", !enabled || busy);
       onRender(markers, !enabled || busy, calibrating);
-      scheduleProjection();
     }
 
     function addTip(tip, meta, pixelHint) {
@@ -456,12 +455,12 @@
       }
     }
 
-    window.addEventListener("resize", render);
     video.addEventListener("loadedmetadata", render);
     video.addEventListener("resize", render);
     if (window.ResizeObserver) {
       new ResizeObserver(render).observe(video);
-      new ResizeObserver(render).observe(stage);
+    } else {
+      window.addEventListener("resize", render);
     }
 
     function updateTip(markerNumber, newTip, armId) {

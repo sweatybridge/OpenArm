@@ -265,7 +265,7 @@
       const size = sizeCanvas();
       context.clearRect(0, 0, size.width, size.height);
       if (!message) return;
-      const box = contentBox();
+      const box = contentBox(size);
       const left = box ? box.left : 0;
       const maxWidth = Math.max(120, (box ? box.width : size.width) - 24);
       context.font = "500 12.5px system-ui, -apple-system, Segoe UI, Roboto, sans-serif";
@@ -290,8 +290,8 @@
       lines.forEach((line, index) => context.fillText(line, x + 11, y + 21 + index * 17));
     }
 
-    function contentBox() {
-      const rect = canvas.getBoundingClientRect();
+    function contentBox(size) {
+      const rect = size || canvas.getBoundingClientRect();
       const width = video.videoWidth;
       const height = video.videoHeight;
       if (!width || !height) return null;
@@ -995,11 +995,12 @@
       if (visible && !isFixed()) draw();
     }
 
-    window.addEventListener("resize", () => { if (visible) draw(); });
     if (window.ResizeObserver) {
       // The log pane can grow and shrink the stage; the canvas backing store
       // and the letterboxed content box change with it.
       new ResizeObserver(() => { if (visible) draw(); }).observe(canvas);
+    } else {
+      window.addEventListener("resize", () => { if (visible) draw(); });
     }
     video.addEventListener("loadedmetadata", () => {
       if (!visible && !trackWhenHidden) return;

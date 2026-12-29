@@ -327,7 +327,11 @@
   ].join("\n");
 
   function decodeBase64Bytes(b64) {
+    if (typeof window !== "undefined" && window.ReachGeometry && window.ReachGeometry.decodeBase64Bytes) {
+      return window.ReachGeometry.decodeBase64Bytes(b64);
+    }
     if (typeof b64 !== "string" || !b64.length) return new Uint8Array(0);
+    if (typeof Uint8Array.fromBase64 === "function") return Uint8Array.fromBase64(b64);
     if (typeof atob === "function") {
       const bin = atob(b64);
       const out = new Uint8Array(bin.length);
@@ -483,10 +487,6 @@
       depth: true,
       premultipliedAlpha: true,
       preserveDrawingBuffer: false,
-    }) || glCanvas.getContext("experimental-webgl", {
-      alpha: true,
-      antialias: true,
-      depth: true,
     });
 
     let program = null;

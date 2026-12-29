@@ -7,18 +7,8 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>B601 capture</title>
+<link rel="stylesheet" href="/common.css">
 <style>
-  :root {
-    --bg: #0b0d10;
-    --panel: #14181d;
-    --line: #262c34;
-    --ink: #e8eaed;
-    --dim: #9aa4b2;
-    --accent: #4ea1ff;
-    --good: #45c98a;
-    --warn: #f0b429;
-    --bad: #ff6b6b;
-  }
   * { box-sizing: border-box; }
   html, body { height: 100%; }
   body {
@@ -38,12 +28,7 @@
   }
   .bar { display: flex; align-items: center; gap: 8px; }
   .brand { font-weight: 650; letter-spacing: .01em; font-size: 15px; }
-  .seg { display: inline-flex; align-items: center; background: #0f1318;
-    border: 1px solid var(--line); border-radius: 999px; padding: 2px; gap: 2px; }
-  .seg button { font: inherit; font-size: 11.5px; font-weight: 600; color: var(--dim);
-    background: transparent; border: 0; border-radius: 999px; padding: 3px 9px;
-    cursor: pointer; touch-action: manipulation; }
-  .seg button.on { background: #233042; color: #7cc0ff; }
+  /* .seg, .chip, .height-badge, .seq-pin shared via /common.css */
   .dot {
     width: 9px; height: 9px; border-radius: 50%;
     background: var(--bad); flex: 0 0 auto;
@@ -52,27 +37,9 @@
   .dot.ok { background: var(--good); box-shadow: 0 0 0 3px rgba(69, 201, 138, .12); }
   .dot.wait { background: var(--warn); box-shadow: 0 0 0 3px rgba(240, 180, 41, .12); }
   .server { color: var(--dim); font-size: 13px; }
-  .chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; min-height: 24px; }
-  .chip {
-    font: inherit; font-size: 12px; color: var(--ink);
-    background: #1b2027; border: 1px solid var(--line); border-radius: 999px;
-    padding: 5px 10px; cursor: pointer; touch-action: manipulation;
-  }
-  .chip[disabled] { opacity: .45; }
-  .chip.on { border-color: var(--accent); color: var(--accent); }
-  .chip.warn { border-color: var(--warn); color: var(--warn); }
-  .chip.plain { cursor: default; color: var(--dim); }
+  .chips { margin-top: 8px; min-height: 24px; }
   .chip-group { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
-  .height-badge {
-    flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px;
-    font-size: 12px; font-weight: 650; font-variant-numeric: tabular-nums;
-    color: #04121f; background: var(--accent); border-radius: 999px;
-    padding: 5px 10px; white-space: nowrap;
-    user-select: none; -webkit-user-select: none;
-    transition: background .15s ease, transform .15s ease;
-  }
-  .height-badge::before { content: "⇕"; font-size: 13px; line-height: 1; opacity: .7; }
-  .height-badge.adjusting { background: var(--warn); transform: scale(1.06); }
+  .height-badge { flex: 0 0 auto; }
   @media (max-width: 430px) {
     .brand small { display: none; }
     .server { font-size: 12px; }
@@ -86,38 +53,7 @@
   }
   #stage.adjusting { cursor: ns-resize; }
   #video { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
-  #reachCanvas {
-    position: absolute; inset: 0; width: 100%; height: 100%; display: none;
-    pointer-events: none; z-index: 5;
-  }
-  #reachCanvas.on { display: block; }
-  #markers {
-    position: absolute; inset: 0; pointer-events: none; z-index: 6;
-  }
-  #markers[hidden] { display: none; }
-  #markers.disabled { opacity: .5; }
-  .seq-pin {
-    position: absolute; width: 30px; height: 30px; margin: -15px 0 0 -15px;
-    border: 2px solid var(--good); border-radius: 50%;
-    background: rgba(11, 13, 16, .55); color: var(--good);
-    font-size: 14px; font-weight: 700; line-height: 1;
-    display: flex; align-items: center; justify-content: center;
-    box-shadow: 0 0 0 1px rgba(0, 0, 0, .6), 0 2px 8px rgba(0, 0, 0, .45);
-    text-shadow: 0 1px 2px rgba(0, 0, 0, .9);
-  }
-  .seq-pin.half { border-color: var(--warn); color: var(--warn); }
-  .seq-pin.open { border-color: var(--good); color: var(--good); }
-  .seq-pin.far { outline: 2px solid var(--bad); outline-offset: 2px; }
-  .seq-pin.adjusted { outline: 2px solid #56d4ff; outline-offset: 2px; }
-  .seq-pin.via {
-    border-color: var(--accent); color: var(--accent); border-style: dashed;
-    width: 26px; height: 26px; margin: -13px 0 0 -13px; font-size: 11px;
-  }
-  #hint {
-    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-    text-align: center; padding: 24px; color: var(--dim); font-size: 14px; pointer-events: none;
-  }
-  #hint[hidden] { display: none; }
+  #hint { padding: 24px; font-size: 14px; }
 
   #log {
     flex: 0 0 auto; max-height: 32px; overflow: hidden; cursor: pointer;
@@ -141,9 +77,15 @@
     display: grid; gap: 8px;
   }
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-  .row[hidden] { display: none; }
   .drawer { display: grid; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
-  .drawer[hidden] { display: none; }
+  details.more-drawer > summary {
+    list-style: none; display: inline-flex; align-items: center; justify-content: center;
+    font: inherit; font-size: 13px; font-weight: 500; border-radius: 10px; padding: 7px 12px;
+    border: 1px solid var(--line); background: var(--surface); color: var(--dim);
+    cursor: pointer; touch-action: manipulation; user-select: none;
+  }
+  details.more-drawer > summary::-webkit-details-marker { display: none; }
+  details.more-drawer[open] > summary { color: var(--ink); border-color: var(--accent); }
   button.action {
     font: inherit; font-weight: 600; border-radius: 12px; padding: 13px 16px;
     border: 1px solid var(--line); background: #1b2027; color: var(--ink);
@@ -185,9 +127,9 @@
 <main>
   <div id="stage">
     <video id="video" playsinline muted autoplay></video>
-    <canvas id="reachCanvas" aria-hidden="true"></canvas>
-    <div id="markers" aria-hidden="true"></div>
-    <div id="hint">Tap <strong>Start streaming</strong> to publish this phone to <code>/live</code>. Tap the preview to place markers, or drag up/down to set height.</div>
+    <canvas id="reachCanvas" class="reach-canvas" aria-hidden="true"></canvas>
+    <div id="markers" class="markers-layer" aria-hidden="true"></div>
+    <div id="hint" class="stage-hint">Tap <strong>Start streaming</strong> to publish this phone to <code>/live</code>. Tap the preview to place markers, or drag up/down to set height.</div>
   </div>
   <div id="log" aria-live="polite" title="Tap to expand or collapse status log"></div>
 </main>
@@ -202,40 +144,39 @@
   <div class="row">
     <button class="action primary" id="start">Start streaming</button>
     <button class="action small estop" id="stopAll" type="button" title="Emergency stop all connected arms">STOP</button>
-    <button class="action small" id="moreBtn" type="button" aria-expanded="false">⋯ More</button>
   </div>
-  <div class="drawer" id="moreDrawer" hidden>
-    <div class="row">
-      <button class="chip" id="camera">Camera: handheld tag</button>
-      <button class="chip" id="reach">Reach: off</button>
-      <button class="chip" id="gripperMode">Gripper: horizontal</button>
-      <button class="chip" id="live">Live preview: off</button>
-      <button class="chip" id="lock">Lock focus: -</button>
-      <button class="chip" id="calib">Calibration mode: off</button>
-      <button class="chip" id="restartCam" hidden>Restart camera</button>
+  <details class="more-drawer" id="moreDrawer">
+    <summary>⋯ More options &amp; help</summary>
+    <div class="drawer">
+      <div class="row">
+        <button class="chip" id="camera">Camera: handheld tag</button>
+        <button class="chip" id="reach">Reach: off</button>
+        <button class="chip" id="gripperMode">Gripper: horizontal</button>
+        <button class="chip" id="live">Live preview: off</button>
+        <button class="chip" id="lock">Lock focus: -</button>
+        <button class="chip" id="calib">Calibration mode: off</button>
+        <button class="chip" id="restartCam" hidden>Restart camera</button>
+      </div>
+      <details>
+        <summary>How to use</summary>
+        <ol>
+          <li><b>Tripod streaming (default).</b> Pick <b>Cam 1</b> or <b>Cam 2</b> at the top and tap
+              <b>Start streaming</b> to publish to <code>/live</code> in one tap.</li>
+          <li><b>Handheld tapping.</b> Keep the base tag in frame and tap the table to place numbered
+              markers; drag up/down to set arm height. Marker actions appear automatically once a
+              marker is placed.</li>
+          <li><b>Move arm</b> runs markers in order (amber odd = close, green even = open).
+              <b>Via</b> adds pass-through waypoints to the last marker; <b>Clear</b> removes the last pin.</li>
+          <li><b>Fixed camera / Calibration.</b> Switch between handheld tag and fixed rig, lock focus,
+              or toggle <b>Calibration mode</b> for checkerboard shots right here in <b>More</b>.</li>
+        </ol>
+      </details>
     </div>
-    <details>
-      <summary>How to use</summary>
-      <ol>
-        <li><b>Tripod streaming (default).</b> Pick <b>Cam 1</b> or <b>Cam 2</b> at the top and tap
-            <b>Start streaming</b> to publish to <code>/live</code> in one tap.</li>
-        <li><b>Handheld tapping.</b> Keep the base tag in frame and tap the table to place numbered
-            markers; drag up/down to set arm height. Marker actions appear automatically once a
-            marker is placed.</li>
-        <li><b>Move arm</b> runs markers in order (amber odd = close, green even = open).
-            <b>Via</b> adds pass-through waypoints to the last marker; <b>Clear</b> removes the last pin.</li>
-        <li><b>Fixed camera / Calibration.</b> Switch between handheld tag and fixed rig, lock focus,
-            or toggle <b>Calibration mode</b> for checkerboard shots right here in <b>More</b>.</li>
-      </ol>
-    </details>
-  </div>
+  </details>
 </footer>
 
 <script src="/api.js"></script>
 <script src="/video.js"></script>
-<!-- viewer.js for TapPlanner.setMode/getMode only: the tap panel and the Rig
-     button it creates belong to the workstation's /live page. -->
-<script src="/viewer.js"></script>
 <script src="/aruco.js"></script>
 <script src="/ekf.js"></script>
 <script src="/geometry.js"></script>
@@ -259,7 +200,6 @@ const shotButton = $("#shot");
 const undoButton = $("#undo");
 const markerActionsRow = $("#markerActions");
 const camSlotSeg = $("#camSlotSeg");
-const moreBtn = $("#moreBtn");
 const moreDrawer = $("#moreDrawer");
 const restartCamButton = $("#restartCam");
 const cameraButton = $("#camera");
@@ -288,6 +228,7 @@ const state = {
   whipUrl: null,
   whipPath: "/whip",
   cameraKey: _initCam,
+  cameraMode: "handheld",
   wake: null,
   calib: false,
   topDown: false,
@@ -381,7 +322,7 @@ function initToken() {
 // fitted rig stays available on the host while handheld keeps using the tag.
 function setCameraMode(mode, announce) {
   const fixed = mode === "fixed";
-  if (window.TapPlanner) TapPlanner.setMode(fixed ? "fixed" : "handheld");
+  state.cameraMode = fixed ? "fixed" : "handheld";
   cameraButton.textContent = "Camera: " + (fixed ? "fixed rig" : "handheld tag");
   cameraButton.classList.toggle("on", fixed);
   if (reachOverlay && reachOverlay.visible) reachOverlay.refresh();
@@ -964,12 +905,13 @@ const reachOverlay = window.ReachOverlay.create({
   token: () => state.token,
   // The Camera chip is the truth for this page: fixed uses the rig, handheld
   // solves the tag. A fitted rig does not force the band into fixed mode.
-  mode: () => (window.TapPlanner ? TapPlanner.getMode() : "handheld"),
+  mode: () => state.cameraMode,
   toolAxis: () => (state.topDown ? "x+" : "current"),
   // The frame is what the camera started at; if that is a quarter turn from the
   // calibration, every pixel drawn has to be mapped into it.
   turn: () => cameraTurn(),
   onStatus: (message, kind) => log(escapeHtml(message), kind),
+  onPose: () => { if (typeof markersOverlay !== "undefined" && markersOverlay.count) markersOverlay.redraw(); },
 });
 
 // No TapPlanner instance here: this page owns its own gestures, and the rig is
@@ -982,7 +924,7 @@ const browserLocate = window.BrowserLocate.create({
   video: video,
   cameraKey: () => state.cameraKey,
   token: () => state.token,
-  mode: () => (window.TapPlanner ? TapPlanner.getMode() : "handheld"),
+  mode: () => state.cameraMode,
   turn: () => cameraTurn(),
   livePose: () => reachOverlay.getPose(),
   onStatus: (message, kind) => log(escapeHtml(message), kind),
@@ -1242,12 +1184,6 @@ if (restartCamButton) {
     startCamera(Boolean(state.pc));
   });
 }
-moreBtn.addEventListener("click", () => {
-  const open = moreDrawer.hidden;
-  moreDrawer.hidden = !open;
-  moreBtn.setAttribute("aria-expanded", String(open));
-  moreBtn.textContent = open ? "✕ Close" : "⋯ More";
-});
 logBox.addEventListener("click", (e) => {
   if (e.target.closest("a")) return;
   logBox.classList.toggle("expanded");
@@ -1312,7 +1248,7 @@ cameraButton.addEventListener("click", () => {
     log("wait for the sequence to finish", "warn");
     return;
   }
-  const next = TapPlanner.getMode() === "fixed" ? "handheld" : "fixed";
+  const next = state.cameraMode === "fixed" ? "handheld" : "fixed";
   setCameraMode(next, true);
   markersOverlay.clear();
 });

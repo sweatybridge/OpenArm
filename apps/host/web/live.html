@@ -4,8 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>B601 live preview</title>
+<link rel="stylesheet" href="/common.css">
 <style>
-  :root { color-scheme: dark; --chat-width: 340px; --head-height: 50px; }
+  :root { --chat-width: 340px; --head-height: 50px; }
   html, body { height: 100%; margin: 0; background: #0b0d10; color: #e8eaed;
     font: 15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
   body { display: flex; flex-direction: row; -webkit-tap-highlight-color: transparent; }
@@ -15,19 +16,7 @@
   #dot { width: 9px; height: 9px; border-radius: 50%; background: #ff6b6b; flex: 0 0 auto; }
   #dot.ok { background: #45c98a; }
   #dot.wait { background: #f0b429; }
-  .chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .chip { font: inherit; font-size: 12px; font-weight: 500; color: #e8eaed;
-    background: #1b2027; border: 1px solid #262c34; border-radius: 999px;
-    padding: 5px 10px; cursor: pointer; touch-action: manipulation; }
-  .chip.on { border-color: #4ea1ff; color: #4ea1ff; }
-  .chip[disabled] { opacity: .45; cursor: default; }
-  .height-badge { display: inline-flex; align-items: center; gap: 5px; font-size: 12px;
-    font-weight: 650; font-variant-numeric: tabular-nums; color: #04121f;
-    background: #4ea1ff; border-radius: 999px; padding: 5px 10px; white-space: nowrap;
-    user-select: none; -webkit-user-select: none;
-    transition: background .15s ease, transform .15s ease; }
-  .height-badge::before { content: "⇕"; font-size: 13px; line-height: 1; opacity: .7; }
-  .height-badge.adjusting { background: #f0b429; transform: scale(1.06); }
+  /* .chips, .chip, .height-badge, .seg, .reach-canvas, .markers-layer, .seq-pin, .stage-hint shared via /common.css */
   #state { color: #9aa4b2; margin-left: auto; font-variant-numeric: tabular-nums;
     font-size: 13px; white-space: nowrap; }
   #stages { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: 1fr;
@@ -46,19 +35,11 @@
     background: #0b0e13; overflow: hidden; touch-action: none; user-select: none; }
   #fusedCanvas { width: 100%; height: 100%; display: block; cursor: grab; }
   #fusedCanvas:active { cursor: grabbing; }
-  .seg { display: inline-flex; align-items: center; background: #0f1318;
-    border: 1px solid #262c34; border-radius: 999px; padding: 2px; gap: 2px; }
-  .seg button { font: inherit; font-size: 11.5px; font-weight: 600; color: #9aa4b2;
-    background: transparent; border: 0; border-radius: 999px; padding: 3px 9px;
-    cursor: pointer; touch-action: manipulation; }
-  .seg button.on { background: #233042; color: #7cc0ff; }
   .pop-wrap { position: relative; display: inline-flex; }
-  .pop-menu { position: absolute; top: calc(100% + 6px); left: 0; z-index: 40;
-    min-width: 205px; padding: 8px; border-radius: 12px;
-    background: rgba(18, 22, 28, 0.96); border: 1px solid #2d3643;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, .55);
-    display: flex; flex-direction: column; gap: 6px; backdrop-filter: blur(8px); }
-  .pop-menu[hidden] { display: none; }
+  .pop-menu { margin: 0; inset: auto; min-width: 205px; padding: 8px; border-radius: 12px;
+    background: rgba(18, 22, 28, 0.96); border: 1px solid #2d3643; color: var(--ink);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, .55); backdrop-filter: blur(8px); }
+  .pop-menu:popover-open { display: flex; flex-direction: column; gap: 6px; }
   .pop-menu .chip, .pop-menu .fused-pill { width: 100%; text-align: left;
     border-radius: 8px; padding: 6px 10px; font-size: 12px; }
   .pop-label { font-size: 10.5px; font-weight: 600; letter-spacing: .04em;
@@ -97,38 +78,13 @@
   .cam-badge .cam-dot.ok { background: #45c98a; }
   .cam-badge .cam-dot.wait { background: #f0b429; }
   video { width: 100%; height: 100%; object-fit: contain; display: block; }
-  .reach-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: none;
-    pointer-events: none; z-index: 5; }
-  .reach-canvas.on { display: block; }
-  .markers-layer { position: absolute; inset: 0; pointer-events: none; z-index: 6; }
-  .markers-layer.disabled { opacity: .5; }
-  .seq-pin {
-    position: absolute; width: 30px; height: 30px; margin: -15px 0 0 -15px;
-    border: 2px solid #45c98a; border-radius: 50%;
-    background: rgba(11, 13, 16, .55); color: #45c98a;
-    font-size: 14px; font-weight: 700; line-height: 1;
-    display: flex; align-items: center; justify-content: center;
-    box-shadow: 0 0 0 1px rgba(0, 0, 0, .6), 0 2px 8px rgba(0, 0, 0, .45);
-    text-shadow: 0 1px 2px rgba(0, 0, 0, .9);
-  }
-  .seq-pin.half { border-color: #f0b429; color: #f0b429; }
-  .seq-pin.arm-so101 { border-radius: 7px; border-color: #38bdf8; color: #38bdf8; font-size: 12.5px; }
-  .seq-pin.arm-so101.half { border-color: #c084fc; color: #c084fc; }
-  .seq-pin.arm-so101.via { border-color: #a78bfa; color: #a78bfa; }
-  .seq-pin.far { outline: 2px solid #ff6b6b; outline-offset: 2px; }
-  .seq-pin.adjusted { outline: 2px solid #56d4ff; outline-offset: 2px; }
-  .seq-pin.via { border-color: #4ea1ff; color: #4ea1ff; border-style: dashed;
-    width: 26px; height: 26px; margin: -13px 0 0 -13px; font-size: 11px; }
+
   .arm-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%;
     background: #64748b; margin-right: 5px; vertical-align: middle; }
   .arm-dot.ok { background: #45c98a; }
   .arm-dot.busy { background: #f0b429; }
   .arm-dot.bad { background: #ff6b6b; }
-  .stage-hint { position: absolute; inset: 0; display: flex; align-items: center;
-    justify-content: center; color: #9aa4b2; text-align: center; padding: 20px;
-    pointer-events: none; font-size: 13.5px; }
-  .stage-hint > span { max-width: 520px; }
-  .stage-hint[hidden] { display: none; }
+
   @media (max-width: 1180px) {
     #stages.dual { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
     #stages.dual.with-fused { grid-template-rows: 1fr 1fr 1.15fr; }
@@ -162,7 +118,7 @@
     touch-action: none; }
   #chatResizer:hover, #chatResizer.dragging { background: #4ea1ff; }
   body.resizing-sidebar { cursor: col-resize; user-select: none; }
-  #chat { flex: 0 0 var(--chat-width); min-height: 0; display: flex;
+  #chat { flex: 0 0 clamp(260px, var(--chat-width), 55vw); min-height: 0; display: flex;
     flex-direction: column; background: #10141a; }
   .chat-head { display: flex; align-items: center; gap: 8px; padding: 9px 12px;
     min-height: var(--head-height); box-sizing: border-box;
@@ -195,7 +151,6 @@
   .msg-acts button.del:hover { border-color: #ff6b6b; color: #ff8c8c; }
   .chat-ctx { display: flex; flex-direction: column; gap: 4px; padding: 6px 12px;
     border-top: 1px solid #1e242c; background: #0e1218; font-size: 11px; color: #8c96a5; }
-  .chat-ctx[hidden] { display: none; }
   .chat-ctx-row { display: flex; align-items: center; justify-content: space-between; gap: 8px;
     font-variant-numeric: tabular-nums; }
   .chat-ctx-pill { font-size: 10px; padding: 1px 6px; border-radius: 999px;
@@ -206,7 +161,6 @@
   .chat-ctx-btn:disabled { opacity: .4; cursor: default; }
   .chat-harness { display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
     padding: 6px 12px; border-bottom: 1px solid #1e242c; background: #0d1117; font-size: 11px; }
-  .chat-harness[hidden] { display: none; }
   .chat-harness select, .chat-harness button { font: inherit; font-size: 11px; padding: 2px 7px;
     border-radius: 6px; border: 1px solid #2b3644; background: #141a22; color: #c7d1de; cursor: pointer; }
   .chat-harness select:hover, .chat-harness button:hover:not(:disabled) { border-color: #4ea1ff; color: #e8eaed; }
@@ -220,7 +174,6 @@
   .msg.tool .tool-ms { margin-left: auto; color: #647182; font-size: 10px; }
   .tool-detail { flex: 1 0 100%; margin-top: 6px; padding-top: 6px; border-top: 1px dashed #252e3a;
     display: flex; flex-direction: column; gap: 6px; cursor: default; }
-  .tool-detail[hidden] { display: none; }
   .tool-detail-lbl { font-size: 10px; text-transform: uppercase; letter-spacing: .05em; color: #7e8a99; }
   .tool-detail pre { margin: 2px 0 0; padding: 6px 8px; border-radius: 6px; background: #0b0f14;
     border: 1px solid #1e2530; color: #b7c2d0; font-size: 10.8px; line-height: 1.35;
@@ -249,7 +202,6 @@
   .retry-btn:hover:not(:disabled) { border-color: #ff6b6b; color: #fff; }
   .chat-steer { display: flex; flex-wrap: wrap; gap: 5px; padding: 5px 12px;
     border-top: 1px solid #1e242c; background: #101722; font-size: 11px; }
-  .chat-steer[hidden] { display: none; }
   .steer-chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px;
     border-radius: 999px; background: #1b2b3f; border: 1px solid #355a85; color: #c9dff7; max-width: 100%; }
   .steer-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
@@ -258,7 +210,6 @@
   .chat-suggest { position: absolute; left: 10px; right: 10px; bottom: 100%; margin-bottom: 4px;
     background: #121820; border: 1px solid #2d3b4d; border-radius: 10px; padding: 4px;
     box-shadow: 0 8px 24px rgba(0, 0, 0, .55); max-height: 220px; overflow-y: auto; z-index: 30; }
-  .chat-suggest[hidden] { display: none; }
   .chat-suggest-item { display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
     width: 100%; text-align: left; font: inherit; font-size: 12px; padding: 5px 8px; border: 0;
     border-radius: 6px; background: transparent; color: #e6edf3; cursor: pointer; }
@@ -267,12 +218,12 @@
   #chatQueueBtn { flex: 0 0 auto; font: inherit; font-size: 11.5px; font-weight: 600;
     padding: 6px 10px; border-radius: 999px; border: 1px solid #355a85; background: #17273a;
     color: #9bc8f7; cursor: pointer; }
-  #chatQueueBtn[hidden] { display: none; }
   #chatQueueBtn:hover:not(:disabled) { border-color: #4ea1ff; color: #e8f3ff; }
   #chatQueueBtn:disabled { opacity: .4; cursor: default; }
-  #frameLightbox { position: fixed; inset: 0; background: rgba(5, 8, 12, .86); z-index: 90;
-    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 20px; }
-  #frameLightbox[hidden] { display: none; }
+  #frameLightbox { border: 0; padding: 20px; background: transparent; color: var(--ink);
+    max-width: 100vw; max-height: 100vh; margin: auto; }
+  #frameLightbox[open] { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; }
+  #frameLightbox::backdrop { background: rgba(5, 8, 12, .86); }
   #frameLightbox img { max-width: 92vw; max-height: 82vh; border-radius: 8px; border: 1px solid #334155; }
   #frameLightbox .lb-cap { color: #c7d1de; font-size: 12.5px; }
   .chat-ctx-track { height: 3px; border-radius: 999px; background: #1c232d; overflow: hidden; }
@@ -334,7 +285,6 @@
   .side-tabs button.on { background: #1f2b3a; color: #e8eaed; }
   #libraryPanel { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 10px 12px;
     display: flex; flex-direction: column; gap: 12px; font-size: 12.5px; }
-  #libraryPanel[hidden], #chatLog[hidden], .chat-input[hidden], #chatCtxBar[hidden], #chatHarnessBar[hidden], #chatSteerBar[hidden] { display: none; }
   .lib-sec-head { display: flex; align-items: center; justify-content: space-between;
     color: #9aa4b2; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
   .lib-list { display: flex; flex-direction: column; gap: 6px; }
@@ -375,7 +325,6 @@
   .lib-status { font-size: 11.5px; color: #9aa4b2; padding: 6px 8px; border-radius: 8px;
     background: #141a22; border: 1px solid #262c34; display: flex; align-items: center;
     justify-content: space-between; gap: 8px; }
-  .lib-status[hidden] { display: none; }
   .lib-status.good { border-color: #246648; color: #45c98a; }
   .lib-status.bad { border-color: #6b2b2b; color: #ff9b9b; }
   .feedback button.save-pill { border-color: #2c4a6b; color: #8fc5ff; }
@@ -411,9 +360,9 @@
       </button>
     </span>
     <span class="pop-wrap">
-      <button class="chip" id="armMenuBtn" type="button" aria-expanded="false"
+      <button class="chip" id="armMenuBtn" type="button" popovertarget="armMenu"
               title="Gripper orientation, jaw width, reach band, and tap mode">Arm: horiz · 20 mm ▾</button>
-      <div class="pop-menu" id="armMenu" hidden>
+      <div class="pop-menu" id="armMenu" popover="auto">
         <div class="pop-label">Arm &amp; Tap</div>
         <button class="chip" id="gripperMode" type="button">Gripper: horizontal</button>
         <button class="chip on" id="gripWidth" type="button"
@@ -465,8 +414,8 @@
             <button id="fused3dBtn" class="on" type="button">3D</button>
           </span>
           <span class="pop-wrap">
-            <button class="fused-pill" id="fusedLayersBtn" type="button" aria-expanded="false">Layers ▾</button>
-            <div class="pop-menu" id="fusedLayersMenu" hidden>
+            <button class="fused-pill" id="fusedLayersBtn" type="button" popovertarget="fusedLayersMenu">Layers ▾</button>
+            <div class="pop-menu" id="fusedLayersMenu" popover="auto">
               <div class="pop-label">3D Layers</div>
               <button class="fused-pill on" id="fusedArmBtn" type="button" title="Toggle between full 3D CAD meshes (SolidWorks STL) and lightweight URDF skeleton">Arm: CAD</button>
               <button class="fused-pill on" id="fusedObjBtn" type="button" title="Toggle live dual-camera 3D object height reconstruction (Visual Hull)">3D Objects: On</button>
@@ -572,10 +521,10 @@
     </div>
   </div>
 </aside>
-<div id="frameLightbox" hidden role="dialog" aria-label="Delivered camera frame preview">
+<dialog id="frameLightbox" aria-label="Delivered camera frame preview">
   <img id="frameLightboxImg" alt="Camera frame sent to model">
   <div id="frameLightboxCap" class="lb-cap"></div>
-</div>
+</dialog>
 <script src="/api.js"></script>
 <script src="/trace.js"></script>
 <script src="/stream.js"></script>
@@ -984,7 +933,10 @@ const reachOverlay = window.ReachOverlay.create({
   token: () => state.token,
   toolAxis: () => currentToolAxis(),
   onStatus: status,
-  onPose: () => renderCamBadges(),
+  onPose: () => {
+    renderCamBadges();
+    if (typeof markersOverlay !== "undefined" && markersOverlay.count) markersOverlay.redraw();
+  },
   poseHint: "Cam 1 has no pose yet: fit a fixed rig (Rig) or switch Cam 1 to handheld with a base tag",
   turn: () => streamTurnFor("cam1"),
 });
@@ -1031,10 +983,19 @@ function renderMarkersOnCam2(entries, disabled, calibrating) {
     lastMarkersCalibrating = Boolean(calibrating);
   }
   if (!markersContainer2) return;
-  markersContainer2.innerHTML = "";
   markersContainer2.hidden = lastMarkersCalibrating;
   markersContainer2.classList.toggle("disabled", lastMarkersDisabled);
-  if (!video2.videoWidth || !video2.videoHeight || !lastRenderedMarkers.length) return;
+  if (!video2.videoWidth || !video2.videoHeight || !lastRenderedMarkers.length) {
+    markersContainer2.replaceChildren();
+    return;
+  }
+  const frame2 = RebotVideo.placement(video2);
+  const hostRect2 = stage2.getBoundingClientRect();
+  if (!frame2) {
+    markersContainer2.replaceChildren();
+    return;
+  }
+  const frag = document.createDocumentFragment();
   const prefixed = Boolean(
     state.multiArm || lastRenderedMarkers.some((m) => m && m.arm && m.arm !== "b601")
   );
@@ -1046,10 +1007,10 @@ function renderMarkersOnCam2(entries, disabled, calibrating) {
     armOrds[arm] = (armOrds[arm] || 0) + 1;
     const armOrd = armOrds[arm];
     const lbl = prefixed ? (armPrefixFor(arm) + armOrd) : String(armOrd);
-    const armClass = arm !== "b601" ? (" arm-" + arm.replace(/[^a-z0-9_-]/g, "")) : " arm-b601";
+    const armClass = arm !== "b601" ? (" arm-" + arm.replace(/[^a-z0-9_-]/g, "")) : "";
     const pixel = reachOverlay2.projectPoint(tip);
     if (!pixel || !Number.isFinite(pixel[0]) || !Number.isFinite(pixel[1])) return;
-    const pt = RebotVideo.screenPoint(video2, stage2, pixel[0], pixel[1]);
+    const pt = RebotVideo.screenPointWithRects(frame2, hostRect2, pixel[0], pixel[1]);
     if (!pt) return;
     const pin = document.createElement("div");
     const act = (marker.target && marker.target.action)
@@ -1059,23 +1020,22 @@ function renderMarkersOnCam2(entries, disabled, calibrating) {
     pin.className = "seq-pin " + pinTone + armClass
       + (arm === "b601" && marker.radius > 0.75 ? " far" : "")
       + (marker.adjusted ? " adjusted" : "");
-    pin.style.left = pt.x + "px";
-    pin.style.top = pt.y + "px";
+    pin.style.transform = "translate3d(" + pt.x + "px," + pt.y + "px,0)";
     pin.textContent = lbl;
-    markersContainer2.appendChild(pin);
+    frag.appendChild(pin);
     (marker.vias || []).forEach((via, viaIndex) => {
       const viaPx = reachOverlay2.projectPoint(via.tip);
       if (!viaPx || !Number.isFinite(viaPx[0]) || !Number.isFinite(viaPx[1])) return;
-      const viaPt = RebotVideo.screenPoint(video2, stage2, viaPx[0], viaPx[1]);
+      const viaPt = RebotVideo.screenPointWithRects(frame2, hostRect2, viaPx[0], viaPx[1]);
       if (!viaPt) return;
       const viaPin = document.createElement("div");
       viaPin.className = "seq-pin via" + armClass;
-      viaPin.style.left = viaPt.x + "px";
-      viaPin.style.top = viaPt.y + "px";
+      viaPin.style.transform = "translate3d(" + viaPt.x + "px," + viaPt.y + "px,0)";
       viaPin.textContent = lbl + String.fromCharCode(97 + viaIndex);
-      markersContainer2.appendChild(viaPin);
+      frag.appendChild(viaPin);
     });
   });
+  markersContainer2.replaceChildren(frag);
 }
 
 // A tap adds a marker (or plans one point), a drag sets the arm's height above
@@ -1263,10 +1223,6 @@ async function locateInCamera(camKey, tap, height) {
   const tip = window.BrowserLocate.tipTarget(ctx.calibration, ctx.T,
     tap.u, tap.v, ctx.config.plane_z, height, ctx.width, ctx.height, ctx.turn);
   return { tip: tip.tip, pixel: tip.pixel, tap: tip.tap, camera: ctx.key };
-}
-
-async function locateHere(tap, height) {
-  return locateInCamera("cam1", tap, height);
 }
 
 async function planFromTap(camKey, tapped) {
@@ -2354,18 +2310,23 @@ function renderSessionPicker() {
   if (!chatSessionSelect) return;
   const ctx = window.RebotChatContext;
   const index = readSessionIndex();
-  chatSessionSelect.innerHTML = "";
-  const curOpt = document.createElement("option");
-  curOpt.value = CHAT.sessionId;
-  const curTitle = ctx ? ctx.deriveSessionTitle(CHAT.uiLog, "Current session") : "Current session";
-  curOpt.textContent = curTitle;
-  chatSessionSelect.appendChild(curOpt);
+  const curTitle = ctx.deriveSessionTitle(CHAT.uiLog, "Current session");
+  const entries = [{ id: CHAT.sessionId, title: curTitle }];
   for (const item of index) {
     if (item.sessionId === CHAT.sessionId) continue;
-    const opt = document.createElement("option");
-    opt.value = item.sessionId;
-    opt.textContent = item.title || item.sessionId;
-    chatSessionSelect.appendChild(opt);
+    entries.push({ id: item.sessionId, title: item.title || item.sessionId });
+  }
+  const sig = entries.map((e) => e.id + ":" + e.title).join("|");
+  if (chatSessionSelect.dataset.sig !== sig) {
+    const frag = document.createDocumentFragment();
+    for (const e of entries) {
+      const opt = document.createElement("option");
+      opt.value = e.id;
+      opt.textContent = e.title;
+      frag.appendChild(opt);
+    }
+    chatSessionSelect.replaceChildren(frag);
+    chatSessionSelect.dataset.sig = sig;
   }
   chatSessionSelect.value = CHAT.sessionId;
   chatSessionSelect.disabled = CHAT.busy;
@@ -2471,7 +2432,11 @@ function openFrameLightbox(url, caption) {
   if (!frameLightbox || !frameLightboxImg) return;
   frameLightboxImg.src = url;
   if (frameLightboxCap) frameLightboxCap.textContent = caption || "";
-  frameLightbox.hidden = false;
+  if (typeof frameLightbox.showModal === "function") {
+    if (!frameLightbox.open) frameLightbox.showModal();
+  } else {
+    frameLightbox.open = true;
+  }
 }
 
 function attachFramesPreview(line, frames) {
@@ -2984,22 +2949,23 @@ function renderContextMeter(streamingChars) {
     + ". Auto-compacts at 85%.";
 }
 
+let _agentToolsChars = -1;
+function agentToolsChars() {
+  if (_agentToolsChars < 0) _agentToolsChars = JSON.stringify(AGENT_TOOLS).length;
+  return _agentToolsChars;
+}
+
 function countFrames(messages) {
-  return window.RebotChatContext
-    ? window.RebotChatContext.countFrames(messages)
-    : 0;
+  return window.RebotChatContext.countFrames(messages);
 }
 
 function estimateTokens(messages) {
-  const overhead = systemPrompt().length + JSON.stringify(AGENT_TOOLS).length;
-  return window.RebotChatContext
-    ? window.RebotChatContext.estimateTokens(messages, overhead)
-    : Math.ceil(overhead / 3.5);
+  const overhead = systemPrompt().length + agentToolsChars();
+  return window.RebotChatContext.estimateTokens(messages, overhead);
 }
 
 function compactHistory(targetTokens, reason) {
-  if (!window.RebotChatContext) return false;
-  const overhead = systemPrompt().length + JSON.stringify(AGENT_TOOLS).length;
+  const overhead = systemPrompt().length + agentToolsChars();
   const res = window.RebotChatContext.compactHistory(CHAT.history, {
     targetTokens: targetTokens,
     overheadChars: overhead,
@@ -3277,7 +3243,7 @@ function updateReasoning(line, text, turn) {
   if (line._uiEntry) {
     line._uiEntry.text = str;
     if (turn) line._uiEntry.turn = turn;
-    scheduleSaveChat();
+    if (!CHAT.busy) scheduleSaveChat();
   }
   const summary = line.querySelector("summary");
   const body = line.querySelector(".text");
@@ -3296,7 +3262,7 @@ function updateReasoning(line, text, turn) {
 function setChatText(line, text) {
   if (line && line._uiEntry) {
     line._uiEntry.text = String(text || "");
-    scheduleSaveChat();
+    if (!CHAT.busy) scheduleSaveChat();
   }
   const body = line && line.querySelector(".text");
   if (body) body.textContent = text;
@@ -3582,7 +3548,8 @@ function grabRawFrame(camKey) {
   return { url: canvas.toDataURL("image/jpeg", 0.90), width: width, height: height, camera: ctx.key };
 }
 
-function grabSmallRawFrame(camKey, maxDim) {
+const _smallFrameScratch = {};
+function _drawSmallRawCanvas(camKey, maxDim) {
   const ctx = cameraContext(camKey || "cam1");
   const vid = ctx.video;
   const vw = vid.videoWidth;
@@ -3592,12 +3559,38 @@ function grabSmallRawFrame(camKey, maxDim) {
   const s = Math.min(1, lim / Math.max(vw, vh));
   const w = Math.max(16, Math.round(vw * s));
   const h = Math.max(16, Math.round(vh * s));
-  const canvas = document.createElement("canvas");
-  canvas.width = w;
-  canvas.height = h;
-  const context = canvas.getContext("2d");
-  context.drawImage(vid, 0, 0, w, h);
-  return { url: canvas.toDataURL("image/jpeg", 0.78), width: w, height: h, camera: ctx.key };
+  let entry = _smallFrameScratch[ctx.key];
+  if (!entry) {
+    const c = document.createElement("canvas");
+    entry = { canvas: c, ctx: c.getContext("2d") };
+    _smallFrameScratch[ctx.key] = entry;
+  }
+  if (entry.canvas.width !== w || entry.canvas.height !== h) {
+    entry.canvas.width = w;
+    entry.canvas.height = h;
+  }
+  entry.ctx.drawImage(vid, 0, 0, w, h);
+  return { canvas: entry.canvas, width: w, height: h, camera: ctx.key };
+}
+
+function grabSmallRawFrame(camKey, maxDim) {
+  const drawn = _drawSmallRawCanvas(camKey, maxDim);
+  if (!drawn) return null;
+  return { url: drawn.canvas.toDataURL("image/jpeg", 0.78), width: drawn.width, height: drawn.height, camera: drawn.camera };
+}
+
+async function grabSmallRawFrameAsync(camKey, maxDim) {
+  const drawn = _drawSmallRawCanvas(camKey, maxDim);
+  if (!drawn) return null;
+  const blob = await new Promise((resolve) => drawn.canvas.toBlob(resolve, "image/jpeg", 0.78));
+  if (!blob) return null;
+  const url = await new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(String(fr.result || ""));
+    fr.onerror = () => reject(fr.error || new Error("blob read failed"));
+    fr.readAsDataURL(blob);
+  });
+  return { url: url, width: drawn.width, height: drawn.height, camera: drawn.camera };
 }
 
 function grabFrame(camKey) {
@@ -3628,21 +3621,7 @@ function grabFrames() {
 // conversation does not turn into megabytes of base64 on every turn.
 function pruneFrames(limit) {
   const max = limit === undefined ? CHAT.maxFrames : limit;
-  if (window.RebotChatContext) {
-    window.RebotChatContext.pruneFrames(CHAT.history, max);
-    return;
-  }
-  const frames = [];
-  CHAT.history.forEach((message, index) => {
-    if (!Array.isArray(message.content)) return;
-    message.content.forEach((part, at) => {
-      if (part && part.type === "image_url") frames.push({ index: index, at: at });
-    });
-  });
-  while (frames.length > max) {
-    const old = frames.shift();
-    CHAT.history[old.index].content[old.at] = { type: "text", text: "(older frame dropped)" };
-  }
+  window.RebotChatContext.pruneFrames(CHAT.history, max);
 }
 
 function parseToolArgs(raw) {
@@ -3720,14 +3699,6 @@ function oneLine(value, limit) {
 function round3(value) {
   const number = Number(value);
   return Number.isFinite(number) ? Math.round(number * 1000) / 1000 : null;
-}
-
-async function loadRigConfig() {
-  const config = await window.RebotConfig.load(() => state.token);
-  if (!Array.isArray(config.T_base_cam)) {
-    throw new Error("no fixed rig is fitted: press Rig on this page, or run calibrate_extrinsics.py --auto");
-  }
-  return config;
 }
 
 const REACH_BAND_CACHE = new Map();
@@ -5503,6 +5474,7 @@ async function sendChat() {
   chatText.value = "";
   updateSendButton();
   const userLine = pushChat("user", text);
+  await new Promise((resolve) => requestAnimationFrame(resolve));
   const content = [{ type: "text", text: text }];
   const frames = grabFrames();
   frames.forEach((f) => content.push({ type: "image_url", image_url: { url: f.url } }));
@@ -5558,9 +5530,9 @@ if (chatCompactBtn) {
   chatCompactBtn.addEventListener("click", manualCompactChat);
 }
 if (frameLightbox) {
-  frameLightbox.addEventListener("click", () => { frameLightbox.hidden = true; });
-  window.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && !frameLightbox.hidden) frameLightbox.hidden = true;
+  frameLightbox.addEventListener("click", () => {
+    if (typeof frameLightbox.close === "function") frameLightbox.close();
+    else frameLightbox.open = false;
   });
 }
 chatText.addEventListener("input", () => {
@@ -6007,15 +5979,6 @@ function initSidebarResizer() {
     try { localStorage.removeItem(SIDEBAR_WIDTH_KEY); } catch (_e) {}
     applySidebarWidth(SIDEBAR_DEFAULT_W, false);
   });
-  window.addEventListener("resize", () => {
-    const cur = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--chat-width"));
-    if (Number.isFinite(cur)) {
-      const clamped = clampSidebarWidth(cur);
-      if (clamped !== cur) {
-        document.documentElement.style.setProperty("--chat-width", clamped + "px");
-      }
-    }
-  });
 }
 
 // Keep corner badge clicks from bubbling into the stage tap/height gesture.
@@ -6025,35 +5988,18 @@ for (const badge of [cam1Badge, cam2Badge]) {
   badge.addEventListener("pointerup", (e) => e.stopPropagation());
 }
 
-// Lightweight click-away popovers for Arm settings & 3D Layers.
-const POPOVERS = [
-  { btn: armMenuBtn, menu: armMenu },
-  { btn: fusedLayersBtn, menu: fusedLayersMenu },
-];
-function closePopovers(except) {
-  for (const p of POPOVERS) {
-    if (!p.menu || p.menu === except) continue;
-    p.menu.hidden = true;
-    if (p.btn) p.btn.setAttribute("aria-expanded", "false");
-  }
-}
-for (const p of POPOVERS) {
-  if (!p.btn || !p.menu) continue;
-  p.btn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    const nextOpen = p.menu.hidden;
-    closePopovers(p.menu);
-    p.menu.hidden = !nextOpen;
-    p.btn.setAttribute("aria-expanded", String(nextOpen));
+// Position native popovers directly below their trigger buttons on open.
+for (const [btn, menu] of [[armMenuBtn, armMenu], [fusedLayersBtn, fusedLayersMenu]]) {
+  if (!btn || !menu) continue;
+  menu.addEventListener("beforetoggle", (ev) => {
+    if (ev.newState !== "open") return;
+    const r = btn.getBoundingClientRect();
+    menu.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 220)) + "px";
+    menu.style.top = (r.bottom + 6) + "px";
   });
-  p.menu.addEventListener("click", (e) => e.stopPropagation());
-  p.menu.addEventListener("pointerdown", (e) => e.stopPropagation());
 }
-document.addEventListener("click", () => closePopovers(null));
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closePopovers(null); });
 
 video2.addEventListener("resize", () => { renderCamBadges(); renderMarkersOnCam2(); });
-window.addEventListener("resize", () => renderMarkersOnCam2());
 
 connectButton.addEventListener("click", () => {
   if (pc || pc2) disconnect();
@@ -6454,6 +6400,7 @@ async function posePollLoop() {
 }
 
 let heightmapInFlight = false;
+let lastHeightmapFrameSig = "";
 async function heightmapPollLoop() {
   if (fusedView && isFusedVisible() && state.showHeightfield
       && document.visibilityState === "visible" && !heightmapInFlight) {
@@ -6462,11 +6409,16 @@ async function heightmapPollLoop() {
     const c2Cfg = cfg && cfg.cameras && cfg.cameras.cam2 ? cfg.cameras.cam2 : null;
     const T1 = reachOverlay.getPose() || (c1Cfg && c1Cfg.T_base_cam) || (cfg && cfg.T_base_cam) || null;
     const T2 = reachOverlay2.getPose() || (c2Cfg && c2Cfg.T_base_cam) || null;
-    if (video.videoWidth && video2.videoWidth && Array.isArray(T1) && Array.isArray(T2)) {
-      const f1 = grabSmallRawFrame("cam1", 960);
-      const f2 = grabSmallRawFrame("cam2", 960);
+    const frameSig = video.currentTime.toFixed(3) + "|" + video2.currentTime.toFixed(3);
+    if (video.videoWidth && video2.videoWidth && Array.isArray(T1) && Array.isArray(T2)
+        && frameSig !== lastHeightmapFrameSig) {
+      heightmapInFlight = true;
+      const [f1, f2] = await Promise.all([
+        grabSmallRawFrameAsync("cam1", 960),
+        grabSmallRawFrameAsync("cam2", 960),
+      ]);
       if (f1 && f2) {
-        heightmapInFlight = true;
+        lastHeightmapFrameSig = frameSig;
         try {
           const payload = {
             frame1_b64: f1.url,
@@ -6498,6 +6450,8 @@ async function heightmapPollLoop() {
         } finally {
           heightmapInFlight = false;
         }
+      } else {
+        heightmapInFlight = false;
       }
     }
   }
