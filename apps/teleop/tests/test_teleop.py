@@ -890,8 +890,23 @@ class TestTeleopHardeningRegressions(unittest.TestCase):
                 self.assertEqual([a["id"] for a in h["arms"]], ["so101"])
 
                 for asset in ("/", "/teleop.js", "/webcodecs-player.js"):
-                    r_a = await client.get(asset)
+                    r_a = await client.get(asset, headers={"Accept-Encoding": "gzip"})
                     self.assertEqual(r_a.status, 200, f"failed to fetch {asset}")
+                    self.assertEqual(r_a.headers.get("Cache-Control"), "no-cache")
+                    self.assertEqual(r_a.headers.get("Vary"), "Accept-Encoding")
+                    self.assertEqual(r_a.headers.get("Content-Encoding"), "gzip")
+                    etag = r_a.headers.get("ETag", "")
+                    self.assertTrue(etag.startswith('W/"'), f"missing weak ETag for {asset}")
+                    body_gz = await r_a.read()
+                    self.assertTrue(body_gz, f"empty body for {asset}")
+
+                    r_304 = await client.get(asset, headers={"If-None-Match": etag})
+                    self.assertEqual(r_304.status, 304, f"expected 304 for {asset}")
+
+                    r_raw = await client.get(asset, headers={"Accept-Encoding": "identity"})
+                    self.assertEqual(r_raw.status, 200)
+                    self.assertIsNone(r_raw.headers.get("Content-Encoding"))
+                    self.assertEqual(await r_raw.read(), body_gz)
 
                 # 2. Protected endpoints reject missing/wrong/query token
                 r_unauth = await client.get("/teleop/status")

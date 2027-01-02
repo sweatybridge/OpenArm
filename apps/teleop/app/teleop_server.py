@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gzip
 import hmac
 import json
 import logging
 import os
 import secrets
 import ssl
+import stat
 import sys
 import urllib.parse
 from pathlib import Path
@@ -142,17 +144,79 @@ def _broadcast_control_status(app: web.Application, *, reason: str = "", detail:
         peer.send_event(event)
 
 
+_STATIC_ASSET_CACHE: dict[Path, tuple[int, int, str, bytes, bytes]] = {}
+_GZIP_MIN_BYTES = 1024
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """RFC 9110 §13.1.2 weak entity-tag comparison for If-None-Match."""
+    if not if_none_match:
+        return False
+    target = etag[2:] if etag.startswith("W/") else etag
+    for raw_item in if_none_match.split(","):
+        item = raw_item.strip()
+        if not item:
+            continue
+        if item == "*":
+            return True
+        if item.startswith("W/"):
+            item = item[2:]
+        if item == target:
+            return True
+    return False
+
+
+def _accepts_gzip(accept_encoding: str | None) -> bool:
+    if not accept_encoding or "gzip" not in accept_encoding.lower():
+        return False
+    for part in accept_encoding.split(","):
+        tokens = [t.strip().lower() for t in part.split(";") if t.strip()]
+        if not tokens or tokens[0] != "gzip":
+            continue
+        q = 1.0
+        for param in tokens[1:]:
+            if param.startswith("q="):
+                try:
+                    q = float(param[2:])
+                except ValueError:
+                    q = 0.0
+        if q > 0.0:
+            return True
+    return False
+
+
+def _load_static_asset(path: Path) -> tuple[str, bytes, bytes] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    cached = _STATIC_ASSET_CACHE.get(path)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2], cached[3], cached[4]
+    raw = path.read_bytes()
+    etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+    gz = gzip.compress(raw, compresslevel=6) if len(raw) >= _GZIP_MIN_BYTES else b""
+    _STATIC_ASSET_CACHE[path] = (st.st_mtime_ns, st.st_size, etag, raw, gz)
+    return etag, raw, gz
+
+
 def _build_asset_handler(filename: str, content_type: str):
-    async def _serve(_request: web.Request) -> web.Response:
-        path = WEB_DIR / filename
-        if not path.is_file():
+    ctype = content_type.split(";")[0]
+
+    async def _serve(request: web.Request) -> web.Response:
+        asset = await asyncio.to_thread(_load_static_asset, WEB_DIR / filename)
+        if asset is None:
             return web.json_response({"ok": False, "error": f"asset {filename} not found"}, status=404)
-        return web.Response(
-            body=path.read_bytes(),
-            content_type=content_type.split(";")[0],
-            charset="utf-8",
-            headers={"Cache-Control": "no-store"},
-        )
+        etag, raw, gz = asset
+        headers = {"Cache-Control": "no-cache", "ETag": etag, "Vary": "Accept-Encoding"}
+        if _etag_matches(request.headers.get("If-None-Match"), etag):
+            return web.Response(status=304, headers=headers)
+        if gz and _accepts_gzip(request.headers.get("Accept-Encoding")):
+            headers["Content-Encoding"] = "gzip"
+            return web.Response(body=gz, content_type=ctype, charset="utf-8", headers=headers)
+        return web.Response(body=raw, content_type=ctype, charset="utf-8", headers=headers)
 
     return _serve
 
