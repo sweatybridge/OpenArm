@@ -87,11 +87,18 @@
       q = type;
     }
     const canvas = drawFrame(video);
-    const blob = await new Promise((resolve, reject) => {
-      canvas.toBlob((value) => (value ? resolve(value) : reject(new Error("JPEG encode failed"))),
-        mime || "image/jpeg", q === undefined ? 0.95 : q);
-    });
-    return { blob: blob, width: canvas.width, height: canvas.height };
+    const width = canvas.width;
+    const height = canvas.height;
+    try {
+      const blob = await new Promise((resolve, reject) => {
+        canvas.toBlob((value) => (value ? resolve(value) : reject(new Error("JPEG encode failed"))),
+          mime || "image/jpeg", q === undefined ? 0.95 : q);
+      });
+      return { blob: blob, width: width, height: height };
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
   }
 
   const api = {

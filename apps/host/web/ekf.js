@@ -176,7 +176,13 @@
 
   function invertN(m) {
     const n = m.length;
-    const augmented = m.map((row, i) => row.concat(identity(n)[i]));
+    const augmented = new Array(n);
+    for (let i = 0; i < n; i += 1) {
+      const row = new Array(2 * n).fill(0);
+      for (let j = 0; j < n; j += 1) row[j] = m[i][j];
+      row[n + i] = 1;
+      augmented[i] = row;
+    }
     for (let col = 0; col < n; col += 1) {
       let pivot = col;
       for (let row = col + 1; row < n; row += 1) {

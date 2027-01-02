@@ -103,7 +103,9 @@
     }
 
     let chatSaveTimer = null;
+    let chatDirty = false;
     let chatRestoring = false;
+    let chatRestoreFragment = null;
     let chatInitialized = false;
     let activePhaseSetter = null;
 
@@ -154,10 +156,10 @@
       try { localStorage.setItem(CHAT_SESSIONS_INDEX_KEY, JSON.stringify(index || [])); } catch (_err) {}
     }
 
-    function renderSessionPicker() {
+    function renderSessionPicker(cachedIndex) {
       if (!chatSessionSelect) return;
       const ctx = window.RebotChatContext;
-      const index = readSessionIndex();
+      const index = Array.isArray(cachedIndex) ? cachedIndex : readSessionIndex();
       const curTitle = (ctx && typeof ctx.deriveSessionTitle === "function")
         ? ctx.deriveSessionTitle(CHAT.uiLog, "Current session")
         : "Current session";
@@ -202,22 +204,26 @@
       return false;
     }
 
-    function saveChatNow() {
+    function saveChatNow(force) {
       if (!chatInitialized || chatRestoring) return;
+      const hadTimer = Boolean(chatSaveTimer);
       if (chatSaveTimer) {
         clearTimeout(chatSaveTimer);
         chatSaveTimer = null;
       }
       saveDraftNow();
+      if (!force && !chatDirty && !hadTimer) return;
       const ctx = window.RebotChatContext;
       const draftText = chatText ? chatText.value : "";
       // Never wipe an existing saved session from localStorage just because an
       // empty tab is unloading or hasn't received messages yet; only explicit Clear
       // (resetChatSession) marks the session cleared.
       if (!CHAT.history.length && !CHAT.uiLog.length && !draftText) {
+        chatDirty = false;
         renderSessionPicker();
         return;
       }
+      let updatedIndex = null;
       const writeSnapshot = (maxBytes, maxEntries) => {
         const payload = {
           version: 1,
@@ -257,6 +263,7 @@
             updatedAt: new Date().toISOString(),
             turns: turns,
           }, 15);
+          updatedIndex = upd.index;
           writeSessionIndex(upd.index);
           for (const oldId of upd.evicted) {
             if (oldId === CHAT.sessionId) continue;
@@ -267,16 +274,20 @@
       };
       try {
         writeSnapshot(350000, 200);
+        chatDirty = false;
       } catch (_quotaErr) {
         try {
           writeSnapshot(80000, 60);
+          chatDirty = false;
         } catch (_err2) {}
       }
-      renderSessionPicker();
+      renderSessionPicker(updatedIndex);
     }
 
     function scheduleSaveChat() {
       if (chatRestoring) return;
+      chatDirty = true;
+      if (CHAT.busy) return;
       if (chatSaveTimer) clearTimeout(chatSaveTimer);
       chatSaveTimer = setTimeout(saveChatNow, 150);
     }
@@ -386,6 +397,7 @@
 
     function rebuildChatLogFromUiLog(entries) {
       chatRestoring = true;
+      chatRestoreFragment = document.createDocumentFragment();
       try {
         CHAT.uiLog = [];
         chatLog.innerHTML = "";
@@ -408,9 +420,12 @@
             }
           }
         }
+        chatLog.appendChild(chatRestoreFragment);
         chatLog.scrollTop = chatLog.scrollHeight;
       } finally {
+        chatRestoreFragment = null;
         chatRestoring = false;
+        updateSendButton();
       }
     }
 
@@ -681,13 +696,15 @@
       const started = performance.now();
       let phase = initialLabel || "Waiting for model…";
       let timer = null;
+      let mounted = false;
       const render = () => {
         if (!line || !line.isConnected) {
           if (timer) { clearInterval(timer); timer = null; }
           return;
         }
         const elapsed = ((performance.now() - started) / 1000).toFixed(1);
-        setChatText(line, phase + " (" + elapsed + "s)");
+        setChatText(line, phase + " (" + elapsed + "s)", mounted);
+        mounted = true;
       };
       render();
       timer = setInterval(render, 250);
@@ -777,10 +794,22 @@
       return num.toLocaleString();
     }
 
+    let _ctxBaseCache = null;
+
     function renderContextMeter(streamingChars) {
       if (!chatCtxBar || !chatCtxLabel || !chatCtxFill || !window.RebotChatContext) return;
       const overhead = systemPrompt().length + agentToolsChars();
-      const usage = window.RebotChatContext.computeContextUsage(CHAT.history, {
+      const hist = CHAT.history;
+      const lastMsg = hist.length ? hist[hist.length - 1] : null;
+      let precomputed = null;
+      if (streamingChars && _ctxBaseCache
+          && _ctxBaseCache.hist === hist
+          && _ctxBaseCache.len === hist.length
+          && _ctxBaseCache.lastMsg === lastMsg
+          && _ctxBaseCache.overhead === overhead) {
+        precomputed = _ctxBaseCache.pre;
+      }
+      const usage = window.RebotChatContext.computeContextUsage(hist, {
         overheadChars: overhead,
         contextTokens: CHAT.contextTokens,
         maxTokens: CHAT.maxTokens,
@@ -789,7 +818,17 @@
         usageAnchor: CHAT.usageAnchor,
         streamingChars: streamingChars || 0,
         hasCompaction: Boolean(CHAT.contextNote),
+        precomputed: precomputed,
       });
+      if (!precomputed) {
+        _ctxBaseCache = {
+          hist: hist,
+          len: hist.length,
+          lastMsg: lastMsg,
+          overhead: overhead,
+          pre: { estimatedTokens: usage.estimatedTokens, frames: usage.frames },
+        };
+      }
       chatCtxBar.classList.toggle("warn", usage.level === "warn");
       chatCtxBar.classList.toggle("high", usage.level === "high");
       chatCtxFill.style.width = usage.percentExact + "%";
@@ -956,8 +995,8 @@
       body.textContent = text;
       line._bodyEl = body;
       line.append(when, body);
-      chatLog.appendChild(line);
-      chatLog.scrollTop = chatLog.scrollHeight;
+      (chatRestoreFragment || chatLog).appendChild(line);
+      if (!chatRestoring) chatLog.scrollTop = chatLog.scrollHeight;
       if (kind !== "thinking") {
         const entry = restoredEntry
           ? Object.assign({}, restoredEntry, { kind: kind, text: String(text || ""), timeIso: when.dateTime })
@@ -969,8 +1008,10 @@
         }
         line._uiEntry = entry;
         attachMessageActions(line, entry);
-        scheduleSaveChat();
-        updateSendButton();
+        if (!chatRestoring) {
+          scheduleSaveChat();
+          updateSendButton();
+        }
       }
       return line;
     }
@@ -1130,14 +1171,14 @@
       line.appendChild(details);
       line._summaryEl = summary;
       line._bodyEl = body;
-      chatLog.appendChild(line);
+      (chatRestoreFragment || chatLog).appendChild(line);
       const entry = restoredEntry
         ? Object.assign({}, restoredEntry, { kind: "reasoning", text: String(text || ""), turn: turn || 1 })
         : { kind: "reasoning", text: String(text || ""), turn: turn || 1 };
       CHAT.uiLog.push(entry);
       if (CHAT.uiLog.length > 200) pruneEvictedChatNodes(CHAT.uiLog.splice(0, CHAT.uiLog.length - 200));
       line._uiEntry = entry;
-      updateReasoning(line, text, turn);
+      if (text) updateReasoning(line, text, turn, chatRestoring);
       return line;
     }
 
@@ -1437,7 +1478,16 @@
           let turnHadRetry = false;
           for (let attempt = 0; attempt <= MAX_STEP_RETRIES; attempt += 1) {
             if (signal.aborted) break;
-            draft = { reasoning: "", content: "", reasoningLine: null, contentLine: null };
+            draft = {
+              reasoning: "",
+              content: "",
+              reasoningLine: null,
+              contentLine: null,
+              reasoningNode: null,
+              reasoningRendered: 0,
+              contentNode: null,
+              contentRendered: "",
+            };
             const streamStarted = performance.now();
             let streamedChars = 0;
             let lastMeterUpdate = 0;
@@ -1456,16 +1506,54 @@
               let touched = false;
               if (reasoningDirty) {
                 reasoningDirty = false;
-                if (!draft.reasoningLine) draft.reasoningLine = pushReasoning("", step + 1);
-                updateReasoning(draft.reasoningLine, draft.reasoning, step + 1, true);
+                if (!draft.reasoningLine) {
+                  draft.reasoningLine = pushReasoning("", step + 1);
+                  const body = draft.reasoningLine._bodyEl || draft.reasoningLine.querySelector(".text");
+                  if (body) {
+                    body.textContent = "";
+                    draft.reasoningNode = document.createTextNode("");
+                    body.appendChild(draft.reasoningNode);
+                  }
+                }
+                if (draft.reasoningNode && draft.reasoning.length >= draft.reasoningRendered) {
+                  const delta = draft.reasoning.slice(draft.reasoningRendered);
+                  if (delta) draft.reasoningNode.appendData(delta);
+                  draft.reasoningRendered = draft.reasoning.length;
+                  if (draft.reasoningLine._uiEntry) {
+                    draft.reasoningLine._uiEntry.text = draft.reasoning;
+                    draft.reasoningLine._uiEntry.turn = step + 1;
+                  }
+                  const summary = draft.reasoningLine._summaryEl || draft.reasoningLine.querySelector("summary");
+                  if (summary) summary.textContent = "Reasoning · turn " + (step + 1) + " · " + draft.reasoning.length + " chars";
+                } else {
+                  updateReasoning(draft.reasoningLine, draft.reasoning, step + 1, true);
+                  draft.reasoningRendered = draft.reasoning.length;
+                }
                 touched = true;
               }
               if (contentDirty) {
                 contentDirty = false;
-                const trimmed = draft.content.trim();
+                const trimmed = draft.content.trimStart();
                 if (trimmed) {
-                  if (!draft.contentLine) draft.contentLine = pushChat("agent", "");
-                  setChatText(draft.contentLine, trimmed, true);
+                  if (!draft.contentLine) {
+                    draft.contentLine = pushChat("agent", "");
+                    const body = draft.contentLine._bodyEl || draft.contentLine.querySelector(".text");
+                    if (body) {
+                      body.textContent = "";
+                      draft.contentNode = document.createTextNode("");
+                      body.appendChild(draft.contentNode);
+                    }
+                  }
+                  if (draft.contentNode && trimmed.startsWith(draft.contentRendered)) {
+                    const delta = trimmed.slice(draft.contentRendered.length);
+                    if (delta) draft.contentNode.appendData(delta);
+                    draft.contentRendered = trimmed;
+                    if (draft.contentLine._uiEntry) draft.contentLine._uiEntry.text = trimmed;
+                  } else {
+                    setChatText(draft.contentLine, trimmed, true);
+                    draft.contentNode = null;
+                    draft.contentRendered = trimmed;
+                  }
                   touched = true;
                 }
               }
@@ -2010,10 +2098,13 @@
       updateSendButton();
       let launched = false;
       let userLine = null;
+      let capLine = null;
       try {
         userLine = pushChat("user", text);
+        capLine = pushChat("thinking", "Capturing frame(s)…");
         await new Promise((resolve) => requestAnimationFrame(resolve));
         if (preAc.signal.aborted) {
+          if (capLine) capLine.remove();
           removeChatLine(userLine);
           return;
         }
@@ -2022,10 +2113,12 @@
         try {
           frames = await grabFramesAsync();
         } catch (err) {
+          if (capLine) capLine.remove();
           removeChatLine(userLine);
           pushChat("error", "frame capture failed: " + ((err && err.message) || String(err)));
           return;
         }
+        if (capLine) { capLine.remove(); capLine = null; }
         if (preAc.signal.aborted) {
           removeChatLine(userLine);
           return;
@@ -2043,6 +2136,7 @@
         launched = true;
         await runAgent();
       } finally {
+        if (capLine && capLine.isConnected) capLine.remove();
         if (!launched) {
           if (CHAT.abort === preAc) CHAT.abort = null;
           setChatBusy(false);

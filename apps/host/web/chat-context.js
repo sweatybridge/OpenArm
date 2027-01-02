@@ -598,6 +598,21 @@
     }
     const repaired = repairDanglingToolCalls(cleaned);
 
+    // Never leave an orphaned tool/assistant message at index 0 before the first user turn.
+    while (repaired.length && !isRealUserTurn(repaired[0])) {
+      repaired.shift();
+    }
+    if (repaired.length <= maxMessages) {
+      let approxBytes = 2;
+      for (let i = 0; i < repaired.length; i += 1) {
+        const m = repaired[i];
+        approxBytes += 48 + (typeof m.content === "string" ? m.content.length : 256);
+        if (m.tool_calls && m.tool_calls.length) approxBytes += m.tool_calls.length * 256;
+        if (approxBytes * 2 > maxBytes) break;
+      }
+      if (approxBytes * 2 <= maxBytes) return repaired;
+    }
+
     // Track per-message JSON byte sizes incrementally to avoid O(N^2) re-stringify.
     const msgSizes = repaired.map((m) => JSON.stringify(m).length);
     let totalBytes = 2; // "[]"
@@ -893,7 +908,11 @@
     const budgetTokens = Math.max(1024, contextLimit - reserveTokens - 256);
     const overheadChars = Math.max(0, Number(opts.overheadChars) || 0);
     const streamTokens = Math.ceil(Math.max(0, Number(opts.streamingChars) || 0) / 3.5);
-    const estimatedTokens = list.length ? estimateTokens(list, overheadChars) : 0;
+    const pre = opts.precomputed && typeof opts.precomputed === "object" ? opts.precomputed : null;
+    const estimatedTokens = list.length
+      ? (pre && Number.isFinite(pre.estimatedTokens) ? pre.estimatedTokens : estimateTokens(list, overheadChars))
+      : 0;
+    const frameCount = pre && Number.isFinite(pre.frames) ? pre.frames : countFrames(list);
     const reportedTokens = (list.length && Number(opts.promptTokens) > 0)
       ? Math.round(Number(opts.promptTokens)) : 0;
     const anchor = opts.usageAnchor && typeof opts.usageAnchor === "object" ? opts.usageAnchor : null;
@@ -931,7 +950,7 @@
       percent: percent,
       percentExact: percentExact,
       level: level,
-      frames: countFrames(list),
+      frames: frameCount,
       messages: list.length,
       compacted: Boolean(opts.hasCompaction),
     };

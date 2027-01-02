@@ -283,7 +283,8 @@
   function components(mask, width, height, stackOut) {
     const seen = mask;                    // consumed: 1 becomes 0 as it is visited
     const stack = stackOut || new Int32Array(width * height);
-    const maxPoints = 24000;
+    const rowMinX = new Int32Array(height);
+    const rowMaxX = new Int32Array(height);
     const found = [];
     const maxArea = Math.round(width * height * 0.03);
     for (let start = 0; start < seen.length; start += 1) {
@@ -294,22 +295,30 @@
       seen[start] = 0;
       let area = 0;
       let minX = width, maxX = -1, minY = height, maxY = -1;
-      const points = [];
       while (top > 0) {
         top -= 1;
         const index = stack[top];
         const x = index % width;
         const y = (index / width) | 0;
         area += 1;
+        if (y < minY) {
+          for (let r = y; r < (minY < height ? minY : y + 1); r += 1) {
+            rowMinX[r] = width;
+            rowMaxX[r] = -1;
+          }
+          minY = y;
+        }
+        if (y > maxY) {
+          for (let r = (maxY >= 0 ? maxY + 1 : y); r <= y; r += 1) {
+            rowMinX[r] = width;
+            rowMaxX[r] = -1;
+          }
+          maxY = y;
+        }
+        if (x < rowMinX[y]) rowMinX[y] = x;
+        if (x > rowMaxX[y]) rowMaxX[y] = x;
         if (x < minX) minX = x;
         if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-        if (area <= maxArea) {
-          if (points.length < maxPoints * 2) points.push(x, y);
-        } else if (points.length) {
-          points.length = 0;
-        }
         if (x > 0 && seen[index - 1]) { seen[index - 1] = 0; stack[top] = index - 1; top += 1; }
         if (x + 1 < width && seen[index + 1]) { seen[index + 1] = 0; stack[top] = index + 1; top += 1; }
         if (y > 0 && seen[index - width]) { seen[index - width] = 0; stack[top] = index - width; top += 1; }
@@ -320,6 +329,17 @@
         }
       }
       if (area >= 60 && area <= maxArea) {
+        // Only the leftmost and rightmost pixel of each scanline can be vertices
+        // of the component's convex hull (50-100x fewer points, identical hull).
+        const points = [];
+        for (let y = minY; y <= maxY; y += 1) {
+          const lx = rowMinX[y];
+          const rx = rowMaxX[y];
+          if (lx <= rx) {
+            points.push(lx, y);
+            if (rx !== lx) points.push(rx, y);
+          }
+        }
         found.push({ area: area, minX: minX, maxX: maxX, minY: minY, maxY: maxY, points: points });
       }
     }
@@ -892,16 +912,13 @@
     };
   }
 
-  function poseCandidates(corners, object, camera, marker) {
-    const normalized = corners.map((point) => undistort(point[0], point[1], camera));
-    const candidates = [];
-    const homography = poseFromHomography(object, normalized);
-    if (homography) candidates.push(homography);
-
-    // The physically strongest seed: a camera in front of the tag and above the
-    // table, looking at it. That is where a phone using this overlay is. It is
-    // generated in the base frame, where the marker's placement is known, and
-    // converted back to the camera-from-marker pose the refinement works in.
+  const lookAtSeedCache = new Map();
+  function staticLookAtSeeds(marker) {
+    const at = marker.at || [0, 0, 0];
+    const mode = String(marker.mode || "vertical").toLowerCase();
+    const key = mode + "|" + Number(marker.id || 0) + "|" + at.join(",")
+      + "|" + Number(marker.yaw_deg || 0) + "|" + Number(marker.tilt_deg || 0);
+    if (lookAtSeedCache.has(key)) return lookAtSeedCache.get(key);
     const base = baseFromMarker(marker);
     const normal = [base.rotation[0][2], base.rotation[1][2], base.rotation[2][2]];
     const T_base_marker = [[base.rotation[0][0], base.rotation[0][1], base.rotation[0][2],
@@ -909,19 +926,20 @@
     [base.rotation[1][0], base.rotation[1][1], base.rotation[1][2], base.translation[1]],
     [base.rotation[2][0], base.rotation[2][1], base.rotation[2][2], base.translation[2]],
     [0, 0, 0, 1]];
-    const isFlat = String(marker.mode || "vertical").toLowerCase() === "flat";
+    const isFlat = mode === "flat";
     const lookDirs = isFlat
       ? [[1, 0], [-1, 0], [0, 1], [0, -1]]
       : [[normal[0], normal[1]]];
+    const seeds = [];
     for (const dir of lookDirs) {
       for (const distance of (isFlat ? [0.45, 0.85, 1.3] : [0.5, 0.8, 1.2, 1.6])) {
         for (const height of [0.2, 0.45, 0.75]) {
           const position = [
-            marker.at[0] + dir[0] * distance,
-            marker.at[1] + dir[1] * distance,
-            marker.at[2] + height,
+            at[0] + dir[0] * distance,
+            at[1] + dir[1] * distance,
+            at[2] + height,
           ];
-          const forward = unit(sub(marker.at, position));
+          const forward = unit(sub(at, position));
           const right = unit(cross(forward, [0, 0, 1]));
           if (norm(right) < 1e-6) continue;
           const down = cross(forward, right);
@@ -932,10 +950,9 @@
             [R_base_cam[1][0], R_base_cam[1][1], R_base_cam[1][2], position[1]],
             [R_base_cam[2][0], R_base_cam[2][1], R_base_cam[2][2], position[2]],
             [0, 0, 0, 1]];
-          // T_cam_marker = inverse(T_base_cam) * T_base_marker
           const T_inverse = invert4(T_base_cam);
           const T_cam_marker = multiply4(T_inverse, T_base_marker);
-          candidates.push({
+          seeds.push({
             rotation: [[T_cam_marker[0][0], T_cam_marker[0][1], T_cam_marker[0][2]],
               [T_cam_marker[1][0], T_cam_marker[1][1], T_cam_marker[1][2]],
               [T_cam_marker[2][0], T_cam_marker[2][1], T_cam_marker[2][2]]],
@@ -945,6 +962,20 @@
         }
       }
     }
+    if (lookAtSeedCache.size >= 32) lookAtSeedCache.clear();
+    lookAtSeedCache.set(key, seeds);
+    return seeds;
+  }
+
+  function poseCandidates(corners, object, camera, marker) {
+    const normalized = corners.map((point) => undistort(point[0], point[1], camera));
+    const candidates = [];
+    const homography = poseFromHomography(object, normalized);
+    if (homography) candidates.push(homography);
+
+    // Precomputed static look-at seeds from above the table toward this marker.
+    const lookSeeds = staticLookAtSeeds(marker);
+    for (let i = 0; i < lookSeeds.length; i += 1) candidates.push(lookSeeds[i]);
 
     // A fronto-parallel seed at the apparent distance, for a phone whose pose
     // is close to the image plane. It also covers a sideways phone.
@@ -1009,6 +1040,7 @@
       if (!above) continue;
       if (candidate.lookAt) {
         if (!lookAt || entry.rms < lookAt.rms) lookAt = entry;
+        if (lookAt.rms < 0.15) break;
       } else if (candidate.upright) {
         if (!upright || entry.rms < upright.rms) upright = entry;
       } else if (!fallback || entry.rms < fallback.rms) {

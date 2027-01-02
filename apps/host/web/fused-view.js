@@ -535,7 +535,8 @@
     let tableIsBlank = false;
     let tableTexDirty = true;
 
-    function fuseTableTexture(cams, planeZ) {
+    function fuseTableTexture(cams, planeZ, bounds) {
+      const curBounds = bounds || activeBounds();
       const activeSources = [];
       for (const cam of cams) {
         if (!cam || !cam.video || !cam.video.videoWidth || !cam.video.videoHeight) continue;
@@ -555,7 +556,6 @@
         try {
           sc.ctx.drawImage(cam.video, 0, 0, sw, sh);
           const pixels = sc.ctx.getImageData(0, 0, sw, sh).data;
-          const curBounds = activeBounds();
           const lutKey = [
             poseSignature(cam.T), vw, vh, sw, sh,
             Number.isFinite(Number(cam.turn)) ? cam.turn : "u",
@@ -1343,7 +1343,8 @@
 
       if (drawWebglArm || extraArms.length > 0 || drawWebglObjects) {
         const q6 = q.slice(0, 6).map(Number);
-        const fk = (drawWebglArm && q6.every(Number.isFinite)) ? A.forward(q6, true) : null;
+        const fk = (drawWebglArm && proj.mode === "3d" && q6.every(Number.isFinite))
+          ? A.forward(q6, true) : null;
         if (drawWebglArm && proj.mode === "3d" && fk && Array.isArray(fk.frames)) {
           const pts = [[0, 0, planeZ]].concat(
             fk.frames.map((f) => f.position),
@@ -1685,7 +1686,7 @@
       }
       let texUpdated = false;
       if ((tNow - lastTexAt) >= 48 && (texSig !== lastTexSig || lastFusedCount === 0)) {
-        lastFusedCount = fuseTableTexture(cams, planeZ);
+        lastFusedCount = fuseTableTexture(cams, planeZ, bounds);
         lastTexAt = tNow;
         lastTexSig = texSig;
         texUpdated = true;
@@ -1867,11 +1868,11 @@
       const proj = currentProjector(dims);
       const pt = proj.unproject(sx, sy, z);
       const b = activeBounds();
-      if (pt && pt[0] >= b.xMin && pt[0] <= b.xMax
-          && pt[1] >= b.yMin && pt[1] <= b.yMax) {
-        hoverPoint = pt;
-      } else {
-        hoverPoint = null;
+      const nextHover = (pt && pt[0] >= b.xMin && pt[0] <= b.xMax
+          && pt[1] >= b.yMin && pt[1] <= b.yMax) ? pt : null;
+      if (nextHover || hoverPoint) {
+        hoverPoint = nextHover;
+        markInteractive();
       }
     });
 
@@ -1978,7 +1979,10 @@
         showHeightfield = !!on;
         lastFrameSig = "";
       },
-      resetCamera: resetCamera,
+      resetCamera: function () {
+        markInteractive();
+        resetCamera();
+      },
       get mode() { return viewMode; },
       get source() { return sourceFilter; },
       get armStyle() { return armStyle; },

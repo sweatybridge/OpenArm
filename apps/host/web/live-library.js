@@ -500,9 +500,6 @@
           }
         });
       }
-      window.addEventListener("pagehide", () => {
-        if (draftSaveTimer) saveLibraryDraft();
-      });
       const initialTab = restoreLibraryDraft();
       renderTaskComposer();
       selectTab(initialTab, true);

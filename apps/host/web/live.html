@@ -21,7 +21,7 @@
       <button type="button" data-layout="cams" title="Dual cameras only">Cams</button>
       <button type="button" data-layout="fused" title="Full-size fused 3D / top-down view">3D</button>
     </span>
-    <span class="seg" id="armSeg" role="group" aria-label="Active arm for taps" hidden>
+    <span class="seg" id="armSeg" data-arms-sig="b601,so101" role="group" aria-label="Active arm for taps" hidden>
       <button type="button" class="on" data-arm="b601" title="Route manual taps to B601-RS">
         <span class="arm-dot"></span>B601
       </button>
@@ -186,7 +186,7 @@
       <textarea id="chatText" rows="1" placeholder="Message agent, /command, or @skill"
                 aria-label="Message the agent"></textarea>
       <button id="chatQueueBtn" type="button" hidden title="Queue steering message for next step">Queue</button>
-      <button id="chatSend" type="button" aria-label="Send" title="Send"></button>
+      <button id="chatSend" type="button" aria-label="Send" title="Send" data-icon-state="send"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M6 11l6-6 6 6"/></svg></button>
     </div>
   </div>
 </aside>
@@ -3086,7 +3086,6 @@ const flushBeforeLeave = () => {
   if (liveChat) liveChat.saveChatNow();
   saveLibraryDraft();
 };
-window.addEventListener("beforeunload", flushBeforeLeave);
 window.addEventListener("pagehide", flushBeforeLeave);
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") {
@@ -3153,9 +3152,11 @@ function applySidebarWidth(w, persist) {
   if (persist) {
     try { localStorage.setItem(SIDEBAR_WIDTH_KEY, String(clamped)); } catch (_e) {}
   }
-  window.dispatchEvent(new Event("resize"));
-  if (typeof markersOverlay !== "undefined" && markersOverlay && markersOverlay.redraw) {
-    markersOverlay.redraw();
+  if (typeof ResizeObserver !== "function") {
+    window.dispatchEvent(new Event("resize"));
+    if (typeof markersOverlay !== "undefined" && markersOverlay && markersOverlay.redraw) {
+      markersOverlay.redraw();
+    }
   }
 }
 
@@ -3661,6 +3662,11 @@ async function heightmapPollLoop() {
   heightmapPollTimer = null;
   if (!fusedView || !isFusedVisible() || !state.showHeightfield || document.visibilityState !== "visible") return;
   if (!video.videoWidth || !video2.videoWidth) return;
+  if (document.body.classList.contains("resizing-sidebar")) {
+    scheduleHeightmapPoll(400);
+    return;
+  }
+  let missingPoses = false;
   if (!heightmapInFlight) {
     const cfg = window.RebotConfig ? window.RebotConfig.get() : null;
     const c1Cfg = cfg && cfg.cameras && cfg.cameras.cam1 ? cfg.cameras.cam1 : cfg;
@@ -3668,7 +3674,9 @@ async function heightmapPollLoop() {
     const T1 = reachOverlay.getPose() || (c1Cfg && c1Cfg.T_base_cam) || (cfg && cfg.T_base_cam) || null;
     const T2 = reachOverlay2.getPose() || (c2Cfg && c2Cfg.T_base_cam) || null;
     const frameSig = video.currentTime.toFixed(3) + "|" + video2.currentTime.toFixed(3);
-    if (Array.isArray(T1) && Array.isArray(T2) && frameSig !== lastHeightmapFrameSig) {
+    if (!Array.isArray(T1) || !Array.isArray(T2)) {
+      missingPoses = true;
+    } else if (frameSig !== lastHeightmapFrameSig) {
       heightmapInFlight = true;
       try {
         const [f1, f2] = await Promise.all([
@@ -3711,7 +3719,7 @@ async function heightmapPollLoop() {
       }
     }
   }
-  scheduleHeightmapPoll(850);
+  scheduleHeightmapPoll(missingPoses ? 2500 : 850);
 }
 
 /* -------------------------------------------------------------- library */

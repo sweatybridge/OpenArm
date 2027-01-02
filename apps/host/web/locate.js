@@ -113,22 +113,37 @@
     // upright K is what made the handheld tag solve refuse turned streams.
     const steps = ((Math.round(turns) % 4) + 4) % 4;
     if (!steps) return { data: pixels, width: width, height: height };
-    let src = document.createElement("canvas");
-    src.width = width;
-    src.height = height;
-    src.getContext("2d", { willReadFrequently: true }).putImageData(new ImageData(pixels, width, height), 0, 0);
     const odd = (steps % 2) === 1;
     const w = odd ? height : width;
     const h = odd ? width : height;
-    const dst = document.createElement("canvas");
-    dst.width = w;
-    dst.height = h;
-    const ctx = dst.getContext("2d", { willReadFrequently: true });
-    if (steps === 1) { ctx.translate(w, 0); ctx.rotate(Math.PI / 2); }
-    else if (steps === 2) { ctx.translate(w, h); ctx.rotate(Math.PI); }
-    else if (steps === 3) { ctx.translate(0, h); ctx.rotate(-Math.PI / 2); }
-    ctx.drawImage(src, 0, 0);
-    return { data: ctx.getImageData(0, 0, w, h).data, width: w, height: h };
+    const src = new Uint32Array(pixels.buffer, pixels.byteOffset, width * height);
+    const dstBytes = new Uint8ClampedArray(width * height * 4);
+    const dst = new Uint32Array(dstBytes.buffer);
+    if (steps === 1) {
+      // 90 deg CW: (x, y) -> (height - 1 - y, x)
+      for (let y = 0; y < height; y += 1) {
+        const rowOff = y * width;
+        const dx = height - 1 - y;
+        for (let x = 0; x < width; x += 1) {
+          dst[x * w + dx] = src[rowOff + x];
+        }
+      }
+    } else if (steps === 2) {
+      // 180 deg: (x, y) -> (width - 1 - x, height - 1 - y)
+      const n = width * height;
+      for (let i = 0; i < n; i += 1) {
+        dst[n - 1 - i] = src[i];
+      }
+    } else {
+      // 270 deg CW (90 deg CCW): (x, y) -> (y, width - 1 - x)
+      for (let y = 0; y < height; y += 1) {
+        const rowOff = y * width;
+        for (let x = 0; x < width; x += 1) {
+          dst[(width - 1 - x) * w + y] = src[rowOff + x];
+        }
+      }
+    }
+    return { data: dstBytes, width: w, height: h };
   }
 
   let rotCanvas = null;

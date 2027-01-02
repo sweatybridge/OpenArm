@@ -85,7 +85,7 @@
 
   function createPinPool(container) {
     const pool = [];
-    let renderedCount = -1;
+    let renderedCount = 0;
     function syncNode(el, s) {
       if (el.className !== s.cls) el.className = s.cls;
       const tr = "translate3d(" + s.x + "px," + s.y + "px,0)";
@@ -100,12 +100,20 @@
         const count = Array.isArray(specs) ? specs.length : 0;
         while (pool.length < count) pool.push(document.createElement("div"));
         for (let i = 0; i < count; i += 1) syncNode(pool[i], specs[i]);
-        if (count !== renderedCount) {
-          const frag = document.createDocumentFragment();
-          for (let i = 0; i < count; i += 1) frag.appendChild(pool[i]);
-          container.replaceChildren(frag);
-          renderedCount = count;
+        if (count > renderedCount) {
+          for (let i = renderedCount; i < count; i += 1) container.appendChild(pool[i]);
+        } else if (count < renderedCount) {
+          if (typeof container.removeChild === "function") {
+            for (let i = renderedCount - 1; i >= count; i -= 1) {
+              if (pool[i].parentNode === container) container.removeChild(pool[i]);
+            }
+          } else {
+            const frag = document.createDocumentFragment();
+            for (let i = 0; i < count; i += 1) frag.appendChild(pool[i]);
+            container.replaceChildren(frag);
+          }
         }
+        renderedCount = count;
       },
       clear() {
         if (!container || renderedCount === 0) return;
@@ -283,6 +291,21 @@
       return specs;
     }
 
+    let cachedLayout = null;
+    function invalidateLayout() { cachedLayout = null; }
+    function getLayout() {
+      if (!cachedLayout) {
+        const frame = videoTools.placement ? videoTools.placement(video) : null;
+        const hostRect = (stage && stage.getBoundingClientRect) ? stage.getBoundingClientRect() : null;
+        if (frame && hostRect && hostRect.width > 0 && hostRect.height > 0) {
+          cachedLayout = { frame: frame, hostRect: hostRect };
+        } else {
+          return { frame: frame, hostRect: hostRect };
+        }
+      }
+      return cachedLayout;
+    }
+
     function render() {
       if (!container) return;
       if (!markers.length) {
@@ -292,8 +315,9 @@
         onRender(markers, !enabled || busy, calibrating);
         return;
       }
-      const frame = videoTools.placement ? videoTools.placement(video) : null;
-      const hostRect = (stage && stage.getBoundingClientRect) ? stage.getBoundingClientRect() : null;
+      const layout = getLayout();
+      const frame = layout.frame;
+      const hostRect = layout.hostRect;
       const specs = buildPinSpecs(markers, {
         prefixed: showArmPrefix(),
         projectItem: (marker) => projectedPixel(marker),
@@ -498,12 +522,16 @@
       }
     }
 
-    video.addEventListener("loadedmetadata", render);
-    video.addEventListener("resize", render);
+    const onLayoutChange = () => {
+      invalidateLayout();
+      render();
+    };
+    video.addEventListener("loadedmetadata", onLayoutChange);
+    video.addEventListener("resize", onLayoutChange);
     if (window.ResizeObserver) {
-      new ResizeObserver(render).observe(video);
+      new ResizeObserver(onLayoutChange).observe(video);
     } else {
-      window.addEventListener("resize", render);
+      window.addEventListener("resize", onLayoutChange);
     }
 
     function updateTip(markerNumber, newTip, armId) {

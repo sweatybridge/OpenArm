@@ -313,48 +313,60 @@
     return { inner: Math.max(0, inner), outer: Math.min(outer, MAX_REACH) };
   }
 
+  const reachBandCache = new Map();
   function computeReachBand(planeZ, hoverM, tipM, toolAxis) {
-    const flangeZ = planeZ + hoverM + tipM;
     const topDown = toolAxis === "x+" || toolAxis === "top-down";
+    const key = Number(planeZ).toFixed(4) + "|" + Number(hoverM).toFixed(4)
+      + "|" + Number(tipM).toFixed(4) + "|" + (topDown ? "1" : "0");
+    if (reachBandCache.has(key)) {
+      const hit = reachBandCache.get(key);
+      reachBandCache.delete(key);
+      reachBandCache.set(key, hit);
+      return hit;
+    }
+    const flangeZ = planeZ + hoverM + tipM;
     const nominalPitch = topDown ? 90 : 0;
     const extPitch = topDown ? TOP_DOWN_EXT_PITCH_DEG : HORIZONTAL_EXT_PITCH_DEG;
     const nominal = scanPitchBand(flangeZ, nominalPitch, topDown);
     const extended = scanPitchBand(flangeZ, extPitch, topDown);
-    if (!nominal && !extended) return null;
-
-    let inner = Infinity;
-    let outer = -Infinity;
-    if (nominal) {
-      inner = Math.min(inner, nominal.inner);
-      outer = Math.max(outer, nominal.outer);
-    }
-    if (extended) {
-      inner = Math.min(inner, extended.inner);
-      outer = Math.max(outer, extended.outer);
-    }
-    // Check an intermediate pitch when nominal & extended don't touch, just in case.
-    if (nominal && extended && (extended.outer < nominal.inner - 0.01 || nominal.outer < extended.inner - 0.01)) {
-      const mid = scanPitchBand(flangeZ, (nominalPitch + extPitch) / 2, topDown);
-      if (mid) {
-        inner = Math.min(inner, mid.inner);
-        outer = Math.max(outer, mid.outer);
+    let result = null;
+    if (nominal || extended) {
+      let inner = Infinity;
+      let outer = -Infinity;
+      if (nominal) {
+        inner = Math.min(inner, nominal.inner);
+        outer = Math.max(outer, nominal.outer);
       }
+      if (extended) {
+        inner = Math.min(inner, extended.inner);
+        outer = Math.max(outer, extended.outer);
+      }
+      // Check an intermediate pitch when nominal & extended don't touch, just in case.
+      if (nominal && extended && (extended.outer < nominal.inner - 0.01 || nominal.outer < extended.inner - 0.01)) {
+        const mid = scanPitchBand(flangeZ, (nominalPitch + extPitch) / 2, topDown);
+        if (mid) {
+          inner = Math.min(inner, mid.inner);
+          outer = Math.max(outer, mid.outer);
+        }
+      }
+      result = {
+        inner: Math.max(0, inner),
+        outer: Math.min(outer, MAX_REACH),
+        nominal: nominal,
+        extended: { inner: Math.max(0, inner), outer: Math.min(outer, MAX_REACH), pitchDeg: extPitch },
+        nominalPitchDeg: nominalPitch,
+        extendedPitchDeg: extPitch,
+        // The reachable azimuths are joint 1's range; the gap behind the base is
+        // the part of the circle it cannot turn into.
+        sector: Math.min(Math.abs(LIMITS[0][0]), Math.abs(LIMITS[0][1])),
+        tipHeight: planeZ + hoverM,
+        flangeZ: flangeZ,
+        toolAxis: topDown ? "x+" : "current",
+      };
     }
-
-    return {
-      inner: Math.max(0, inner),
-      outer: Math.min(outer, MAX_REACH),
-      nominal: nominal,
-      extended: { inner: Math.max(0, inner), outer: Math.min(outer, MAX_REACH), pitchDeg: extPitch },
-      nominalPitchDeg: nominalPitch,
-      extendedPitchDeg: extPitch,
-      // The reachable azimuths are joint 1's range; the gap behind the base is
-      // the part of the circle it cannot turn into.
-      sector: Math.min(Math.abs(LIMITS[0][0]), Math.abs(LIMITS[0][1])),
-      tipHeight: planeZ + hoverM,
-      flangeZ: flangeZ,
-      toolAxis: topDown ? "x+" : "current",
-    };
+    if (reachBandCache.size >= 16) reachBandCache.delete(reachBandCache.keys().next().value);
+    reachBandCache.set(key, result);
+    return result;
   }
 
 

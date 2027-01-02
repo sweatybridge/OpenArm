@@ -268,7 +268,8 @@ def _build_cad_manifest(arm_kind: str = "b601") -> dict:
     }
     raw = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
     etag = f'W/"{hashlib.sha256(raw).hexdigest()[:16]}"'
-    _CAD_MANIFEST_CACHE[kind] = (stamp, manifest, raw, etag)
+    gz = gzip.compress(raw, compresslevel=6) if len(raw) >= _GZIP_MIN_BYTES else b""
+    _CAD_MANIFEST_CACHE[kind] = (stamp, manifest, raw, etag, gz)
     return manifest
 
 
@@ -278,9 +279,13 @@ async def handle_cad_manifest(request: web.Request) -> web.Response:
     cached = _CAD_MANIFEST_CACHE.get(arm)
     if cached is not None and cached[2] is not None and cached[3] is not None:
         raw, etag = cached[2], cached[3]
-        headers = {"Cache-Control": "no-cache", "ETag": etag}
+        gz = cached[4] if len(cached) > 4 else b""
+        headers = {"Cache-Control": "no-cache", "ETag": etag, "Vary": "Accept-Encoding"}
         if _etag_matches(request.headers.get("If-None-Match"), etag):
             return web.Response(status=304, headers=headers)
+        if gz and _accepts_gzip(request.headers.get("Accept-Encoding")):
+            headers["Content-Encoding"] = "gzip"
+            return web.Response(body=gz, content_type="application/json", charset="utf-8", headers=headers)
         return web.Response(body=raw, content_type="application/json", charset="utf-8", headers=headers)
     return web.json_response(manifest, headers={"Cache-Control": "no-cache"})
 
@@ -402,17 +407,20 @@ async def handle_file(request: web.Request) -> web.StreamResponse:
             if data is None:
                 raise web.HTTPNotFound()
             ctype, headers, _forced = safe_media_response_meta(name, content_type="image/jpeg")
+            headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
             return web.Response(body=data, content_type=ctype, headers=headers)
         if name == "meta.json":
             meta = await asyncio.to_thread(store.read_capture_meta, capture_id)
             if meta is None:
                 raise web.HTTPNotFound()
             _ctype, headers, _forced = safe_media_response_meta(name, content_type="application/json")
+            headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
             return web.json_response(meta, headers=headers)
     path = resolve_contained_file(app["captures"], capture_id, name)
     if path is None:
         raise web.HTTPNotFound()
     ctype, headers, forced_attachment = safe_media_response_meta(name)
+    headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
     if forced_attachment:
         data = await asyncio.to_thread(path.read_bytes)
         return web.Response(body=data, content_type=ctype, headers=headers)

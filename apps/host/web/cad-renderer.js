@@ -152,7 +152,8 @@
           parent.t[1] + offset[1],
           parent.t[2] + offset[2],
         ];
-        let R = G.matMul(parent.R, G.rpyToMatrix(j.rpy || [0, 0, 0]));
+        const fixedR = j._fixedR || (j._fixedR = G.rpyToMatrix(j.rpy || [0, 0, 0]));
+        let R = G.matMul(parent.R, fixedR);
         if (j.type === "revolute" || j.type === "continuous") {
           const angle = Object.prototype.hasOwnProperty.call(jointAngle, j.name)
             ? jointAngle[j.name] : 0;
@@ -823,26 +824,26 @@
       }
     }
 
-    function poseCacheKey(q, basePose) {
-      let s = "";
-      if (Array.isArray(q)) {
-        for (let i = 0; i < q.length; i += 1) s += Number(q[i]).toFixed(4) + ",";
+    function arraysClose(a, b) {
+      const aArr = Array.isArray(a);
+      const bArr = Array.isArray(b);
+      if (aArr !== bArr) return false;
+      if (!aArr) return true;
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) {
+        if (Math.abs(Number(a[i]) - Number(b[i])) >= 1e-5) return false;
       }
-      if (Array.isArray(basePose)) {
-        s += "|";
-        for (let i = 0; i < basePose.length; i += 1) s += Number(basePose[i]).toFixed(4) + ",";
-      }
-      return s;
+      return true;
     }
 
     function drawModelParts(model, q, alpha, basePose) {
-      const key = poseCacheKey(q, basePose);
       let matrices = model._cachedMatrices;
-      if (!matrices || model._cachedPoseKey !== key) {
+      if (!matrices || !arraysClose(model._cachedQ, q) || !arraysClose(model._cachedBasePose, basePose)) {
         matrices = computeLinkTransforms(
           model.manifest.joints, q, model.manifest.gripper, basePose, model.manifest.joint_order
         ).matrices;
-        model._cachedPoseKey = key;
+        model._cachedQ = Array.isArray(q) ? q.map(Number) : null;
+        model._cachedBasePose = Array.isArray(basePose) ? basePose.map(Number) : null;
         model._cachedMatrices = matrices;
         model._cachedPartMats = new Array(model.parts.length);
         for (let i = 0; i < model.parts.length; i += 1) {

@@ -379,17 +379,50 @@
       return { u: at[0], v: at[1] };
     }
 
-    function ringPoint(camera, pose, radius, angle, box) {
-      return toCanvas(projectToFrame(camera, pose,
-        [radius * Math.cos(angle), radius * Math.sin(angle), band.tipHeight]), box);
+    const trigCache = new Map();
+    function sectorTrig(sector, samples) {
+      const key = Number(sector).toFixed(5) + ":" + samples;
+      let tbl = trigCache.get(key);
+      if (!tbl) {
+        const cs = new Float64Array(samples + 1);
+        const sn = new Float64Array(samples + 1);
+        for (let i = 0; i <= samples; i += 1) {
+          const angle = -sector + (2 * sector * i) / samples;
+          cs[i] = Math.cos(angle);
+          sn[i] = Math.sin(angle);
+        }
+        tbl = { cs: cs, sn: sn };
+        if (trigCache.size >= 8) trigCache.clear();
+        trigCache.set(key, tbl);
+      }
+      return tbl;
     }
 
     function sampleRing(camera, pose, radius, sector, samples, box) {
       const pts = [];
+      const tbl = sectorTrig(sector, samples);
+      const turn = frameTurn();
+      const invTurn = turn ? ((4 - turn) % 4) : 0;
+      const oddTurn = (turn % 2) === 1;
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      const calSize = turn ? camCalibration().image_size : null;
+      const sx = oddTurn ? (vw / calSize[1]) : 1;
+      const sy = oddTurn ? (vh / calSize[0]) : 1;
+      const mapSize = oddTurn ? calSize : [vw, vh];
+      const z = band.tipHeight;
+      const pt = [0, 0, z];
       for (let index = 0; index <= samples; index += 1) {
-        const angle = -sector + (2 * sector * index) / samples;
-        const p = ringPoint(camera, pose, radius, angle, box);
-        if (p) pts.push(p);
+        pt[0] = radius * tbl.cs[index];
+        pt[1] = radius * tbl.sn[index];
+        let pixel = project(camera, pose, pt);
+        if (!pixel) continue;
+        if (turn) {
+          const at = G.mapPixel(pixel.u, pixel.v, mapSize, invTurn);
+          pixel = oddTurn ? { u: at[0] * sx, v: at[1] * sy } : { u: at[0], v: at[1] };
+        }
+        const cp = toCanvas(pixel, box);
+        if (cp) pts.push(cp);
       }
       return pts;
     }
@@ -779,13 +812,21 @@
       if (!livePose) liveAt = Date.now();
       lossLogged = false;
 
+      let lastDetectMs = 0;
+      const MIN_DETECT_INTERVAL_MS = 65;
+
       function scheduleDetect() {
         if (!shouldTrack() || detectTimer || detectFrame) return;
         if (typeof video.requestVideoFrameCallback === "function") {
-          // One tag solve per camera frame, not a fixed 320 ms timer: the
-          // absolute anchor is then only one frame old when the phone moves.
-          detectFrame = video.requestVideoFrameCallback(() => {
+          // One tag solve per camera frame, capped at ~15 Hz so main-thread
+          // ArUco stays well under frame budget while keeping handheld tracking crisp.
+          detectFrame = video.requestVideoFrameCallback((now) => {
             detectFrame = 0;
+            if (now - lastDetectMs < MIN_DETECT_INTERVAL_MS) {
+              scheduleDetect();
+              return;
+            }
+            lastDetectMs = now;
             tick();
           });
         } else {

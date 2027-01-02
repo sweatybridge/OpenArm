@@ -585,12 +585,21 @@
       if (pc.iceGatheringState !== "complete") {
         await new Promise((resolve) => {
           const ac = new AbortController();
+          let graceTimer = 0;
           const done = () => {
             clearTimeout(timer);
+            if (graceTimer) clearTimeout(graceTimer);
             ac.abort();
             resolve();
           };
           const timer = setTimeout(done, 3000);
+          pc.addEventListener("icecandidate", (ev) => {
+            if (!ev.candidate) {
+              done();
+            } else if (!graceTimer) {
+              graceTimer = setTimeout(done, 300);
+            }
+          }, { signal: ac.signal });
           pc.addEventListener("icegatheringstatechange", () => {
             if (pc.iceGatheringState === "complete") done();
           }, { signal: ac.signal });

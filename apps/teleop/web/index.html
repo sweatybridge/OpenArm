@@ -63,9 +63,9 @@
     pointer-events: none;
   }
   .pill {
-    background: rgba(12, 15, 20, 0.78); border: 1px solid var(--border);
+    background: rgba(12, 15, 20, 0.88); border: 1px solid var(--border);
     border-radius: 999px; padding: 4px 10px; font-size: 12px; color: var(--text);
-    backdrop-filter: blur(6px); font-variant-numeric: tabular-nums;
+    font-variant-numeric: tabular-nums;
   }
   .pill.ok { border-color: var(--ok); color: #bbf7d0; }
   .pill.warn { border-color: var(--warn); color: #fef3c7; }
@@ -263,6 +263,8 @@
     } else if (document.visibilityState === "visible" && document.hasFocus() && !isVideoStalledNow()) {
       trackingEnabled = true;
       renderControls();
+    } else if (isVideoStalledNow()) {
+      setStatus("cannot engage: waiting for live video", "warn");
     }
   }
 

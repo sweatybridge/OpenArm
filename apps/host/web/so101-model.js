@@ -283,8 +283,17 @@
     };
   }
 
+  const reachBandCache = new Map();
   function computeReachBand(tipHeightWorld, basePose) {
     const bp = parseBasePose(basePose);
+    const key = Number(tipHeightWorld).toFixed(4) + "|"
+      + bp.map((v) => v.toFixed(4)).join(",");
+    if (reachBandCache.has(key)) {
+      const hit = reachBandCache.get(key);
+      reachBandCache.delete(key);
+      reachBandCache.set(key, hit);
+      return hit;
+    }
     const localZ = Number(tipHeightWorld) - bp[2];
     let inner = null;
     let outer = null;
@@ -296,10 +305,11 @@
         warmSeed = ik.q;
         if (inner === null) inner = r;
         outer = r;
+      } else if (outer !== null) {
+        break;
       }
     }
-    if (inner === null || outer === null || outer <= inner) return null;
-    return {
+    const result = (inner === null || outer === null || outer <= inner) ? null : {
       inner: inner,
       outer: outer,
       tipHeight: Number(tipHeightWorld),
@@ -308,11 +318,16 @@
       // Shoulder pan limit is ±1.92 rad (~±110 deg) around arm +X.
       sector: [JOINTS[0].limits[0], JOINTS[0].limits[1]],
     };
+    if (reachBandCache.size >= 16) reachBandCache.delete(reachBandCache.keys().next().value);
+    reachBandCache.set(key, result);
+    return result;
   }
 
   function sampleReachArc(band, radius, steps) {
     if (!band || !(radius > 0)) return [];
     const n = Math.max(8, Number(steps) || 72);
+    const cacheKey = Number(radius).toFixed(5) + ":" + n;
+    if (band._arcCache && band._arcCache[cacheKey]) return band._arcCache[cacheKey];
     const [a0, a1] = band.sector;
     const { R, t } = basePoseTransform(band.basePose);
     const lz = band.localZ;
@@ -327,6 +342,8 @@
         R[2][0] * lx + R[2][1] * ly + R[2][2] * lz + t[2],
       ];
     }
+    if (!band._arcCache) band._arcCache = Object.create(null);
+    band._arcCache[cacheKey] = pts;
     return pts;
   }
 
