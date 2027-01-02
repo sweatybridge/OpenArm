@@ -7,7 +7,7 @@ description: >-
   putting Safety Kernel violations first, and verifies automated safety-invariant test coverage.
   Use when the user asks for a safety review, safety audit, hazard analysis, or pre-hardware
   check of robot control code or PRs.
-version: 1.0.0
+version: 1.1.0
 ---
 
 # Robotics Safety Review (`robot-safety-review`)
@@ -170,3 +170,53 @@ Rules for the report:
   without reading the exact lines.
 - Conclude by asking the user which findings they want fixed (e.g., all `P0`+`P1`, or everything)
   before editing any files.
+
+---
+
+## 5. Multi-Round Audit & Fix Loop Orchestration (Token-Efficient Fresh Eyes)
+
+When asked to review, fix, and loop until no `P0`/`P1` findings remain across the repository,
+preserve **true fresh-eyes coverage** while avoiding redundant exploration and multi-round churn:
+
+1. **Pre-index production slices before delegating:**
+   - Run [`scripts/area_index.py`](./scripts/area_index.py) (`--since <prev_clean_sha>` on Round 2+)
+     to get the canonical sorted list of production files and `1-N` line cutoffs (automatically
+     stopping before `#[cfg(test)]` in Rust and skipping `tests/`, `Dockerfile`, and build files).
+   - Paste the exact target file paths and `1-N` line bounds into each auditor's prompt in
+     canonical order so auditors spend turns auditing instead of hunting, and independent fresh-eyes
+     passes over the same commit maximize prompt-cache reuse.
+2. **One auditor per area (never overlapping lens subagents):**
+   - Delegate **1 fresh-eyes read-only (`research`) auditor per area** (`edge-b601`, `edge-so101`,
+     `teleop`, `host-gateway`, `host-substrate-lib`).
+   - Only split a large area along **disjoint** code partitions (e.g., `gateway/planner/` vs.
+     `gateway/capture/`) when it exceeds a comfortable single-context window — never spawn multiple
+     auditors over the same files by hazard lens (that multiplies input tokens and misses
+     cross-cutting bugs).
+   - Apply fixes directly in the parent agent rather than spawning `self` fixer subagents.
+3. **Require in-agent orthogonal axis sign-off (prevent early stopping):**
+   - Instruct each single auditor not to stop after finding 3–5 bugs; require a 1-line `PASS` or
+     finding reference for every applicable hazard axis before finishing:
+     - **Bounds & Quantization:** joint/velocity/torque/gain ceilings, NaN/Inf, wire encoding.
+     - **Timing & Watchdogs:** CAN/serial/host watchdogs, keepalives during slow/sparse waits, RX
+       freshness/stale-feedback timeouts.
+     - **Concurrency, Lifecycle & E-Stop:** lock ordering, `/stop` preemption & thread join,
+       partial disable failures, hardware-fault vs. software-stop shutdown, lease/SQL exclusion
+       locks.
+     - **Boundaries & Geometry:** CSRF/Origin/Content-Type, `stop_epoch`, arm identity,
+       world/arm frame transforms, worktop/self/inter-arm collision guards.
+4. **Run an invariant-class sibling sweep before committing each round:**
+   - Whenever fixing a `P0`/`P1`, immediately grep (`rg`) the repo for all sibling sites sharing
+     that invariant class (e.g., every plan persistence site for `stop_epoch`, every arm-ID/kind
+     check, every `frame` parser, every blocking sleep inside a watchdog-protected loop) and close
+     all siblings in the same commit so the next fresh-eyes round finds genuinely new defects
+     instead of trivial siblings.
+5. **Graduate clean areas and cap concurrency:**
+   - Maintain a short ledger of verified invariants + `last_clean_sha` per area. Once an unmodified
+     area returns `0 P0, 0 P1 — CLEAN` across **two** independent fresh-eyes passes (or remains
+     unmodified since its last clean pass after Round 2), freeze it unless a later edit touches its
+     files or shared interfaces.
+   - Keep active subagent concurrency at **1–2** (strictly 1 on tight quotas) to avoid mid-flight
+     quota failures, and retire finished subagents cleanly.
+   - If the user explicitly opts into tiered models, use a two-stage fresh-eyes funnel (`flash`
+     wide scan for candidate sites → top-tier model for deep proof & trigger verification).
+
