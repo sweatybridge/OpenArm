@@ -420,6 +420,7 @@
     let armStyle = options.initialArmStyle === "urdf" ? "urdf" : "cad"; // "cad" | "urdf"
     let showHeightfield = options.initialShowHeightfield !== false;
     let heightfield = null;
+    let heightfieldVer = 0;
     let rafId = 0;
     let lastDrawAt = 0;
     let hoverPoint = null;
@@ -654,7 +655,8 @@
       return bandCache;
     }
 
-    function currentProjector(size) {
+    function currentProjector(size, bounds) {
+      let cachedViewProj = null;
       if (viewMode === "3d") {
         const cam = makeOrbitCamera(orbit, size.width, size.height);
         return {
@@ -662,15 +664,29 @@
           cam: cam,
           project: (pt) => projectOrbit(cam, pt),
           unproject: (sx, sy, z) => unprojectOrbitToPlane(cam, sx, sy, z),
+          getViewProj: () => {
+            if (!cachedViewProj && window.CadRenderer) {
+              cachedViewProj = window.CadRenderer.makeOrbitViewProj(cam, 0.03, 8.0);
+            }
+            return cachedViewProj;
+          },
         };
       }
-      const curBounds = activeBounds();
+      const curBounds = bounds || activeBounds();
       const view = makeTopDownView(curBounds, topPan, topZoom, size.width, size.height);
       return {
         mode: "topdown",
         view: view,
         project: (pt) => projectTopDown(view, pt),
         unproject: (sx, sy, z) => unprojectTopDown(view, sx, sy, z),
+        getViewProj: (sz) => {
+          if (!cachedViewProj && window.CadRenderer) {
+            const w = (sz && sz.width) || size.width;
+            const h = (sz && sz.height) || size.height;
+            cachedViewProj = window.CadRenderer.makeTopDownViewProj(view, w, h);
+          }
+          return cachedViewProj;
+        },
       };
     }
 
@@ -684,7 +700,7 @@
         return;
       }
       if (cadRenderer && cadRenderer.hasTableGL && window.CadRenderer) {
-        const viewProj = window.CadRenderer.makeOrbitViewProj(proj.cam, 0.03, 8.0);
+        const viewProj = proj.getViewProj(size);
         const tblGl = cadRenderer.renderTablePlane(
           viewProj, tableCanvas, b, planeZ, canvas.width, canvas.height, tableTexDirty
         );
@@ -735,15 +751,22 @@
       const a = proj.project(p0);
       const b = proj.project(p1);
       if (!a || !b) return;
-      ctx.save();
       ctx.strokeStyle = strokeStyle;
       ctx.lineWidth = lineWidth || 1;
-      if (dash) ctx.setLineDash(dash);
-      ctx.beginPath();
-      ctx.moveTo(a.x, a.y);
-      ctx.lineTo(b.x, b.y);
-      ctx.stroke();
-      ctx.restore();
+      if (dash) {
+        ctx.save();
+        ctx.setLineDash(dash);
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+      }
     }
 
     function drawGridAndAxes(proj, planeZ, bounds) {
@@ -1351,9 +1374,7 @@
             }
           }
         });
-        const viewProj = proj.mode === "3d"
-          ? window.CadRenderer.makeOrbitViewProj(proj.cam, 0.03, 8.0)
-          : window.CadRenderer.makeTopDownViewProj(proj.view, size.width, size.height);
+        const viewProj = proj.getViewProj(size);
         const eyePos = proj.mode === "3d" ? proj.cam.eye : [0.22, 0.0, 2.0];
         const glCanvas = cadRenderer.render(
           viewProj, eyePos, q, canvas.width, canvas.height, isLive ? 1.0 : 0.72,
@@ -1627,10 +1648,12 @@
     let lastTexAt = -1e9;
     let lastTexSig = "";
     let lastFusedCount = 0;
+    let lastFrameSig = "";
     let interactiveUntil = 0;
 
     function markInteractive() {
       interactiveUntil = performance.now() + 220;
+      lastFrameSig = "";
     }
 
     function render(now) {
@@ -1648,9 +1671,6 @@
       lastDrawAt = tNow;
 
       const size = sizeCanvas();
-      ctx.fillStyle = "#0b0e13";
-      ctx.fillRect(0, 0, size.width, size.height);
-
       const config = getConfig();
       const planeZ = Number((config && config.plane_z) || 0);
       const height = Number(getHeight() || 0);
@@ -1668,14 +1688,52 @@
           + ":" + (c && c.turn !== undefined ? c.turn : "")
           + ":" + (c && c.T ? poseSignature(c.T) : "");
       }
+      let texUpdated = false;
       if ((tNow - lastTexAt) >= 48 && (texSig !== lastTexSig || lastFusedCount === 0)) {
         lastFusedCount = fuseTableTexture(cams, planeZ);
         lastTexAt = tNow;
         lastTexSig = texSig;
+        texUpdated = true;
       }
       const fusedCount = lastFusedCount;
-      const proj = currentProjector(size);
+      const armQ = getArmJoints();
       const secArms = collectSecondaryArms();
+      const markers = getMarkers() || [];
+      const cadSt = (armStyle === "cad" && cadRenderer) ? cadRenderer.getStatus() : null;
+      const camSig = viewMode === "3d"
+        ? (orbit.yaw.toFixed(4) + "," + orbit.pitch.toFixed(4) + "," + orbit.distance.toFixed(4) + ","
+          + orbit.target[0].toFixed(3) + "," + orbit.target[1].toFixed(3) + "," + orbit.target[2].toFixed(3))
+        : (topPan.x.toFixed(3) + "," + topPan.y.toFixed(3) + "," + topZoom.toFixed(4));
+      let armSig = Array.isArray(armQ) ? armQ.map((v) => Number(v).toFixed(3)).join(",") : "";
+      for (let i = 0; i < secArms.length; i += 1) {
+        const sq = secArms[i] && secArms[i].joints;
+        armSig += ";" + (secArms[i].id || i) + ":" + (Array.isArray(sq) ? sq.map((v) => Number(v).toFixed(3)).join(",") : "");
+      }
+      let mkSig = String(markers.length);
+      for (let i = 0; i < markers.length; i += 1) {
+        const mt = markers[i] && markers[i].target && markers[i].target.tip;
+        mkSig += "|" + (mt ? (mt[0].toFixed(3) + "," + mt[1].toFixed(3) + "," + mt[2].toFixed(3)) : "")
+          + ":" + ((markers[i] && markers[i].vias && markers[i].vias.length) || 0);
+      }
+      const hfSig = heightfield ? (heightfield.objects.length + ":" + heightfieldVer) : ("0:" + heightfieldVer);
+      const clr = getInterArmReport();
+      const clrSig = clr ? (String(clr.safe) + ":" + String(clr.min_clearance_m)) : "";
+      const frameSig = texSig + "|" + fusedCount + "|" + size.width + "x" + size.height + "|" + viewMode
+        + "|" + camSig + "|" + height.toFixed(4) + "|" + String(getToolAxis() || "") + "|" + armStyle
+        + "|" + (cadSt ? (cadSt.state + ":" + cadSt.loaded + "/" + cadSt.total) : "")
+        + "|" + (showHeightfield ? 1 : 0)
+        + "|" + armSig + "|" + mkSig + "|" + hfSig + "|" + clrSig
+        + "|" + (hoverPoint ? (hoverPoint[0].toFixed(3) + "," + hoverPoint[1].toFixed(3)) : "");
+      if (!texUpdated && !interacting && frameSig === lastFrameSig) {
+        rafId = requestAnimationFrame(render);
+        return;
+      }
+      lastFrameSig = frameSig;
+
+      ctx.fillStyle = "#0b0e13";
+      ctx.fillRect(0, 0, size.width, size.height);
+
+      const proj = currentProjector(size, bounds);
 
       drawTablePlane(proj, planeZ, size, bounds);
       drawGridAndAxes(proj, planeZ, bounds);
@@ -1683,10 +1741,10 @@
       drawHeightfield(proj, planeZ);
       drawReachBand(proj, config, height);
       drawCameraFrustums(proj, cams, planeZ);
-      drawRobotArm(proj, getArmJoints(), planeZ, size, secArms);
+      drawRobotArm(proj, armQ, planeZ, size, secArms);
       drawSecondaryArms(proj, planeZ, secArms);
       drawHeightfieldLabels(proj);
-      drawMarkers(proj, getMarkers(), planeZ);
+      drawMarkers(proj, markers, planeZ);
       drawHoverReticle(proj, planeZ, size);
       drawClearanceHud(size);
 
@@ -1701,15 +1759,15 @@
           : (sourceFilter + " only"));
       let armTag = "URDF";
       if (armStyle === "cad") {
-        const cadSt = cadRenderer ? cadRenderer.getStatus() : { state: "unavailable" };
+        const cadStatus = cadSt || { state: "unavailable" };
         if (cadRenderer && cadRenderer.ready) {
           armTag = "CAD";
-        } else if (cadSt.state === "unavailable") {
+        } else if (cadStatus.state === "unavailable") {
           armTag = "URDF (no STL)";
-        } else if (cadSt.state === "error") {
+        } else if (cadStatus.state === "error") {
           armTag = "CAD err";
-        } else if (cadSt.state === "loading" && cadSt.total > 0) {
-          armTag = "CAD loading (" + cadSt.loaded + "/" + cadSt.total + ")…";
+        } else if (cadStatus.state === "loading" && cadStatus.total > 0) {
+          armTag = "CAD loading (" + cadStatus.loaded + "/" + cadStatus.total + ")…";
         } else {
           armTag = "CAD loading…";
         }
@@ -1831,7 +1889,7 @@
     canvas.addEventListener("pointercancel", (e) => {
       if (drag && drag.id === e.pointerId) drag = null;
     });
-    canvas.addEventListener("pointerleave", () => { hoverPoint = null; });
+    canvas.addEventListener("pointerleave", () => { hoverPoint = null; lastFrameSig = ""; });
     canvas.addEventListener("contextmenu", (e) => { if (active) e.preventDefault(); });
     canvas.addEventListener("dblclick", () => { if (active) { markInteractive(); resetCamera(); } });
     canvas.addEventListener("wheel", (e) => {
@@ -1849,6 +1907,7 @@
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "visible" && active && !rafId) {
+          lastFrameSig = "";
           rafId = requestAnimationFrame(render);
         }
       });
@@ -1858,6 +1917,7 @@
       start: function () {
         if (active) return;
         active = true;
+        lastFrameSig = "";
         if (!rafId) rafId = requestAnimationFrame(render);
       },
       stop: function () {
@@ -1869,13 +1929,16 @@
       },
       setMode: function (mode) {
         viewMode = mode === "3d" ? "3d" : "topdown";
+        lastFrameSig = "";
       },
       setSource: function (src) {
         sourceFilter = (src === "cam1" || src === "cam2") ? src : "fused";
         lastTexSig = "";
+        lastFrameSig = "";
       },
       setArmStyle: function (style) {
         armStyle = style === "urdf" ? "urdf" : "cad";
+        lastFrameSig = "";
         if (armStyle === "cad" && cadRenderer) {
           if (cadRenderer.getStatus().state === "idle") {
             cadRenderer.load();
@@ -1890,12 +1953,15 @@
       },
       setHeightfield: function (doc) {
         heightfield = doc ? decodeHeightfield(doc) : null;
+        heightfieldVer += 1;
+        lastFrameSig = "";
         if (cadRenderer && typeof cadRenderer.setObjectMeshes === "function") {
           cadRenderer.setObjectMeshes(heightfield ? heightfield.meshes : []);
         }
       },
       setShowHeightfield: function (on) {
         showHeightfield = !!on;
+        lastFrameSig = "";
       },
       resetCamera: resetCamera,
       get mode() { return viewMode; },

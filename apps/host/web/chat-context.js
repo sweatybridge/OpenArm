@@ -369,6 +369,36 @@
     let foldedUnits = 0;
     let highestTier = 0;
 
+    function messageCost(message) {
+      let c = 0;
+      let img = 0;
+      if (!message) return { chars: 0, images: 0 };
+      if (typeof message.content === "string") {
+        c += message.content.length;
+      } else if (Array.isArray(message.content)) {
+        for (const part of message.content) {
+          if (!part) continue;
+          if (part.type === "text") c += String(part.text || "").length;
+          else if (part.type === "image_url") img += 1;
+        }
+      }
+      if (Array.isArray(message.tool_calls)) {
+        c += JSON.stringify(message.tool_calls).length;
+      }
+      return { chars: c, images: img };
+    }
+
+    function tallyAll() {
+      let c = overheadChars;
+      let img = 0;
+      for (const message of history) {
+        const cost = messageCost(message);
+        c += cost.chars;
+        img += cost.images;
+      }
+      return { chars: c, images: img };
+    }
+
     function overBudget() {
       return estimateTokens(history, overheadChars) > targetTokens || history.length > maxMessages;
     }
@@ -390,11 +420,26 @@
       }
     }
 
+    // Tier 3 & 4: Track running chars/images incrementally to avoid O(N^2) rescans.
+    const budget = tallyAll();
+    function overTrackedBudget() {
+      return (Math.ceil(budget.chars / 3.5) + budget.images * 1200) > targetTokens
+        || history.length > maxMessages;
+    }
+    function subtractSlice(start, count) {
+      for (let i = start; i < start + count; i += 1) {
+        const cost = messageCost(history[i]);
+        budget.chars -= cost.chars;
+        budget.images -= cost.images;
+      }
+    }
+
     // Tier 3: Drop whole completed earlier user tasks along isRealUserTurn boundaries.
-    while (overBudget()) {
+    while (overTrackedBudget()) {
       const nextUser = history.findIndex((msg, idx) => idx > 0 && isRealUserTurn(msg));
       if (nextUser <= 0) break;
       summariseUnitIntoProgress(history, 0, nextUser, progressState, summariseResult);
+      subtractSlice(0, nextUser);
       history.splice(0, nextUser);
       droppedMessages += nextUser;
       highestTier = 3;
@@ -402,16 +447,17 @@
 
     // Tier 4: Intra-task sliding fold — pin history[0] (the active real user prompt)
     // and fold the oldest middle atomic tool units into the progress digest.
-    if (overBudget() && history.length > 2) {
+    if (overTrackedBudget() && history.length > 2) {
       const pinStart = isRealUserTurn(history[0]) ? 1 : 0;
       const units = groupAtomicUnits(history, pinStart);
       let unitIdx = 0;
       let removedSoFar = 0;
-      while (overBudget() && (units.length - unitIdx) > 1) {
+      while (overTrackedBudget() && (units.length - unitIdx) > 1) {
         const oldest = units[unitIdx];
         const start = oldest.start - removedSoFar;
         const count = oldest.end - oldest.start;
         summariseUnitIntoProgress(history, start, start + count, progressState, summariseResult);
+        subtractSlice(start, count);
         history.splice(start, count);
         removedSoFar += count;
         droppedMessages += count;

@@ -103,13 +103,16 @@
       if (i + total > buffer.length) {
         break; // wait for more bytes
       }
-      const frame = buffer.subarray(i, i + total);
-      const expected = feetechChecksum(frame.subarray(0, total - 1));
-      if (frame[total - 1] === expected) {
+      let sum = 0;
+      for (let k = i + 2, end = i + total - 1; k < end; k += 1) {
+        sum += buffer[k];
+      }
+      const expected = (~sum) & 0xff;
+      if (buffer[i + total - 1] === expected) {
         packets.push({
           id,
-          error: frame[4],
-          params: frame.slice(5, total - 1),
+          error: buffer[i + 4],
+          params: buffer.slice(i + 5, i + total - 1),
         });
         i += total;
       } else {
@@ -317,10 +320,15 @@
         }
         if (res.timeout) break;
         if (res.value && res.value.length) {
-          const merged = new Uint8Array(this._rxBuf.length + res.value.length);
-          merged.set(this._rxBuf, 0);
-          merged.set(res.value, this._rxBuf.length);
-          const parsed = parseStatusPackets(merged);
+          let buf;
+          if (this._rxBuf.length === 0) {
+            buf = res.value;
+          } else {
+            buf = new Uint8Array(this._rxBuf.length + res.value.length);
+            buf.set(this._rxBuf, 0);
+            buf.set(res.value, this._rxBuf.length);
+          }
+          const parsed = parseStatusPackets(buf);
           this._rxBuf = parsed.remaining;
           for (const pkt of parsed.packets) {
             collected.push(pkt);
@@ -359,7 +367,7 @@
       }
       // Drain status replies so the read buffer starts clean.
       await this._readPackets(this.ids.length, 40);
-      this._rxBuf = new Uint8Array(0);
+      this._rxBuf = EMPTY_U8;
     }
 
     /**
@@ -430,8 +438,15 @@
 
     async readRadians() {
       const ticks = await this.readTicks();
-      const missing = this.ids.filter((id) => ticks[id] === undefined);
-      if (missing.length > 0) {
+      let missing = null;
+      for (let i = 0; i < this.ids.length; i += 1) {
+        const id = this.ids[i];
+        if (ticks[id] === undefined) {
+          if (!missing) missing = [];
+          missing.push(id);
+        }
+      }
+      if (missing) {
         throw new Error(`missing encoder reply from servo IDs: ${missing.join(", ")}`);
       }
       return ticksToRadians(ticks, this.calibration);

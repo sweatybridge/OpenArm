@@ -429,7 +429,7 @@
       if (Array.isArray(t.q_leader)) {
         txt += " · q_leader: [" + t.q_leader.map((v) => Number(v).toFixed(3)).join(", ") + "]";
       }
-      footerJoints.textContent = txt;
+      if (footerJoints.textContent !== txt) footerJoints.textContent = txt;
     }
   }
 

@@ -3,7 +3,11 @@ from __future__ import annotations
 
 from pathlib import Path
 import asyncio
+import gzip
+import hashlib
+import json
 import os
+import stat
 import xml.etree.ElementTree as ET
 
 from aiohttp import web
@@ -126,6 +130,21 @@ def _parse_floats(text, default):
         return list(default)
 
 
+def _cad_manifest_stamp(kind: str, urdf_path: Path) -> tuple:
+    """Cheap stat fingerprint of URDF + mesh dirs so partial-mesh manifests stay cached until files change."""
+    try:
+        urdf_mtime = urdf_path.stat().st_mtime_ns
+    except OSError:
+        urdf_mtime = -1
+    dir_mtimes = []
+    for d in _cad_mesh_dirs(kind):
+        try:
+            dir_mtimes.append(d.stat().st_mtime_ns)
+        except OSError:
+            dir_mtimes.append(-1)
+    return (urdf_mtime, tuple(dir_mtimes))
+
+
 def _build_cad_manifest(arm_kind: str = "b601") -> dict:
     """Parse an arm URDF into a browser-ready JSON manifest (materials, joints, visuals)."""
     kind = (arm_kind or "b601").strip().lower()
@@ -134,18 +153,18 @@ def _build_cad_manifest(arm_kind: str = "b601") -> dict:
         return {"ok": False, "available": False, "arm": kind,
                 "error": f"unknown arm kind {kind!r}",
                 "materials": {}, "joints": [], "visuals": []}
-    cached = _CAD_MANIFEST_CACHE.get(kind)
-    if cached is not None:
-        return cached
-    import xml.etree.ElementTree as ET
-
     urdf_path = CAD_DIR / spec["urdf"]
-    mesh_dir = spec["mesh_dir"]
+    stamp = _cad_manifest_stamp(kind, urdf_path)
+    cached = _CAD_MANIFEST_CACHE.get(kind)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
     url_prefix = spec["url_prefix"]
     if not urdf_path.is_file():
-        return {"ok": True, "available": False, "arm": kind, "robot": spec["urdf"],
-                "materials": {}, "joints": [], "visuals": [],
-                "error": f"{spec['urdf']} not found"}
+        missing = {"ok": True, "available": False, "arm": kind, "robot": spec["urdf"],
+                   "materials": {}, "joints": [], "visuals": [],
+                   "error": f"{spec['urdf']} not found"}
+        _CAD_MANIFEST_CACHE[kind] = (stamp, missing, None, None)
+        return missing
 
     root = ET.parse(urdf_path).getroot()
     materials = {}
@@ -238,15 +257,23 @@ def _build_cad_manifest(arm_kind: str = "b601") -> dict:
         "joints": joints,
         "visuals": visuals,
     }
-    if available_meshes > 0 and available_meshes == len(visuals):
-        _CAD_MANIFEST_CACHE[kind] = manifest
+    raw = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+    etag = f'W/"{hashlib.sha256(raw).hexdigest()[:16]}"'
+    _CAD_MANIFEST_CACHE[kind] = (stamp, manifest, raw, etag)
     return manifest
 
 
 async def handle_cad_manifest(request: web.Request) -> web.Response:
-    arm = request.query.get("arm", "b601")
-    return web.json_response(_build_cad_manifest(arm),
-                             headers={"Cache-Control": "no-store"})
+    arm = (request.query.get("arm", "b601") or "b601").strip().lower()
+    manifest = _build_cad_manifest(arm)
+    cached = _CAD_MANIFEST_CACHE.get(arm)
+    if cached is not None and cached[2] is not None and cached[3] is not None:
+        raw, etag = cached[2], cached[3]
+        headers = {"Cache-Control": "no-cache", "ETag": etag}
+        if _etag_matches(request.headers.get("If-None-Match"), etag):
+            return web.Response(status=304, headers=headers)
+        return web.Response(body=raw, content_type="application/json", charset="utf-8", headers=headers)
+    return web.json_response(manifest, headers={"Cache-Control": "no-cache"})
 
 
 async def handle_cad_mesh(request: web.Request) -> web.StreamResponse:
@@ -267,33 +294,89 @@ async def handle_cad_mesh(request: web.Request) -> web.StreamResponse:
     })
 
 
-def _static_text_response(request: web.Request, path: Path, content_type: str) -> web.StreamResponse:
-    st = path.stat()
+_STATIC_ASSET_CACHE: dict[Path, tuple[int, int, str, bytes, bytes]] = {}
+_GZIP_MIN_BYTES = 1024
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """RFC 9110 §13.1.2 weak entity-tag comparison for If-None-Match."""
+    if not if_none_match:
+        return False
+    target = etag[2:] if etag.startswith("W/") else etag
+    for raw_item in if_none_match.split(","):
+        item = raw_item.strip()
+        if not item:
+            continue
+        if item == "*":
+            return True
+        if item.startswith("W/"):
+            item = item[2:]
+        if item == target:
+            return True
+    return False
+
+
+def _accepts_gzip(accept_encoding: str | None) -> bool:
+    if not accept_encoding or "gzip" not in accept_encoding.lower():
+        return False
+    for part in accept_encoding.split(","):
+        tokens = [t.strip().lower() for t in part.split(";") if t.strip()]
+        if not tokens or tokens[0] != "gzip":
+            continue
+        q = 1.0
+        for param in tokens[1:]:
+            if param.startswith("q="):
+                try:
+                    q = float(param[2:])
+                except ValueError:
+                    q = 0.0
+        if q > 0.0:
+            return True
+    return False
+
+
+def _load_static_asset(path: Path) -> tuple[str, bytes, bytes] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    cached = _STATIC_ASSET_CACHE.get(path)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2], cached[3], cached[4]
+    raw = path.read_bytes()
     etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
-    headers = {"Cache-Control": "no-cache", "ETag": etag}
-    if request.headers.get("If-None-Match") == etag:
+    gz = gzip.compress(raw, compresslevel=6) if len(raw) >= _GZIP_MIN_BYTES else b""
+    _STATIC_ASSET_CACHE[path] = (st.st_mtime_ns, st.st_size, etag, raw, gz)
+    return etag, raw, gz
+
+
+def _static_text_response(request: web.Request, path: Path, content_type: str,
+                          missing_name: str) -> web.StreamResponse:
+    asset = _load_static_asset(path)
+    if asset is None:
+        return web.Response(text="%s is missing next to capture_server.py" % missing_name, status=500)
+    etag, raw, gz = asset
+    headers = {"Cache-Control": "no-cache", "ETag": etag, "Vary": "Accept-Encoding"}
+    if _etag_matches(request.headers.get("If-None-Match"), etag):
         return web.Response(status=304, headers=headers)
-    return web.Response(text=path.read_text(encoding="utf-8"),
-                        content_type=content_type,
-                        headers=headers)
+    if gz and _accepts_gzip(request.headers.get("Accept-Encoding")):
+        headers["Content-Encoding"] = "gzip"
+        return web.Response(body=gz, content_type=content_type, charset="utf-8", headers=headers)
+    return web.Response(body=raw, content_type=content_type, charset="utf-8", headers=headers)
 
 
 async def handle_web_js(request: web.Request) -> web.StreamResponse:
     name = request.path.lstrip("/")
     if name not in WEB_JS_ASSETS:
         raise web.HTTPNotFound()
-    script = WEB_DIR / name
-    if not script.is_file():
-        return web.Response(text="%s is missing next to capture_server.py" % name, status=500)
     ctype = "text/css" if name.endswith(".css") else "text/javascript"
-    return _static_text_response(request, script, ctype)
+    return _static_text_response(request, WEB_DIR / name, ctype, name)
 
 
 async def _page(request: web.Request, name: str) -> web.StreamResponse:
-    page = WEB_DIR / name
-    if not page.is_file():
-        return web.Response(text="%s is missing next to capture_server.py" % name, status=500)
-    return _static_text_response(request, page, "text/html")
+    return _static_text_response(request, WEB_DIR / name, "text/html", name)
 
 
 async def handle_file(request: web.Request) -> web.StreamResponse:
@@ -322,7 +405,8 @@ async def handle_file(request: web.Request) -> web.StreamResponse:
         raise web.HTTPNotFound()
     ctype, headers, forced_attachment = safe_media_response_meta(name)
     if forced_attachment:
-        return web.Response(body=path.read_bytes(), content_type=ctype, headers=headers)
+        data = await asyncio.to_thread(path.read_bytes)
+        return web.Response(body=data, content_type=ctype, headers=headers)
     return web.FileResponse(path, headers=headers)
 
 

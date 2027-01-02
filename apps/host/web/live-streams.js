@@ -193,6 +193,7 @@
       c.pc = null;
       c.sessionUrl = null;
       if (c.video) c.video.srcObject = null;
+      releaseScratch(c.key);
       if (c.hint) {
         c.hint.hidden = false;
         if (c.hintStartHtml) c.hint.innerHTML = c.hintStartHtml;
@@ -452,6 +453,17 @@
       return entry;
     }
 
+    function releaseScratch(key) {
+      for (const map of [smallFrameScratch, frameScratch, rawFrameScratch]) {
+        const entry = map[key];
+        if (entry && entry.canvas) {
+          entry.canvas.width = 0;
+          entry.canvas.height = 0;
+          delete map[key];
+        }
+      }
+    }
+
     async function canvasToJpegDataUrlAsync(canvas, quality) {
       const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
       if (!blob) return null;
@@ -463,7 +475,7 @@
       });
     }
 
-    function grabRawFrame(camKey) {
+    function drawRawFrameCanvas(camKey) {
       const c = camOf(camKey);
       const vid = c.video;
       const width = vid && vid.videoWidth;
@@ -471,7 +483,21 @@
       if (!width || !height) return null;
       const entry = getScratch(rawFrameScratch, c.key, width, height);
       entry.ctx.drawImage(vid, 0, 0, width, height);
-      return { url: entry.canvas.toDataURL("image/jpeg", 0.90), width: width, height: height, camera: c.key };
+      return { canvas: entry.canvas, width: width, height: height, camera: c.key };
+    }
+
+    function grabRawFrame(camKey) {
+      const drawn = drawRawFrameCanvas(camKey);
+      if (!drawn) return null;
+      return { url: drawn.canvas.toDataURL("image/jpeg", 0.90), width: drawn.width, height: drawn.height, camera: drawn.camera };
+    }
+
+    async function grabRawFrameAsync(camKey) {
+      const drawn = drawRawFrameCanvas(camKey);
+      if (!drawn) return null;
+      const url = await canvasToJpegDataUrlAsync(drawn.canvas, 0.90);
+      if (!url) return null;
+      return { url: url, width: drawn.width, height: drawn.height, camera: drawn.camera };
     }
 
     function drawSmallRawCanvas(camKey, maxDim) {
@@ -555,7 +581,7 @@
       }
       try {
         const payload = { camera: c.key };
-        const raw = grabRawFrame(c.key);
+        const raw = await grabRawFrameAsync(c.key);
         if (raw && raw.url) {
           payload.frame_b64 = raw.url;
           const t = streamTurnFor(c.key);
@@ -602,6 +628,7 @@
       renderStreamHeader: renderStreamHeader,
       fitCamRig: fitCamRig,
       grabRawFrame: grabRawFrame,
+      grabRawFrameAsync: grabRawFrameAsync,
       grabSmallRawFrame: grabSmallRawFrame,
       grabSmallRawFrameAsync: grabSmallRawFrameAsync,
       grabFrame: grabFrame,

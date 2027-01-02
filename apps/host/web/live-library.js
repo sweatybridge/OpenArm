@@ -26,6 +26,22 @@
     const chatAside = $("#chat");
     const tabAgent = $("#tabAgent");
     const tabLib = $("#tabLibrary");
+    const libRunStatus = $("#libRunStatus");
+    const libRunText = $("#libRunText");
+    const libStopBtn = $("#libStopBtn");
+    const taskNameInput = $("#taskNameInput");
+    const taskModeSelect = $("#taskModeSelect");
+    const taskStopOnErr = $("#taskStopOnErr");
+    const taskStepsList = $("#taskStepsList");
+    const libCount = $("#libCount");
+    const libSkillsList = $("#libSkillsList");
+    const libTasksList = $("#libTasksList");
+    const libRefreshBtn = $("#libRefreshBtn");
+    const taskPreviewBtn = $("#taskPreviewBtn");
+    const taskClearBtn = $("#taskClearBtn");
+    const saveTaskBtn = $("#taskSaveBtn");
+    const saveSkillFooter = $("#saveSkillFooter");
+    let draftSaveTimer = 0;
 
     async function fetchLibrary() {
       try {
@@ -59,44 +75,48 @@
     }
 
     function setLibRunStatus(text, kind, showStop) {
-      const box = $("#libRunStatus");
-      const label = $("#libRunText");
-      const stopBtn = $("#libStopBtn");
-      if (!box || !label) return;
+      if (!libRunStatus || !libRunText) return;
       if (!text) {
-        box.hidden = true;
+        libRunStatus.hidden = true;
         return;
       }
-      box.hidden = false;
-      box.className = "lib-status" + (kind ? " " + kind : "");
-      label.textContent = text;
-      if (stopBtn) stopBtn.hidden = !showStop;
+      libRunStatus.hidden = false;
+      libRunStatus.className = "lib-status" + (kind ? " " + kind : "");
+      libRunText.textContent = text;
+      if (libStopBtn) libStopBtn.hidden = !showStop;
     }
 
     function previewTargetsOnStage(targets, options, defaultArm) {
       const markersOverlay = getMarkersOverlay();
-      markersOverlay.clear();
-      if (options && options.tool_axis) {
-        const wantTopDown = options.tool_axis === "x+";
-        if (Boolean(isTopDown()) !== wantTopDown) {
-          setTopDownMode(wantTopDown, true);
+      const apply = () => {
+        markersOverlay.clear();
+        if (options && options.tool_axis) {
+          const wantTopDown = options.tool_axis === "x+";
+          if (Boolean(isTopDown()) !== wantTopDown) {
+            setTopDownMode(wantTopDown, true);
+          }
         }
-      }
-      for (const tgt of targets || []) {
-        const tip = tgt.tip || tgt.point;
-        if (!Array.isArray(tip) || tip.length !== 3) continue;
-        const meta = Object.assign({}, tgt);
-        if (!meta.arm && defaultArm) meta.arm = defaultArm;
-        const placed = markersOverlay.addTip(tip, meta, Array.isArray(tgt.pixel) ? tgt.pixel : null);
-        if (placed && placed.ok && Array.isArray(tgt.via)) {
-          for (const vp of tgt.via) {
-            if (Array.isArray(vp) && vp.length === 3) {
-              markersOverlay.addViaTip(vp, null, meta.arm ? { arm: meta.arm } : undefined);
+        for (const tgt of targets || []) {
+          const tip = tgt.tip || tgt.point;
+          if (!Array.isArray(tip) || tip.length !== 3) continue;
+          const meta = Object.assign({}, tgt);
+          if (!meta.arm && defaultArm) meta.arm = defaultArm;
+          const placed = markersOverlay.addTip(tip, meta, Array.isArray(tgt.pixel) ? tgt.pixel : null);
+          if (placed && placed.ok && Array.isArray(tgt.via)) {
+            for (const vp of tgt.via) {
+              if (Array.isArray(vp) && vp.length === 3) {
+                markersOverlay.addViaTip(vp, null, meta.arm || undefined);
+              }
             }
           }
         }
+      };
+      if (typeof markersOverlay.batch === "function") {
+        markersOverlay.batch(apply);
+      } else {
+        apply();
+        markersOverlay.redraw();
       }
-      markersOverlay.redraw();
       status("previewing " + markersOverlay.count + " saved target(s) on live view", "good");
     }
 
@@ -124,16 +144,17 @@
     }
 
     function saveLibraryDraft() {
+      if (draftSaveTimer) {
+        clearTimeout(draftSaveTimer);
+        draftSaveTimer = 0;
+      }
       const tab = (chatAside && chatAside.dataset.tab === "library") ? "library" : "agent";
-      const nameEl = $("#taskNameInput");
-      const modeEl = $("#taskModeSelect");
-      const stopEl = $("#taskStopOnErr");
       const payload = {
         version: 1,
         tab: tab,
-        name: nameEl ? String(nameEl.value || "").slice(0, 120) : "",
-        mode: modeEl && modeEl.value === "chained" ? "chained" : "sequential",
-        stopOnError: stopEl ? Boolean(stopEl.checked) : true,
+        name: taskNameInput ? String(taskNameInput.value || "").slice(0, 120) : "",
+        mode: taskModeSelect && taskModeSelect.value === "chained" ? "chained" : "sequential",
+        stopOnError: taskStopOnErr ? Boolean(taskStopOnErr.checked) : true,
         draftSteps: (LIB.draftSteps || []).slice(0, 20).map((s) => ({
           skill_id: String(s.skill_id || ""),
           repeat: Math.max(1, Math.min(20, parseInt(s.repeat, 10) || 1)),
@@ -145,6 +166,11 @@
       } catch (_err) {}
     }
 
+    function scheduleSaveLibraryDraft() {
+      if (draftSaveTimer) clearTimeout(draftSaveTimer);
+      draftSaveTimer = setTimeout(saveLibraryDraft, 200);
+    }
+
     function restoreLibraryDraft() {
       let raw = "";
       try { raw = localStorage.getItem(LIB_DRAFT_STORAGE_KEY) || ""; } catch (_err) { return "agent"; }
@@ -152,12 +178,9 @@
       let parsed = null;
       try { parsed = JSON.parse(raw); } catch (_err) { return "agent"; }
       if (!parsed || typeof parsed !== "object") return "agent";
-      const nameEl = $("#taskNameInput");
-      const modeEl = $("#taskModeSelect");
-      const stopEl = $("#taskStopOnErr");
-      if (nameEl && typeof parsed.name === "string") nameEl.value = parsed.name;
-      if (modeEl && (parsed.mode === "sequential" || parsed.mode === "chained")) modeEl.value = parsed.mode;
-      if (stopEl && typeof parsed.stopOnError === "boolean") stopEl.checked = parsed.stopOnError;
+      if (taskNameInput && typeof parsed.name === "string") taskNameInput.value = parsed.name;
+      if (taskModeSelect && (parsed.mode === "sequential" || parsed.mode === "chained")) taskModeSelect.value = parsed.mode;
+      if (taskStopOnErr && typeof parsed.stopOnError === "boolean") taskStopOnErr.checked = parsed.stopOnError;
       if (Array.isArray(parsed.draftSteps)) {
         LIB.draftSteps = parsed.draftSteps
           .filter((s) => s && typeof s.skill_id === "string" && s.skill_id)
@@ -172,7 +195,7 @@
     }
 
     function renderTaskComposer() {
-      const box = $("#taskStepsList");
+      const box = taskStepsList;
       if (!box) return;
       if (!LIB.draftSteps.length) {
         const empty = document.createElement("div");
@@ -236,11 +259,10 @@
     }
 
     function renderLibrary() {
-      const badge = $("#libCount");
       const total = LIB.skills.length + LIB.tasks.length;
-      if (badge) badge.textContent = total ? "(" + total + ")" : "";
+      if (libCount) libCount.textContent = total ? "(" + total + ")" : "";
 
-      const sBox = $("#libSkillsList");
+      const sBox = libSkillsList;
       if (sBox) {
         if (!LIB.skills.length) {
           const empty = document.createElement("div");
@@ -339,7 +361,7 @@
 
       renderTaskComposer();
 
-      const tBox = $("#libTasksList");
+      const tBox = libTasksList;
       if (tBox) {
         if (!LIB.tasks.length) {
           const empty = document.createElement("div");
@@ -421,32 +443,31 @@
     function init() {
       if (tabAgent) tabAgent.addEventListener("click", () => selectTab("agent"));
       if (tabLib) tabLib.addEventListener("click", () => selectTab("library"));
-      if ($("#taskNameInput")) $("#taskNameInput").addEventListener("input", saveLibraryDraft);
-      if ($("#taskModeSelect")) $("#taskModeSelect").addEventListener("change", saveLibraryDraft);
-      if ($("#taskStopOnErr")) $("#taskStopOnErr").addEventListener("change", saveLibraryDraft);
-      if ($("#libRefreshBtn")) $("#libRefreshBtn").addEventListener("click", () => fetchLibrary());
-      if ($("#libStopBtn")) {
-        $("#libStopBtn").addEventListener("click", () => onEmergencyStop("lib_stop_btn"));
+      if (taskNameInput) taskNameInput.addEventListener("input", scheduleSaveLibraryDraft);
+      if (taskModeSelect) taskModeSelect.addEventListener("change", saveLibraryDraft);
+      if (taskStopOnErr) taskStopOnErr.addEventListener("change", saveLibraryDraft);
+      if (libRefreshBtn) libRefreshBtn.addEventListener("click", () => fetchLibrary());
+      if (libStopBtn) {
+        libStopBtn.addEventListener("click", () => onEmergencyStop("lib_stop_btn"));
       }
-      if ($("#taskPreviewBtn")) {
-        $("#taskPreviewBtn").addEventListener("click", () => previewSteps(LIB.draftSteps));
+      if (taskPreviewBtn) {
+        taskPreviewBtn.addEventListener("click", () => previewSteps(LIB.draftSteps));
       }
-      if ($("#taskClearBtn")) {
-        $("#taskClearBtn").addEventListener("click", () => {
+      if (taskClearBtn) {
+        taskClearBtn.addEventListener("click", () => {
           LIB.draftSteps = [];
           renderTaskComposer();
           saveLibraryDraft();
         });
       }
-      const saveTaskBtn = $("#taskSaveBtn");
       if (saveTaskBtn) {
         saveTaskBtn.addEventListener("click", async () => {
           if (saveTaskBtn.disabled) return;
-          const name = ($("#taskNameInput") && $("#taskNameInput").value || "").trim();
+          const name = (taskNameInput && taskNameInput.value || "").trim();
           if (!name) { setLibRunStatus("Enter a task name first", "bad", false); return; }
           if (!LIB.draftSteps.length) { setLibRunStatus("Add at least one skill step first", "bad", false); return; }
-          const mode = ($("#taskModeSelect") && $("#taskModeSelect").value) || "sequential";
-          const stopOnErr = Boolean($("#taskStopOnErr") && $("#taskStopOnErr").checked);
+          const mode = (taskModeSelect && taskModeSelect.value) || "sequential";
+          const stopOnErr = Boolean(taskStopOnErr && taskStopOnErr.checked);
           saveTaskBtn.disabled = true;
           try {
             const resp = await api("/library/tasks", {
@@ -459,7 +480,7 @@
               setLibRunStatus(data.error || ("save task failed: " + resp.status), "bad", false);
               return;
             }
-            $("#taskNameInput").value = "";
+            if (taskNameInput) taskNameInput.value = "";
             LIB.draftSteps = [];
             saveLibraryDraft();
             setLibRunStatus("Saved task '" + data.task.name + "'", "good", false);
@@ -471,8 +492,8 @@
           }
         });
       }
-      if ($("#saveSkillFooter")) {
-        $("#saveSkillFooter").addEventListener("click", async () => {
+      if (saveSkillFooter) {
+        saveSkillFooter.addEventListener("click", async () => {
           const execId = getLastExecId();
           if (!execId) return;
           const name = window.prompt("Name for this saved skill:", "Skill " + execId.slice(-6));
@@ -485,6 +506,9 @@
           }
         });
       }
+      window.addEventListener("pagehide", () => {
+        if (draftSaveTimer) saveLibraryDraft();
+      });
       const initialTab = restoreLibraryDraft();
       renderTaskComposer();
       selectTab(initialTab, true);

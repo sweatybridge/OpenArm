@@ -28,12 +28,11 @@
 
   function parseChunkHeader(bytes) {
     if (!bytes || bytes.byteLength < HEADER_BYTES) return null;
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const flags = view.getUint8(0);
-    const frameId = view.getUint32(1, false);
-    const chunkIdx = view.getUint16(5, false);
-    const chunkCount = view.getUint16(7, false);
-    const tsUs = view.getUint32(9, false);
+    const flags = bytes[0];
+    const frameId = ((bytes[1] << 24) | (bytes[2] << 16) | (bytes[3] << 8) | bytes[4]) >>> 0;
+    const chunkIdx = (bytes[5] << 8) | bytes[6];
+    const chunkCount = (bytes[7] << 8) | bytes[8];
+    const tsUs = ((bytes[9] << 24) | (bytes[10] << 16) | (bytes[11] << 8) | bytes[12]) >>> 0;
     if (chunkCount === 0 || chunkCount > MAX_CHUNKS_PER_FRAME || chunkIdx >= chunkCount) return null;
     return {
       flags,
@@ -43,7 +42,7 @@
       chunkIdx,
       chunkCount,
       tsUs,
-      payload: new Uint8Array(bytes.buffer, bytes.byteOffset + HEADER_BYTES, bytes.byteLength - HEADER_BYTES),
+      payload: bytes.subarray(HEADER_BYTES),
     };
   }
 

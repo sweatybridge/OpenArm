@@ -297,7 +297,11 @@
         if (x > maxX) maxX = x;
         if (y < minY) minY = y;
         if (y > maxY) maxY = y;
-        if (points.length < maxPoints * 2) points.push(x, y);
+        if (area <= maxArea) {
+          if (points.length < maxPoints * 2) points.push(x, y);
+        } else if (points.length) {
+          points.length = 0;
+        }
         if (x > 0 && seen[index - 1]) { seen[index - 1] = 0; stack[top] = index - 1; top += 1; }
         if (x + 1 < width && seen[index + 1]) { seen[index + 1] = 0; stack[top] = index + 1; top += 1; }
         if (y > 0 && seen[index - width]) { seen[index - width] = 0; stack[top] = index - width; top += 1; }
@@ -602,13 +606,20 @@
     return refined;
   }
 
-  function detectGray(gray, width, height, debug, erodePixels, allowedIds, usePool) {
-    const mask = usePool
+  function detectGray(gray, width, height, debug, erodePixels, allowedIds, usePool, precomputedMask) {
+    const mask = precomputedMask || (usePool
       ? blackMask(gray, width, height, _scratchSums, _scratchBlack)
-      : blackMask(gray, width, height);
-    const black = erodePixels
-      ? erode(mask, width, height, erodePixels, usePool ? _scratchErode : null)
-      : mask;
+      : blackMask(gray, width, height));
+    let black;
+    if (erodePixels) {
+      black = erode(mask, width, height, erodePixels, usePool ? _scratchErode : null);
+    } else if (usePool) {
+      // Preserve _scratchBlack so the erodePixels=1 fallback skips integral()+blackMask().
+      _scratchErode.set(mask);
+      black = _scratchErode;
+    } else {
+      black = mask;
+    }
     const candidates = components(black, width, height, usePool ? _scratchStack : null);
     candidates.sort((a, b) => b.area - a.area);
     if (debug) {
@@ -658,7 +669,7 @@
     // one-pixel erosion cuts that bridge. Try the clean image first because
     // eroding a well-separated tag only shrinks its hull.
     if (!best && !erodePixels) {
-      const retry = detectGray(gray, width, height, debug, 1, allowedIds, usePool);
+      const retry = detectGray(gray, width, height, debug, 1, allowedIds, usePool, usePool ? mask : null);
       if (retry) return retry;
     }
     return best;

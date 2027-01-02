@@ -495,6 +495,10 @@
     let tableVbo = null;
     let tableTex = null;
     let tableTexUploaded = false;
+    let tableTexW = 0;
+    let tableTexH = 0;
+    let lastVpW = 0;
+    let lastVpH = 0;
     let tableQuadKey = "";
     const tableQuadBuf = new Float32Array(4 * 5);
     const models = {};
@@ -507,6 +511,10 @@
         objProgram = null;
         tableProgram = null;
         tableTexUploaded = false;
+        tableTexW = 0;
+        tableTexH = 0;
+        lastVpW = 0;
+        lastVpH = 0;
         tableQuadKey = "";
         vboCache.clear();
         for (const k of Object.keys(models)) {
@@ -825,23 +833,38 @@
       if (glCanvas.width !== w || glCanvas.height !== h) {
         glCanvas.width = w;
         glCanvas.height = h;
+        lastVpW = 0;
+        lastVpH = 0;
       }
-      gl.viewport(0, 0, w, h);
+      if (lastVpW !== w || lastVpH !== h) {
+        gl.viewport(0, 0, w, h);
+        lastVpW = w;
+        lastVpH = h;
+      }
     }
 
     function renderTablePlane(viewProj, source, bounds, planeZ, widthPx, heightPx, textureDirty) {
       if (!gl || !tableProgram || !tableVbo || !tableTex || !source || !bounds) return null;
       ensureGlSize(widthPx, heightPx);
-      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.disable(gl.DEPTH_TEST);
+      gl.clear(gl.COLOR_BUFFER_BIT);
 
       gl.useProgram(tableProgram);
       gl.uniformMatrix4fv(tableLoc.uViewProj, false, viewProj);
 
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, tableTex);
-      if (textureDirty || !tableTexUploaded) {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-        tableTexUploaded = true;
+      const sw = source.width || source.videoWidth || 0;
+      const sh = source.height || source.videoHeight || 0;
+      if (textureDirty || !tableTexUploaded || sw !== tableTexW || sh !== tableTexH) {
+        if (tableTexUploaded && sw > 0 && sh > 0 && sw === tableTexW && sh === tableTexH) {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, source);
+        } else {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+          tableTexUploaded = true;
+          tableTexW = sw;
+          tableTexH = sh;
+        }
       }
       gl.uniform1i(tableLoc.uTex, 0);
 
@@ -865,6 +888,7 @@
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       gl.disableVertexAttribArray(tableLoc.aUv);
       gl.disableVertexAttribArray(tableLoc.aPos);
+      gl.enable(gl.DEPTH_TEST);
       return glCanvas;
     }
 

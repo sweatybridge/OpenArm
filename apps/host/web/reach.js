@@ -241,17 +241,34 @@
       applyHeight();
     }
 
+    let cachedCssW = 0;
+    let cachedCssH = 0;
+
+    function updateCachedCssSize(rect) {
+      if (rect && rect.width > 0 && rect.height > 0) {
+        cachedCssW = rect.width;
+        cachedCssH = rect.height;
+      } else {
+        cachedCssW = 0;
+        cachedCssH = 0;
+      }
+    }
+
     function sizeCanvas() {
-      const rect = canvas.getBoundingClientRect();
-      const dpr = window.devicePixelRatio || 1;
-      const width = Math.max(1, Math.round(rect.width * dpr));
-      const height = Math.max(1, Math.round(rect.height * dpr));
+      if (cachedCssW <= 0 || cachedCssH <= 0) {
+        updateCachedCssSize(canvas.getBoundingClientRect());
+      }
+      const cssW = cachedCssW;
+      const cssH = cachedCssH;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const width = Math.max(1, Math.round(cssW * dpr));
+      const height = Math.max(1, Math.round(cssH * dpr));
       if (canvas.width !== width || canvas.height !== height) {
         canvas.width = width;
         canvas.height = height;
       }
       context.setTransform(dpr, 0, 0, dpr, 0, 0);
-      return { width: rect.width, height: rect.height };
+      return { width: cssW, height: cssH };
     }
 
     function wrapText(text, maxWidth) {
@@ -977,9 +994,16 @@
     if (window.ResizeObserver) {
       // The log pane can grow and shrink the stage; the canvas backing store
       // and the letterboxed content box change with it.
-      new ResizeObserver(() => { if (visible) draw(); }).observe(canvas);
+      new ResizeObserver((entries) => {
+        const entry = entries && entries[0];
+        updateCachedCssSize(entry && entry.contentRect ? entry.contentRect : canvas.getBoundingClientRect());
+        if (visible) draw();
+      }).observe(canvas);
     } else {
-      window.addEventListener("resize", () => { if (visible) draw(); });
+      window.addEventListener("resize", () => {
+        updateCachedCssSize(null);
+        if (visible) draw();
+      });
     }
     video.addEventListener("loadedmetadata", () => {
       if (!visible && !trackWhenHidden) return;

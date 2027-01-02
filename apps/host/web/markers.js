@@ -212,6 +212,13 @@
 
     function render() {
       if (!container) return;
+      if (!markers.length) {
+        pins.clear();
+        container.hidden = calibrating;
+        container.classList.toggle("disabled", !enabled || busy);
+        onRender(markers, !enabled || busy, calibrating);
+        return;
+      }
       const frame = videoTools.placement ? videoTools.placement(video) : null;
       const hostRect = (stage && stage.getBoundingClientRect) ? stage.getBoundingClientRect() : null;
       const prefixed = showArmPrefix();
@@ -302,8 +309,7 @@
       status("marker " + lbl + " (" + arm + ") at tip [" + ptStr + "] m" + actNote,
         (target.action === "press" || (!target.action && armOrd % 2 === 1) || target.action === "grasp")
           ? "warn" : "good");
-      render();
-      onChange();
+      notifyUpdate();
       return { ok: true, index: markers.length, arm: arm, armIndex: armOrd, label: lbl, marker: markers[markers.length - 1] };
     }
 
@@ -340,8 +346,7 @@
       const lbl = labelFor(ownerArm, armOrd);
       const ptStr = cleanTip.map((v) => v.toFixed(3)).join(", ");
       status("via " + owner.vias.length + " to reach " + lbl + " (" + ownerArm + ") at tip [" + ptStr + "] m · pass-through", "good");
-      render();
-      onChange();
+      notifyUpdate();
       return { ok: true, index: idx + 1, arm: ownerArm, armIndex: armOrd, label: lbl, via: owner.vias.length, marker: owner };
     }
 
@@ -576,6 +581,15 @@
       return removed;
     }
 
+    let batchDepth = 0;
+
+    function notifyUpdate() {
+      if (batchDepth === 0) {
+        render();
+        onChange();
+      }
+    }
+
     function clear(armId) {
       generation += 1;
       if (armId) {
@@ -586,8 +600,7 @@
       } else {
         markers.length = 0;
       }
-      render();
-      onChange();
+      notifyUpdate();
     }
 
     function targetsForArm(armId) {
@@ -614,6 +627,19 @@
       return counts;
     }
 
+    function batch(fn) {
+      batchDepth += 1;
+      try {
+        return fn();
+      } finally {
+        batchDepth -= 1;
+        if (batchDepth === 0) {
+          render();
+          onChange();
+        }
+      }
+    }
+
     return {
       addAt: addAt,
       addViaAt: addViaAt,
@@ -622,6 +648,7 @@
       updateTip: updateTip,
       clearLast: clearLast,
       clear: clear,
+      batch: batch,
       targetsForArm: targetsForArm,
       markersByArm: markersByArm,
       armCounts: armCounts,

@@ -592,6 +592,8 @@ const clearanceBadge = $("#clearanceBadge");
 const stopAllButton = $("#stopAll");
 const undoButton = $("#undo");
 const layoutSeg = $("#layoutSeg");
+const layoutSegButtons = layoutSeg ? Array.from(layoutSeg.querySelectorAll("button[data-layout]")) : [];
+const saveSkillFooter = $("#saveSkillFooter");
 const armSeg = $("#armSeg");
 const armMenuBtn = $("#armMenuBtn");
 const armMenu = $("#armMenu");
@@ -1561,8 +1563,7 @@ async function runSequence(execute, options) {
     if (body.probe_result) result.probe_result = body.probe_result;
     if (plan.id) {
       state.lastExecId = plan.id;
-      const saveBtn = $("#saveSkillFooter");
-      if (saveBtn) saveBtn.hidden = false;
+      if (saveSkillFooter) saveSkillFooter.hidden = false;
     }
     return result;
   } catch (error) {
@@ -1814,8 +1815,7 @@ async function executeApprovedPlan(planId, options) {
     if (body.grasp_summary) out.grasp_summary = body.grasp_summary;
     if (body.probe_result) out.probe_result = body.probe_result;
     state.lastExecId = planId;
-    const saveBtn = $("#saveSkillFooter");
-    if (saveBtn) saveBtn.hidden = false;
+    if (saveSkillFooter) saveSkillFooter.hidden = false;
     return out;
   } catch (error) {
     status((reverse ? "undo failed: " : "execute failed: ") + error.message, "bad");
@@ -2250,7 +2250,12 @@ function readDraft(sessionId) {
   if (!sessionId) return null;
   try { return localStorage.getItem(CHAT_DRAFT_PREFIX + sessionId); } catch (_err) { return null; }
 }
+let draftSaveTimer = 0;
 function saveDraftNow() {
+  if (draftSaveTimer) {
+    clearTimeout(draftSaveTimer);
+    draftSaveTimer = 0;
+  }
   if (!chatInitialized || chatRestoring || !chatText) return;
   const key = CHAT_DRAFT_PREFIX + CHAT.sessionId;
   const val = chatText.value.slice(0, 4000);
@@ -2259,7 +2264,16 @@ function saveDraftNow() {
     else localStorage.removeItem(key);
   } catch (_err) {}
 }
+function scheduleSaveDraft() {
+  if (!chatInitialized || chatRestoring || !chatText) return;
+  if (draftSaveTimer) clearTimeout(draftSaveTimer);
+  draftSaveTimer = setTimeout(saveDraftNow, 200);
+}
 function clearDraft(sessionId) {
+  if (draftSaveTimer && (!sessionId || sessionId === CHAT.sessionId)) {
+    clearTimeout(draftSaveTimer);
+    draftSaveTimer = 0;
+  }
   if (!sessionId) return;
   try { localStorage.removeItem(CHAT_DRAFT_PREFIX + sessionId); } catch (_err) {}
 }
@@ -2509,12 +2523,11 @@ function attachFramesPreview(line, frames) {
   body.appendChild(det);
   // Keep only the newest preview blocks' base64 images mounted in the DOM so
   // long sessions do not pin 100+ MB of detached full-res bitmaps.
-  const allPreviews = chatLog ? chatLog.querySelectorAll("details.msg-frames") : null;
+  const allPreviews = chatLog ? chatLog.querySelectorAll("details.msg-frames:not([data-pruned])") : null;
   if (allPreviews && allPreviews.length > MAX_RETAINED_FRAME_PREVIEWS) {
     const excess = allPreviews.length - MAX_RETAINED_FRAME_PREVIEWS;
     for (let i = 0; i < excess; i += 1) {
       const oldDet = allPreviews[i];
-      if (oldDet.dataset.pruned) continue;
       oldDet.dataset.pruned = "1";
       const oldGrid = oldDet.querySelector(".msg-frames-grid");
       if (oldGrid) oldGrid.remove();
@@ -3334,6 +3347,8 @@ function updateReasoning(line, text, turn, skipScroll) {
     if (turn) line._uiEntry.turn = turn;
     if (!CHAT.busy) scheduleSaveChat();
   }
+  const wasNearBottom = !skipScroll
+    && (chatLog.scrollTop + chatLog.clientHeight >= chatLog.scrollHeight - 40);
   const summary = line._summaryEl || line.querySelector("summary");
   const body = line._bodyEl || line.querySelector(".text");
   if (summary) {
@@ -3341,7 +3356,7 @@ function updateReasoning(line, text, turn, skipScroll) {
       + " chars";
   }
   if (body) body.textContent = str;
-  if (!skipScroll && chatLog.scrollTop + chatLog.clientHeight >= chatLog.scrollHeight - 40) {
+  if (wasNearBottom) {
     chatLog.scrollTop = chatLog.scrollHeight;
   }
 }
@@ -3353,10 +3368,12 @@ function setChatText(line, text, skipScroll) {
     line._uiEntry.text = String(text || "");
     if (!CHAT.busy) scheduleSaveChat();
   }
+  const wasNearBottom = !skipScroll
+    && (chatLog.scrollTop + chatLog.clientHeight >= chatLog.scrollHeight - 40);
   const body = line && (line._bodyEl || line.querySelector(".text"));
   if (body) body.textContent = text;
   else if (line) line.textContent = text;
-  if (!skipScroll && chatLog.scrollTop + chatLog.clientHeight >= chatLog.scrollHeight - 40) {
+  if (wasNearBottom) {
     chatLog.scrollTop = chatLog.scrollHeight;
   }
 }
@@ -3401,36 +3418,51 @@ function setChatBusy(busy) {
 }
 
 // The host owns whether there is a model at all; all this page shows is its name.
+let _lastAgentSig = "";
 function renderAgent() {
   const agent = state.health && state.health.agent;
-  CHAT.ready = Boolean(agent && agent.configured);
-  chatModel.textContent = CHAT.ready
-    ? String(agent.model || "model")
-    : "no model: set REBOT_LLM_URL";
+  const ready = Boolean(agent && agent.configured);
+  const label = ready ? String(agent.model || "model") : "no model: set REBOT_LLM_URL";
+  const sig = (ready ? "1" : "0") + "|" + label + "|" + CHAT.contextTokens + "|" + CHAT.maxTokens;
+  if (sig === _lastAgentSig) return;
+  _lastAgentSig = sig;
+  CHAT.ready = ready;
+  chatModel.textContent = label;
   setChatBusy(CHAT.busy);
   renderContextMeter();
 }
 
+let _sysPromptKey = "";
+let _sysPromptValue = "";
 function systemPrompt() {
-  const hasCam1 = Boolean(video && video.videoWidth && video.videoHeight);
-  const hasCam2 = Boolean(video2 && video2.videoWidth && video2.videoHeight);
+  const w1 = (video && video.videoWidth) || 0;
+  const h1 = (video && video.videoHeight) || 0;
+  const w2 = (video2 && video2.videoWidth) || 0;
+  const h2 = (video2 && video2.videoHeight) || 0;
+  const armIds = configuredArmIds();
+  const protoCount = Array.isArray(RUNTIME_PROTOCOL_LINES) ? RUNTIME_PROTOCOL_LINES.length : 0;
+  const key = w1 + "x" + h1 + "|" + w2 + "x" + h2 + "|" + state.cam1Mode + "|" + state.cam2Mode
+    + "|" + armIds.join(",") + "|" + protoCount + "|" + (CHAT.contextNote || "");
+  if (key === _sysPromptKey && _sysPromptValue) return _sysPromptValue;
+
+  const hasCam1 = Boolean(w1 && h1);
+  const hasCam2 = Boolean(w2 && h2);
   const hasDual = hasCam1 && hasCam2;
   const activeKey = defaultCameraKey();
   let viewIntro;
   if (hasDual) {
-    viewIntro = "You are shown stills from BOTH Cam 1 (" + video.videoWidth + "x" + video.videoHeight
-      + " pixels, " + state.cam1Mode + ") and Cam 2 (" + video2.videoWidth + "x" + video2.videoHeight
+    viewIntro = "You are shown stills from BOTH Cam 1 (" + w1 + "x" + h1
+      + " pixels, " + state.cam1Mode + ") and Cam 2 (" + w2 + "x" + h2
       + " pixels, " + state.cam2Mode + ", labeled 'Cam 2' in the top-left corner) looking at the workbench.";
   } else if (activeKey === "cam2") {
-    viewIntro = "You are shown a still from Cam 2 (" + video2.videoWidth + "x" + video2.videoHeight
+    viewIntro = "You are shown a still from Cam 2 (" + w2 + "x" + h2
       + " pixels, " + state.cam2Mode + ", labeled 'Cam 2' in the top-left corner) looking at the workbench. "
       + "Cam 1 is offline, so all single-camera tools default to camera='cam2'.";
   } else {
-    const size = hasCam1 ? video.videoWidth + "x" + video.videoHeight + " pixels"
+    const size = hasCam1 ? w1 + "x" + h1 + " pixels"
       : "the size rig() reports";
     viewIntro = "You are shown a still from Cam 1 (" + size + ", " + state.cam1Mode + ") looking at the workbench.";
   }
-  const armIds = configuredArmIds();
   const isMultiArm = armIds.length > 1;
   const lines = [
     isMultiArm
@@ -3506,10 +3538,13 @@ function systemPrompt() {
     "Keep replies to a few sentences: the engineer is watching the arm, not reading an essay.",
   ];
   if (CHAT.contextNote) lines.push("", CHAT.contextNote);
-  return lines.join("\n");
+  _sysPromptKey = key;
+  _sysPromptValue = lines.join("\n");
+  return _sysPromptValue;
 }
 
 function grabRawFrame(camKey) { return liveStreams.grabRawFrame(camKey); }
+function grabRawFrameAsync(camKey) { return liveStreams.grabRawFrameAsync(camKey); }
 function grabSmallRawFrame(camKey, maxDim) { return liveStreams.grabSmallRawFrame(camKey, maxDim); }
 function grabSmallRawFrameAsync(camKey, maxDim) { return liveStreams.grabSmallRawFrameAsync(camKey, maxDim); }
 function grabFrame(camKey) { return liveStreams.grabFrame(camKey); }
@@ -3975,7 +4010,11 @@ async function toolMeasureObject(args) {
   const ctx = await resolveCamPose(camKey).catch(() => null);
   const config = ctx ? ctx.config : await window.RebotConfig.load(() => state.token).catch(() => null);
   const height = config ? probeHeight(config, args) : (Number.isFinite(Number(args.height_m)) ? Number(args.height_m) : heightControl.height);
-  const raw = grabRawFrame(camKey);
+  const otherKey = camKey === "cam2" ? "cam1" : "cam2";
+  const [raw, raw2] = await Promise.all([
+    grabRawFrameAsync(camKey),
+    grabRawFrameAsync(otherKey),
+  ]);
   const payload = {
     camera: camKey,
     u: u,
@@ -3995,8 +4034,6 @@ async function toolMeasureObject(args) {
   }
   // Attach the other camera's frame + pose when available so the server
   // automatically resolves true 3D object height & zero-parallax footprint.
-  const otherKey = camKey === "cam2" ? "cam1" : "cam2";
-  const raw2 = grabRawFrame(otherKey);
   if (raw2 && raw2.url) {
     const otherCtx = await resolveCamPose(otherKey).catch(() => null);
     if (otherCtx && Array.isArray(otherCtx.T)) {
@@ -4824,6 +4861,7 @@ async function runAgent() {
         let contentDirty = false;
         const flushStream = () => {
           streamRaf = 0;
+          const wasNearBottom = chatLog.scrollTop + chatLog.clientHeight >= chatLog.scrollHeight - 40;
           let touched = false;
           if (reasoningDirty) {
             reasoningDirty = false;
@@ -4840,7 +4878,7 @@ async function runAgent() {
               touched = true;
             }
           }
-          if (touched && chatLog.scrollTop + chatLog.clientHeight >= chatLog.scrollHeight - 40) {
+          if (touched && wasNearBottom) {
             chatLog.scrollTop = chatLog.scrollHeight;
           }
         };
@@ -5467,7 +5505,7 @@ let suggestBlurTimer = 0;
 chatText.addEventListener("input", () => {
   if (suggestBlurTimer) { clearTimeout(suggestBlurTimer); suggestBlurTimer = 0; }
   updateSendButton();
-  saveDraftNow();
+  scheduleSaveDraft();
   renderSuggest();
 });
 chatText.addEventListener("focus", () => {
@@ -5955,11 +5993,9 @@ function applyFusedMode() {
   stagesBox.classList.toggle("fused-only", fusedOnly);
   if (connect1InlineButton) connect1InlineButton.hidden = !cam2Solo;
   if (connect2InlineButton) connect2InlineButton.hidden = !cam1Solo;
-  if (layoutSeg) {
-    layoutSeg.querySelectorAll("button[data-layout]").forEach((b) => {
-      b.classList.toggle("on", b.dataset.layout === state.layout);
-    });
-  }
+  layoutSegButtons.forEach((b) => {
+    b.classList.toggle("on", b.dataset.layout === state.layout);
+  });
   fusedTopBtn.classList.toggle("on", state.fusedMode === "topdown");
   fused3dBtn.classList.toggle("on", state.fusedMode === "3d");
   if (fusedView) {
@@ -6083,7 +6119,8 @@ function scheduleHeightmapPoll(delayMs) {
 function syncPollLoops() {
   if (isFusedVisible() && document.visibilityState === "visible") {
     if (!posePollTimer && !posePollInFlight) posePollLoop();
-    if (fusedView && state.showHeightfield) {
+    const bothStreamsReady = Boolean(video && video.videoWidth && video2 && video2.videoWidth);
+    if (fusedView && state.showHeightfield && bothStreamsReady) {
       if (!heightmapPollTimer && !heightmapInFlight) heightmapPollLoop();
     } else if (heightmapPollTimer) {
       clearTimeout(heightmapPollTimer);
@@ -6098,6 +6135,7 @@ function syncPollLoops() {
 async function heightmapPollLoop() {
   heightmapPollTimer = null;
   if (!fusedView || !isFusedVisible() || !state.showHeightfield || document.visibilityState !== "visible") return;
+  if (!video.videoWidth || !video2.videoWidth) return;
   if (!heightmapInFlight) {
     const cfg = window.RebotConfig ? window.RebotConfig.get() : null;
     const c1Cfg = cfg && cfg.cameras && cfg.cameras.cam1 ? cfg.cameras.cam1 : cfg;
@@ -6105,8 +6143,7 @@ async function heightmapPollLoop() {
     const T1 = reachOverlay.getPose() || (c1Cfg && c1Cfg.T_base_cam) || (cfg && cfg.T_base_cam) || null;
     const T2 = reachOverlay2.getPose() || (c2Cfg && c2Cfg.T_base_cam) || null;
     const frameSig = video.currentTime.toFixed(3) + "|" + video2.currentTime.toFixed(3);
-    if (video.videoWidth && video2.videoWidth && Array.isArray(T1) && Array.isArray(T2)
-        && frameSig !== lastHeightmapFrameSig) {
+    if (Array.isArray(T1) && Array.isArray(T2) && frameSig !== lastHeightmapFrameSig) {
       heightmapInFlight = true;
       try {
         const [f1, f2] = await Promise.all([
