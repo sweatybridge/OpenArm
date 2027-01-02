@@ -498,7 +498,8 @@
     return out;
   }
 
-  function repairDanglingToolCalls(messages) {
+  function repairDanglingToolCalls(messages, reason) {
+    const errMsg = reason || "interrupted by page refresh";
     const out = [];
     const seenCalls = new Set();
     let i = 0;
@@ -530,7 +531,7 @@
             out.push({
               role: "tool",
               tool_call_id: id,
-              content: JSON.stringify({ ok: false, error: "interrupted by page refresh" }),
+              content: JSON.stringify({ ok: false, error: errMsg }),
             });
           }
         }

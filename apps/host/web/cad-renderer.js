@@ -15,7 +15,7 @@
     || (typeof require === "function" ? require("./geometry.js") : null);
   if (!G) throw new Error("reach geometry is not loaded");
 
-  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  const clamp = G.clamp;
 
   /* ---------------------------------------------- 4x4 matrix math (col-major) */
 
@@ -43,14 +43,6 @@
       out[col * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
     }
     return out;
-  }
-
-  function mat4TransformPoint(m, p) {
-    const x = m[0] * p[0] + m[4] * p[1] + m[8]  * p[2] + m[12];
-    const y = m[1] * p[0] + m[5] * p[1] + m[9]  * p[2] + m[13];
-    const z = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14];
-    const w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
-    return [x, y, z, w];
   }
 
   /* ------------------------------ View-Projection matching fused-view.js */
@@ -326,24 +318,28 @@
     "}",
   ].join("\n");
 
-  function decodeBase64Bytes(b64) {
-    if (typeof window !== "undefined" && window.ReachGeometry && window.ReachGeometry.decodeBase64Bytes) {
-      return window.ReachGeometry.decodeBase64Bytes(b64);
-    }
-    if (typeof b64 !== "string" || !b64.length) return new Uint8Array(0);
-    if (typeof Uint8Array.fromBase64 === "function") return Uint8Array.fromBase64(b64);
-    if (typeof atob === "function") {
-      const bin = atob(b64);
-      const out = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
-      return out;
-    }
-    if (typeof Buffer !== "undefined") {
-      const buf = Buffer.from(b64, "base64");
-      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-    }
-    return new Uint8Array(0);
-  }
+  const TABLE_VERT_SRC = [
+    "attribute vec3 aPos;",
+    "attribute vec2 aUv;",
+    "uniform mat4 uViewProj;",
+    "varying vec2 vUv;",
+    "void main() {",
+    "  vUv = aUv;",
+    "  gl_Position = uViewProj * vec4(aPos, 1.0);",
+    "}",
+  ].join("\n");
+
+  const TABLE_FRAG_SRC = [
+    "precision mediump float;",
+    "uniform sampler2D uTex;",
+    "varying vec2 vUv;",
+    "void main() {",
+    "  vec4 c = texture2D(uTex, vUv);",
+    "  gl_FragColor = vec4(c.rgb, 1.0);",
+    "}",
+  ].join("\n");
+
+  const decodeBase64Bytes = G.decodeBase64Bytes;
 
   // Expand compact 7-byte surface voxels ([ix, iy, iz, face_mask, r, g, b]) into
   // a single interleaved WebGL Float32Array [px, py, pz, nx, ny, nz, r, g, b].
@@ -477,7 +473,6 @@
   function create(options) {
     const opts = options || {};
     const onProgress = typeof opts.onProgress === "function" ? opts.onProgress : function () {};
-    const onArmProgress = typeof opts.onArmProgress === "function" ? opts.onArmProgress : function () {};
     const token = typeof opts.token === "function" ? opts.token : (() => "");
 
     const glCanvas = document.createElement("canvas");
@@ -495,12 +490,21 @@
     let objLoc = null;
     let objVbo = null;
     let objVertexCount = 0;
-    let objTriCount = 0;
+    let tableProgram = null;
+    let tableLoc = null;
+    let tableVbo = null;
+    let tableTex = null;
+    let tableTexUploaded = false;
+    let tableQuadKey = "";
+    const tableQuadBuf = new Float32Array(4 * 5);
     if (gl) {
       glCanvas.addEventListener("webglcontextlost", (ev) => {
         ev.preventDefault();
         program = null;
         objProgram = null;
+        tableProgram = null;
+        tableTexUploaded = false;
+        tableQuadKey = "";
       });
       gl.clearColor(0, 0, 0, 0);
       gl.enable(gl.DEPTH_TEST);
@@ -518,18 +522,22 @@
         }
         return s;
       }
-      try {
-        const vs = compile(gl.VERTEX_SHADER, VERT_SRC);
-        const fs = compile(gl.FRAGMENT_SHADER, FRAG_SRC);
-        program = gl.createProgram();
-        gl.attachShader(program, vs);
-        gl.attachShader(program, fs);
-        gl.linkProgram(program);
+      function linkProgram(vertSrc, fragSrc) {
+        const vs = compile(gl.VERTEX_SHADER, vertSrc);
+        const fs = compile(gl.FRAGMENT_SHADER, fragSrc);
+        const prog = gl.createProgram();
+        gl.attachShader(prog, vs);
+        gl.attachShader(prog, fs);
+        gl.linkProgram(prog);
         gl.deleteShader(vs);
         gl.deleteShader(fs);
-        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-          throw new Error("WebGL link error: " + gl.getProgramInfoLog(program));
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+          throw new Error("WebGL link error: " + gl.getProgramInfoLog(prog));
         }
+        return prog;
+      }
+      try {
+        program = linkProgram(VERT_SRC, FRAG_SRC);
         loc = {
           aPos: gl.getAttribLocation(program, "aPos"),
           aNorm: gl.getAttribLocation(program, "aNorm"),
@@ -544,17 +552,7 @@
         program = null;
       }
       try {
-        const ovs = compile(gl.VERTEX_SHADER, OBJ_VERT_SRC);
-        const ofs = compile(gl.FRAGMENT_SHADER, OBJ_FRAG_SRC);
-        objProgram = gl.createProgram();
-        gl.attachShader(objProgram, ovs);
-        gl.attachShader(objProgram, ofs);
-        gl.linkProgram(objProgram);
-        gl.deleteShader(ovs);
-        gl.deleteShader(ofs);
-        if (!gl.getProgramParameter(objProgram, gl.LINK_STATUS)) {
-          throw new Error("WebGL obj link error: " + gl.getProgramInfoLog(objProgram));
-        }
+        objProgram = linkProgram(OBJ_VERT_SRC, OBJ_FRAG_SRC);
         objLoc = {
           aPos: gl.getAttribLocation(objProgram, "aPos"),
           aNorm: gl.getAttribLocation(objProgram, "aNorm"),
@@ -565,6 +563,24 @@
         objVbo = gl.createBuffer();
       } catch (_err) {
         objProgram = null;
+      }
+      try {
+        tableProgram = linkProgram(TABLE_VERT_SRC, TABLE_FRAG_SRC);
+        tableLoc = {
+          aPos: gl.getAttribLocation(tableProgram, "aPos"),
+          aUv: gl.getAttribLocation(tableProgram, "aUv"),
+          uViewProj: gl.getUniformLocation(tableProgram, "uViewProj"),
+          uTex: gl.getUniformLocation(tableProgram, "uTex"),
+        };
+        tableVbo = gl.createBuffer();
+        tableTex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tableTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      } catch (_err) {
+        tableProgram = null;
       }
     }
 
@@ -603,12 +619,13 @@
     }
 
     function emitProgress(kind) {
-      const st = statusObj(kind);
-      if (String(kind || "b601").toLowerCase() === "b601") onProgress(st);
-      onArmProgress(String(kind || "b601").toLowerCase(), st);
+      if (String(kind || "b601").toLowerCase() === "b601") onProgress(statusObj(kind));
     }
 
     async function fetchAuth(url) {
+      if (typeof window !== "undefined" && window.RebotApi && window.RebotApi.request) {
+        return window.RebotApi.request(url, {}, token);
+      }
       const headers = {};
       const tok = token();
       if (tok) headers["X-Rebot-Token"] = tok;
@@ -732,7 +749,6 @@
       if (!gl || !objProgram || !objVbo) return;
       const geom = buildVoxelMeshGeometry(meshes);
       objVertexCount = geom.vertexCount;
-      objTriCount = geom.triCount;
       if (objVertexCount > 0) {
         gl.bindBuffer(gl.ARRAY_BUFFER, objVbo);
         gl.bufferData(gl.ARRAY_BUFFER, geom.interleaved, gl.DYNAMIC_DRAW);
@@ -789,6 +805,54 @@
       }
     }
 
+    function ensureGlSize(widthPx, heightPx) {
+      const w = Math.max(1, Math.round(widthPx));
+      const h = Math.max(1, Math.round(heightPx));
+      if (glCanvas.width !== w || glCanvas.height !== h) {
+        glCanvas.width = w;
+        glCanvas.height = h;
+      }
+      gl.viewport(0, 0, w, h);
+    }
+
+    function renderTablePlane(viewProj, source, bounds, planeZ, widthPx, heightPx, textureDirty) {
+      if (!gl || !tableProgram || !tableVbo || !tableTex || !source || !bounds) return null;
+      ensureGlSize(widthPx, heightPx);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+      gl.useProgram(tableProgram);
+      gl.uniformMatrix4fv(tableLoc.uViewProj, false, viewProj);
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, tableTex);
+      if (textureDirty || !tableTexUploaded) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+        tableTexUploaded = true;
+      }
+      gl.uniform1i(tableLoc.uTex, 0);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, tableVbo);
+      const qKey = bounds.xMin + "|" + bounds.xMax + "|" + bounds.yMin + "|" + bounds.yMax + "|" + planeZ;
+      if (tableQuadKey !== qKey) {
+        // 4 corners in TRIANGLE_STRIP order: TL (xMax, yMax), TR (xMax, yMin), BL (xMin, yMax), BR (xMin, yMin)
+        tableQuadBuf[0]  = bounds.xMax; tableQuadBuf[1]  = bounds.yMax; tableQuadBuf[2]  = planeZ; tableQuadBuf[3]  = 0; tableQuadBuf[4]  = 0;
+        tableQuadBuf[5]  = bounds.xMax; tableQuadBuf[6]  = bounds.yMin; tableQuadBuf[7]  = planeZ; tableQuadBuf[8]  = 1; tableQuadBuf[9]  = 0;
+        tableQuadBuf[10] = bounds.xMin; tableQuadBuf[11] = bounds.yMax; tableQuadBuf[12] = planeZ; tableQuadBuf[13] = 0; tableQuadBuf[14] = 1;
+        tableQuadBuf[15] = bounds.xMin; tableQuadBuf[16] = bounds.yMin; tableQuadBuf[17] = planeZ; tableQuadBuf[18] = 1; tableQuadBuf[19] = 1;
+        gl.bufferData(gl.ARRAY_BUFFER, tableQuadBuf, gl.DYNAMIC_DRAW);
+        tableQuadKey = qKey;
+      }
+
+      const tStride = 5 * 4;
+      gl.enableVertexAttribArray(tableLoc.aPos);
+      gl.vertexAttribPointer(tableLoc.aPos, 3, gl.FLOAT, false, tStride, 0);
+      gl.enableVertexAttribArray(tableLoc.aUv);
+      gl.vertexAttribPointer(tableLoc.aUv, 2, gl.FLOAT, false, tStride, 12);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.disableVertexAttribArray(tableLoc.aUv);
+      return glCanvas;
+    }
+
     function render(viewProj, eyePos, q, widthPx, heightPx, alpha, renderOpts) {
       const wantArm = !renderOpts || renderOpts.drawArm !== false;
       const wantObjects = Boolean(renderOpts && renderOpts.drawObjects);
@@ -805,13 +869,7 @@
       const canObj = Boolean(wantObjects && gl && objProgram && objVbo && objVertexCount > 0);
       if (!canArm && !readyExtras.length && !canObj) return null;
 
-      const w = Math.max(1, Math.round(widthPx));
-      const h = Math.max(1, Math.round(heightPx));
-      if (glCanvas.width !== w || glCanvas.height !== h) {
-        glCanvas.width = w;
-        glCanvas.height = h;
-      }
-      gl.viewport(0, 0, w, h);
+      ensureGlSize(widthPx, heightPx);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
       if (canObj) {
@@ -852,6 +910,7 @@
       load: load,
       loadArm: loadArm,
       render: render,
+      renderTablePlane: renderTablePlane,
       setObjectMeshes: setObjectMeshes,
       getStatus: () => statusObj("b601"),
       getArmStatus: (kind) => statusObj(kind),
@@ -860,8 +919,8 @@
         return Boolean(m && m.parts.length > 0);
       },
       get hasWebGL() { return Boolean(gl && objProgram); },
+      get hasTableGL() { return Boolean(gl && tableProgram && tableVbo && tableTex); },
       get hasObjectMesh() { return objVertexCount > 0; },
-      get objectTriangles() { return objTriCount; },
       get ready() { return getModel("b601").parts.length > 0; },
       get manifest() { return getModel("b601").manifest; },
     };
@@ -874,7 +933,6 @@
     computeLinkTransforms: computeLinkTransforms,
     makeOrbitViewProj: makeOrbitViewProj,
     makeTopDownViewProj: makeTopDownViewProj,
-    mat4TransformPoint: mat4TransformPoint,
     gripperSlideFromQ: gripperSlideFromQ,
   };
   if (typeof window !== "undefined") window.CadRenderer = exported;

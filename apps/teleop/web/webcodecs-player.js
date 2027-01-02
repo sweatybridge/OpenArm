@@ -171,7 +171,6 @@
       this._configured = false;
       this._waitingForKey = true;
       this._closed = false;
-      this.decodedFrames = 0;
     }
 
     _resetDecoder() {
@@ -214,7 +213,6 @@
                 this.canvas.height = videoFrame.displayHeight;
               }
               this.ctx.drawImage(videoFrame, 0, 0);
-              this.decodedFrames += 1;
               if (this._onFrame) this._onFrame(videoFrame.displayWidth, videoFrame.displayHeight);
             } finally {
               videoFrame.close();
@@ -259,11 +257,9 @@
             this._ensureDecoder(nextCodec);
           }
         }
-        let chunkType = au.isKey ? "key" : "delta";
+        const chunkType = au.isKey ? "key" : "delta";
         if (this._waitingForKey) {
           if (!canSeed) return false;
-          // WebCodecs requires the first EncodedVideoChunk after configure() to have type "key".
-          chunkType = "key";
           this._waitingForKey = false;
         }
         if (this._decoder.decodeQueueSize > 2) {

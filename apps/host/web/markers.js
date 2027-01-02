@@ -55,6 +55,65 @@
     return out;
   }
 
+  function applyOptionalTargetFields(target, meta, includeCamera) {
+    if (!meta || typeof meta !== "object") return;
+    if (meta.action) target.action = String(meta.action);
+    if (Number.isFinite(Number(meta.yaw_deg))) target.yaw_deg = Number(meta.yaw_deg);
+    if (typeof meta.yaw_symmetric === "boolean") target.yaw_symmetric = meta.yaw_symmetric;
+    if (Number.isFinite(Number(meta.close_width_mm))) {
+      target.close_width_mm = Number(meta.close_width_mm);
+    }
+    const numericFields = [
+      "twist_deg",
+      "twist_step_deg",
+      "twist_lift_mm",
+      "twist_open_width_mm",
+      "twist_rewind_lift_mm",
+      "twist_probe_lift_mm",
+    ];
+    for (let i = 0; i < numericFields.length; i += 1) {
+      const k = numericFields[i];
+      if (meta[k] !== undefined && Number.isFinite(Number(meta[k]))) {
+        target[k] = Number(meta[k]);
+      }
+    }
+    if (typeof meta.twist_release === "boolean") {
+      target.twist_release = meta.twist_release;
+    }
+    if (includeCamera && meta.camera) target.camera = String(meta.camera);
+  }
+
+  function createPinPool(container) {
+    const pool = [];
+    let renderedCount = -1;
+    function syncNode(el, s) {
+      if (el.className !== s.cls) el.className = s.cls;
+      const tr = "translate3d(" + s.x + "px," + s.y + "px,0)";
+      if (el.style.transform !== tr) el.style.transform = tr;
+      if (el.textContent !== s.label) el.textContent = s.label;
+      if (s.title !== undefined && el.title !== s.title) el.title = s.title;
+    }
+    return {
+      render(specs) {
+        if (!container) return;
+        const count = Array.isArray(specs) ? specs.length : 0;
+        while (pool.length < count) pool.push(document.createElement("div"));
+        for (let i = 0; i < count; i += 1) syncNode(pool[i], specs[i]);
+        if (count !== renderedCount) {
+          const frag = document.createDocumentFragment();
+          for (let i = 0; i < count; i += 1) frag.appendChild(pool[i]);
+          container.replaceChildren(frag);
+          renderedCount = count;
+        }
+      },
+      clear() {
+        if (!container || renderedCount === 0) return;
+        container.replaceChildren();
+        renderedCount = 0;
+      },
+    };
+  }
+
   function create(options) {
     const video = options.video;
     const stage = options.stage;
@@ -148,16 +207,7 @@
       return videoTools.screenPoint(video, stage, u, v);
     }
 
-    const pinPool = [];
-    let renderedCount = -1;
-
-    function syncPinNode(el, className, x, y, label, title) {
-      if (el.className !== className) el.className = className;
-      const tr = "translate3d(" + x + "px," + y + "px,0)";
-      if (el.style.transform !== tr) el.style.transform = tr;
-      if (el.textContent !== label) el.textContent = label;
-      if (title !== undefined && el.title !== title) el.title = title;
-    }
+    const pins = createPinPool(container);
 
     function render() {
       if (!container) return;
@@ -204,18 +254,7 @@
         });
       });
 
-      const count = specs.length;
-      while (pinPool.length < count) pinPool.push(document.createElement("div"));
-      for (let i = 0; i < count; i += 1) {
-        const s = specs[i];
-        syncPinNode(pinPool[i], s.cls, s.x, s.y, s.label, s.title);
-      }
-      if (count !== renderedCount) {
-        const frag = document.createDocumentFragment();
-        for (let i = 0; i < count; i += 1) frag.appendChild(pinPool[i]);
-        container.replaceChildren(frag);
-        renderedCount = count;
-      }
+      pins.render(specs);
       container.hidden = calibrating;
       container.classList.toggle("disabled", !enabled || busy);
       onRender(markers, !enabled || busy, calibrating);
@@ -243,36 +282,7 @@
       }
       const target = { tip: cleanTip, arm: arm };
       if (px) target.pixel = px.slice();
-      if (meta && typeof meta === "object") {
-        if (meta.action) target.action = String(meta.action);
-        if (Number.isFinite(Number(meta.yaw_deg))) target.yaw_deg = Number(meta.yaw_deg);
-        if (typeof meta.yaw_symmetric === "boolean") target.yaw_symmetric = meta.yaw_symmetric;
-        if (Number.isFinite(Number(meta.close_width_mm))) {
-          target.close_width_mm = Number(meta.close_width_mm);
-        }
-        if (meta.twist_deg !== undefined && Number.isFinite(Number(meta.twist_deg))) {
-          target.twist_deg = Number(meta.twist_deg);
-        }
-        if (meta.twist_step_deg !== undefined && Number.isFinite(Number(meta.twist_step_deg))) {
-          target.twist_step_deg = Number(meta.twist_step_deg);
-        }
-        if (meta.twist_lift_mm !== undefined && Number.isFinite(Number(meta.twist_lift_mm))) {
-          target.twist_lift_mm = Number(meta.twist_lift_mm);
-        }
-        if (meta.twist_open_width_mm !== undefined && Number.isFinite(Number(meta.twist_open_width_mm))) {
-          target.twist_open_width_mm = Number(meta.twist_open_width_mm);
-        }
-        if (meta.twist_rewind_lift_mm !== undefined && Number.isFinite(Number(meta.twist_rewind_lift_mm))) {
-          target.twist_rewind_lift_mm = Number(meta.twist_rewind_lift_mm);
-        }
-        if (meta.twist_probe_lift_mm !== undefined && Number.isFinite(Number(meta.twist_probe_lift_mm))) {
-          target.twist_probe_lift_mm = Number(meta.twist_probe_lift_mm);
-        }
-        if (typeof meta.twist_release === "boolean") {
-          target.twist_release = meta.twist_release;
-        }
-        if (meta.camera) target.camera = String(meta.camera);
-      }
+      applyOptionalTargetFields(target, meta, true);
       const radius = Math.hypot(cleanTip[0], cleanTip[1]);
       markers.push({
         arm: arm,
@@ -362,35 +372,7 @@
           throw new Error("the locator returned no [x, y, z] tip point");
         }
         target.arm = arm;
-        if (meta && typeof meta === "object") {
-          if (meta.action) target.action = String(meta.action);
-          if (Number.isFinite(Number(meta.yaw_deg))) target.yaw_deg = Number(meta.yaw_deg);
-          if (typeof meta.yaw_symmetric === "boolean") target.yaw_symmetric = meta.yaw_symmetric;
-          if (Number.isFinite(Number(meta.close_width_mm))) {
-            target.close_width_mm = Number(meta.close_width_mm);
-          }
-          if (meta.twist_deg !== undefined && Number.isFinite(Number(meta.twist_deg))) {
-            target.twist_deg = Number(meta.twist_deg);
-          }
-          if (meta.twist_step_deg !== undefined && Number.isFinite(Number(meta.twist_step_deg))) {
-            target.twist_step_deg = Number(meta.twist_step_deg);
-          }
-          if (meta.twist_lift_mm !== undefined && Number.isFinite(Number(meta.twist_lift_mm))) {
-            target.twist_lift_mm = Number(meta.twist_lift_mm);
-          }
-          if (meta.twist_open_width_mm !== undefined && Number.isFinite(Number(meta.twist_open_width_mm))) {
-            target.twist_open_width_mm = Number(meta.twist_open_width_mm);
-          }
-          if (meta.twist_rewind_lift_mm !== undefined && Number.isFinite(Number(meta.twist_rewind_lift_mm))) {
-            target.twist_rewind_lift_mm = Number(meta.twist_rewind_lift_mm);
-          }
-          if (meta.twist_probe_lift_mm !== undefined && Number.isFinite(Number(meta.twist_probe_lift_mm))) {
-            target.twist_probe_lift_mm = Number(meta.twist_probe_lift_mm);
-          }
-          if (typeof meta.twist_release === "boolean") {
-            target.twist_release = meta.twist_release;
-          }
-        }
+        applyOptionalTargetFields(target, meta, false);
         const pixel = Array.isArray(target.pixel) ? target.pixel : [tapped.u, tapped.v];
         const radius = Math.hypot(Number(target.tip[0]), Number(target.tip[1]));
         markers.push({ arm: arm, u: tapped.u, v: tapped.v, pixel: pixel, target: target,
@@ -669,6 +651,7 @@
 
   const api = {
     create: create,
+    createPinPool: createPinPool,
     reverseTargets: reverseTargets,
     MAX_MARKERS: MAX_MARKERS,
     MAX_VIAS: MAX_VIAS,

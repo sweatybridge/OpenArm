@@ -37,11 +37,7 @@
   const A = (typeof window !== "undefined" && window.ReachArm)
     || (typeof require === "function" ? require("./b601-model.js") : null);
   if (!G || !A) throw new Error("reach geometry/arm modules are not loaded");
-  const matMul = G.matMul;
-  const matVec = G.matVec;
-  const axisAngle = G.axisAngle;
   const rotationFromPose = G.rotationFromPose;
-  const blendOrientation = G.blendOrientation;
   const makeCamera = G.makeCamera;
   const project = G.project;
   const matrixPose = G.matrixPose;
@@ -71,7 +67,6 @@
       : () => (options.cameraKey || "cam1");
     const trackWhenHidden = Boolean(options.trackWhenHidden);
     const onPose = typeof options.onPose === "function" ? options.onPose : function () {};
-    const getArms = typeof options.getArms === "function" ? options.getArms : null;
     const isFixed = () => mode() === "fixed";
     const context = canvas.getContext("2d");
     let useEkf = POSE_FILTER !== "tag" && Boolean(window.RebotEkf);
@@ -91,7 +86,7 @@
         if (!loaded || !window.RebotEkf) return;
         useEkf = true;
         if (visible && !isFixed()) {
-          requestMotion();
+          requestMotionPermission();
           startMotion();
           draw();
         }
@@ -118,12 +113,7 @@
     let liveAt = 0;
 
     function resolvedArms() {
-      if (extraArms && typeof extraArms === "object") return extraArms;
-      if (getArms) {
-        const res = getArms();
-        if (res && typeof res === "object") return res;
-      }
-      return null;
+      return extraArms && typeof extraArms === "object" ? extraArms : null;
     }
 
     function camConfig() {
@@ -161,11 +151,8 @@
     let detectFrame = 0;
     let detectMisses = 0;
     let lossLogged = false;
-    let baseCamera = null;          // R_base_cam propagated by the phone gyro
-    let basePosition = null;        // p_base_cam predicted from accel + tags
-    let baseVelocity = [0, 0, 0];   // m/s in the base frame
-    let lastTagAt = 0;
-    let lastTagPosition = null;
+    let baseCamera = null;          // R_base_cam from latest tag
+    let basePosition = null;        // p_base_cam from latest tag
     let motionStarted = false;
     let motionSeen = false;
     let motionPermission = "unknown";
@@ -174,7 +161,6 @@
     let motionStatusLogged = false;
     let lastMotionAt = 0;
     let animationId = 0;
-    let drawFrame = 0;
 
     function effectiveHeight() {
       if (heightM !== null) return heightM;
@@ -619,9 +605,6 @@
       lastMotionAt = 0;
       baseCamera = null;
       basePosition = null;
-      baseVelocity = [0, 0, 0];
-      lastTagAt = 0;
-      lastTagPosition = null;
       ekf = null;
     }
 
@@ -673,17 +656,12 @@
       if (!(dt > 0 && dt < 0.2)) return;
 
       // onMotion is only registered under useEkf (startMotion gates on it), so
-      // the EKF prediction is the only live path here. The former non-EKF IMU
-      // propagation below this point was dead code and has been removed; the
-      // tag-only pose tracking in applyTagPose/predictedPose is separate and
-      // still used when the EKF is off.
+      // the EKF prediction is the only live path here.
       if (ekf) ekf.predict(omega, accelCamera, dt);
     }
 
     function applyTagPose(T) {
       const now = performance.now();
-      const p = [T[0][3], T[1][3], T[2][3]];
-
       if (useEkf) {
         if (!ekf) {
           ekf = window.RebotEkf.create({
@@ -697,33 +675,8 @@
         lastMotionAt = now;
         return;
       }
-
-      if (lastTagPosition && lastTagAt && now - lastTagAt > 30) {
-        const dt = (now - lastTagAt) / 1000;
-        const measured = [
-          (p[0] - lastTagPosition[0]) / dt,
-          (p[1] - lastTagPosition[1]) / dt,
-          (p[2] - lastTagPosition[2]) / dt,
-        ];
-        baseVelocity = [
-          Math.max(-3, Math.min(3, 0.5 * baseVelocity[0] + 0.5 * measured[0])),
-          Math.max(-3, Math.min(3, 0.5 * baseVelocity[1] + 0.5 * measured[1])),
-          Math.max(-3, Math.min(3, 0.5 * baseVelocity[2] + 0.5 * measured[2])),
-        ];
-      } else {
-        baseVelocity = [0, 0, 0];
-      }
-      basePosition = p;
-      lastTagPosition = p;
-      lastTagAt = now;
-
-      const target = rotationFromPose(T);
-      if (!baseCamera || !motionSeen) {
-        // No motion samples: follow the tag directly, as the old overlay did.
-        baseCamera = target;
-      } else {
-        baseCamera = blendOrientation(baseCamera, target, 0.6);
-      }
+      basePosition = [T[0][3], T[1][3], T[2][3]];
+      baseCamera = rotationFromPose(T);
       lastMotionAt = now;
     }
 

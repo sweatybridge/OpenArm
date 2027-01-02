@@ -238,17 +238,9 @@
   }
 
   function rayPlane(camera, T, u, v, planeZ) {
-    const [x, y] = undistort(u, v, camera);
-    const directionCam = [x, y, 1.0];
-    const origin = [T[0][3], T[1][3], T[2][3]];
-    let direction = [
-      T[0][0] * directionCam[0] + T[0][1] * directionCam[1] + T[0][2] * directionCam[2],
-      T[1][0] * directionCam[0] + T[1][1] * directionCam[1] + T[1][2] * directionCam[2],
-      T[2][0] * directionCam[0] + T[2][1] * directionCam[1] + T[2][2] * directionCam[2],
-    ];
-    const norm = Math.hypot(direction[0], direction[1], direction[2]);
-    if (!(norm > 1e-12)) throw new Error("degenerate tap ray");
-    direction = direction.map((value) => value / norm);
+    const ray = rayBase(camera, T, u, v);
+    const origin = ray.origin;
+    const direction = ray.direction;
     if (Math.abs(direction[2]) < 1e-6) {
       throw new Error("the tap ray is parallel to the worktop");
     }
@@ -325,33 +317,19 @@
     };
   }
 
-  if (typeof window !== "undefined") {
-    window.ReachGeometry = {
-      clamp: clamp,
+  const api = {
+    clamp: clamp,
     decodeBase64Bytes: decodeBase64Bytes,
     identity: identity, matMul: matMul, matVec: matVec, transpose: transpose,
-      rpyToMatrix: rpyToMatrix, axisAngle: axisAngle,
-      rotationError: rotationError, rotationFromPose: rotationFromPose,
-      blendOrientation: blendOrientation,
-      makeCamera: makeCamera, project: project, matrixPose: matrixPose,
-      scaleCalibration: scaleCalibration, undistort: undistort, rayPlane: rayPlane,
-      rayBase: rayBase, triangulateRays: triangulateRays,
-      shapeTurn: shapeTurn, mapPixel: mapPixel,
-    };
-  }
-  if (typeof module !== "undefined" && module.exports) {
-    module.exports = {
-      clamp: clamp,
-    decodeBase64Bytes: decodeBase64Bytes,
-    identity: identity, matMul: matMul, matVec: matVec, transpose: transpose,
-      rpyToMatrix: rpyToMatrix, axisAngle: axisAngle,
-      rotationError: rotationError, rotationFromPose: rotationFromPose,
-      blendOrientation: blendOrientation,
-      makeCamera: makeCamera, project: project, matrixPose: matrixPose,
-      scaleCalibration: scaleCalibration, undistort: undistort, rayPlane: rayPlane,
-      rayBase: rayBase, triangulateRays: triangulateRays,
-      shapeTurn: shapeTurn, mapPixel: mapPixel,
-    };
-  }
+    rpyToMatrix: rpyToMatrix, axisAngle: axisAngle,
+    rotationError: rotationError, rotationFromPose: rotationFromPose,
+    blendOrientation: blendOrientation,
+    makeCamera: makeCamera, project: project, matrixPose: matrixPose,
+    scaleCalibration: scaleCalibration, undistort: undistort, rayPlane: rayPlane,
+    rayBase: rayBase, triangulateRays: triangulateRays,
+    shapeTurn: shapeTurn, mapPixel: mapPixel,
+  };
+  if (typeof window !== "undefined") window.ReachGeometry = api;
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
 })();
 

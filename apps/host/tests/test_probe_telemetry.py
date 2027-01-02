@@ -312,7 +312,8 @@ class TestGeneralizedProbeTelemetry(unittest.TestCase):
 
         live_text = (WEB_DIR / "live.html").read_text(encoding="utf-8")
         self.assertIn("twist_open_width_mm?, twist_rewind_lift_mm?, twist_probe_lift_mm?", live_text)
-        self.assertIn('"closure_type", "payload_class"', live_text)
+        self.assertIn("closure_type:", live_text)
+        self.assertIn("payload_class:", live_text)
 
     def test_nan_telemetry_fails_closed_across_all_probes(self):
         import json as _json

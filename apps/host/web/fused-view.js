@@ -26,9 +26,7 @@
   const TEX_H = 192;     // along X (+x top  -> -x bottom)
   const SAMPLE_MAX_DIM = 640;
 
-  function clamp(v, lo, hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
-  }
+  const clamp = G.clamp;
 
   function sub3(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
   function add3(a, b) { return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]; }
@@ -220,27 +218,6 @@
     };
   }
 
-  function projectBaseToVideoPixel(calibration, T, videoW, videoH, turn, pt) {
-    const calSize = calibration.image_size;
-    const applied = resolveAppliedTurn(turn, calSize, videoW, videoH);
-    const camera = (applied % 2)
-      ? G.makeCamera(calibration, calSize[0], calSize[1])
-      : G.makeCamera(calibration, videoW, videoH);
-    const pose = G.matrixPose(T);
-    const px = G.project(camera, pose, pt);
-    if (!px) return null;
-    if (!applied) return px;
-    if (applied % 2) {
-      const at = G.mapPixel(px.u, px.v, calSize, (4 - applied) % 4);
-      return {
-        u: at[0] * (videoW / calSize[1]),
-        v: at[1] * (videoH / calSize[0]),
-      };
-    }
-    const at = G.mapPixel(px.u, px.v, [videoW, videoH], (4 - applied) % 4);
-    return { u: at[0], v: at[1] };
-  }
-
   function buildTableLut(calibration, T, videoW, videoH, sampleW, sampleH, turn, planeZ, bounds) {
     const count = TEX_W * TEX_H;
     const indices = new Int32Array(count);
@@ -306,24 +283,7 @@
 
   /* -------------------------------------------- 3D heightfield helpers */
 
-  function decodeBase64Bytes(b64) {
-    if (typeof window !== "undefined" && window.ReachGeometry && window.ReachGeometry.decodeBase64Bytes) {
-      return window.ReachGeometry.decodeBase64Bytes(b64);
-    }
-    if (typeof b64 !== "string" || !b64.length) return new Uint8Array(0);
-    if (typeof Uint8Array.fromBase64 === "function") return Uint8Array.fromBase64(b64);
-    if (typeof atob === "function") {
-      const bin = atob(b64);
-      const out = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
-      return out;
-    }
-    if (typeof Buffer !== "undefined") {
-      const buf = Buffer.from(b64, "base64");
-      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-    }
-    return new Uint8Array(0);
-  }
+  const decodeBase64Bytes = G.decodeBase64Bytes;
 
   function decodeHeightfield(doc) {
     if (!doc || !doc.ok || !doc.bounds) return null;
@@ -453,7 +413,6 @@
     const token = typeof options.token === "function" ? options.token : (() => "");
     const onCadStatus = typeof options.onCadStatus === "function" ? options.onCadStatus : function () {};
     const onPick = typeof options.onPick === "function" ? options.onPick : null;
-    const onHover = typeof options.onHover === "function" ? options.onHover : null;
 
     let active = false;
     let viewMode = options.initialMode === "3d" ? "3d" : "topdown"; // "topdown" | "3d"
@@ -571,6 +530,7 @@
     }
 
     let tableIsBlank = false;
+    let tableTexDirty = true;
 
     function fuseTableTexture(cams, planeZ) {
       const activeSources = [];
@@ -619,6 +579,7 @@
           tableCtx.fillStyle = "#141920";
           tableCtx.fillRect(0, 0, TEX_W, TEX_H);
           tableIsBlank = true;
+          tableTexDirty = true;
         }
         return 0;
       }
@@ -669,6 +630,7 @@
         }
       }
       tableCtx.putImageData(tableImg, 0, 0);
+      tableTexDirty = true;
       return activeSources.length;
     }
 
@@ -710,8 +672,8 @@
       };
     }
 
-    function drawTablePlane(proj, planeZ) {
-      const b = activeBounds();
+    function drawTablePlane(proj, planeZ, size, bounds) {
+      const b = bounds || activeBounds();
       if (proj.mode === "topdown") {
         const tl = proj.project([b.xMax, b.yMax, planeZ]);
         const br = proj.project([b.xMin, b.yMin, planeZ]);
@@ -719,7 +681,18 @@
         ctx.drawImage(tableCanvas, tl.x, tl.y, br.x - tl.x, br.y - tl.y);
         return;
       }
-      // 3D mode: 10x8 subdivided perspective-correct textured mesh.
+      if (cadRenderer && cadRenderer.hasTableGL && window.CadRenderer) {
+        const viewProj = window.CadRenderer.makeOrbitViewProj(proj.cam, 0.03, 8.0);
+        const tblGl = cadRenderer.renderTablePlane(
+          viewProj, tableCanvas, b, planeZ, canvas.width, canvas.height, tableTexDirty
+        );
+        if (tblGl) {
+          tableTexDirty = false;
+          ctx.drawImage(tblGl, 0, 0, size.width, size.height);
+          return;
+        }
+      }
+      // 2D Canvas fallback when WebGL is unavailable: 10x8 subdivided textured mesh.
       const nx = 8;
       const ny = 10;
       const spanX = b.xMax - b.xMin;
@@ -1697,7 +1670,7 @@
       const proj = currentProjector(size);
       const secArms = collectSecondaryArms();
 
-      drawTablePlane(proj, planeZ);
+      drawTablePlane(proj, planeZ, size, bounds);
       drawGridAndAxes(proj, planeZ, bounds);
       drawBaseTags(proj, config);
       drawHeightfield(proj, planeZ);
@@ -1817,7 +1790,6 @@
       if (pt && pt[0] >= b.xMin && pt[0] <= b.xMax
           && pt[1] >= b.yMin && pt[1] <= b.yMax) {
         hoverPoint = pt;
-        if (onHover) onHover(pt);
       } else {
         hoverPoint = null;
       }
@@ -1917,9 +1889,6 @@
       setShowHeightfield: function (on) {
         showHeightfield = !!on;
       },
-      sampleHeightAt: function (x, y) {
-        return sampleHeightAt(heightfield, x, y);
-      },
       resetCamera: resetCamera,
       get mode() { return viewMode; },
       get source() { return sourceFilter; },
@@ -1944,7 +1913,6 @@
     unprojectTopDown: unprojectTopDown,
     buildTableLut: buildTableLut,
     cameraFrustumCorners: cameraFrustumCorners,
-    projectBaseToVideoPixel: projectBaseToVideoPixel,
     decodeHeightfield: decodeHeightfield,
     sampleHeightAt: sampleHeightAt,
   };

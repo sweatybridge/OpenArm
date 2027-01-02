@@ -55,9 +55,13 @@
   }
 
   function headers(json) {
-    const out = { "X-Rebot-Session": session };
-    const value = typeof token === "function" ? token() : token;
-    if (value) out["X-Rebot-Token"] = value;
+    const out = window.RebotApi
+      ? Object.assign({ "X-Rebot-Session": session }, window.RebotApi.headers(token))
+      : { "X-Rebot-Session": session };
+    if (!window.RebotApi) {
+      const value = typeof token === "function" ? token() : token;
+      if (value) out["X-Rebot-Token"] = value;
+    }
     if (json) out["Content-Type"] = "application/json";
     return out;
   }
@@ -97,6 +101,9 @@
 
   function dataUrlBytes(url) {
     const base64 = url.slice(url.indexOf(",") + 1);
+    if (window.ReachGeometry && window.ReachGeometry.decodeBase64Bytes) {
+      return window.ReachGeometry.decodeBase64Bytes(base64);
+    }
     const raw = atob(base64);
     const bytes = new Uint8Array(raw.length);
     for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);

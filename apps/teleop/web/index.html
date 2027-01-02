@@ -6,6 +6,7 @@
 <title>reBot Teleop</title>
 <style>
   :root {
+    color-scheme: dark;
     --bg: #0c0f14;
     --panel: #151a22;
     --border: #263040;
@@ -36,7 +37,7 @@
     font: inherit; color: var(--text); background: #1d2430;
     border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px;
   }
-  button { cursor: pointer; font-weight: 500; }
+  button { cursor: pointer; font-weight: 500; touch-action: manipulation; }
   button:hover:not(:disabled) { border-color: var(--accent); }
   button:disabled { opacity: 0.45; cursor: not-allowed; }
   button.primary { background: #0e4a6b; border-color: #1e73a3; }
@@ -51,12 +52,12 @@
   #videoCanvas {
     width: 100%; height: 100%; object-fit: contain; display: block;
   }
+  #videoCanvas:not([hidden]) + #placeholder { display: none; }
   #placeholder {
     position: absolute; inset: 0; display: flex; flex-direction: column;
     align-items: center; justify-content: center; gap: 8px;
     color: var(--muted); text-align: center; padding: 24px; pointer-events: none;
   }
-  #placeholder[hidden] { display: none; }
   .hud {
     position: absolute; top: 12px; left: 12px; display: flex; flex-wrap: wrap; gap: 8px;
     pointer-events: none;
@@ -136,7 +137,6 @@
   const tokenInput = $("tokenInput");
   const statusBanner = $("statusBanner");
   const videoCanvas = $("videoCanvas");
-  const placeholder = $("placeholder");
   const hudState = $("hudState");
   const hudVideo = $("hudVideo");
   const hudSeq = $("hudSeq");
@@ -178,6 +178,7 @@
   let lastVideoFrameAt = 0;
   let videoStalled = false;
   let lastVideoError = "";
+  let videoWatchdogTimer = null;
   function isVideoExpected() {
     return Boolean(useVideo && activePeer && activePeer.video && activePeer.video.mode && activePeer.video.mode !== "none");
   }
@@ -238,6 +239,13 @@
     if (changed) renderControls();
   }
 
+  function clearLocalControl() {
+    const c = activeControl;
+    activeControl = null;
+    disengageTracking();
+    if (c) c.stop({ notifyServer: false });
+  }
+
   function toggleTracking() {
     if (!activeControl) return;
     autoEngagePending = false;
@@ -249,11 +257,50 @@
     }
   }
 
+  function stopVideoWatchdog() {
+    if (videoWatchdogTimer) {
+      clearInterval(videoWatchdogTimer);
+      videoWatchdogTimer = null;
+    }
+  }
+
+  function startVideoWatchdog() {
+    if (videoWatchdogTimer || !isVideoExpected()) return;
+    videoWatchdogTimer = setInterval(() => {
+      if (!isVideoExpected()) {
+        stopVideoWatchdog();
+        return;
+      }
+      const now = performance.now();
+      const noInitialFeed = lastVideoFrameAt <= 0 && videoConnectedAt > 0 && (now - videoConnectedAt > VIDEO_INIT_TIMEOUT_MS);
+      const frameFrozen = lastVideoFrameAt > 0 && (now - lastVideoFrameAt > VIDEO_STALL_TIMEOUT_MS);
+      if (noInitialFeed || frameFrozen) {
+        if (!videoStalled) {
+          videoStalled = true;
+          if (noInitialFeed && lastVideoError) {
+            hudVideo.textContent = `video: NO FEED (${lastVideoError.slice(0, 40)})`;
+            hudVideo.title = lastVideoError;
+          } else {
+            hudVideo.textContent = noInitialFeed ? "video: NO FEED" : "video: STALLED";
+            hudVideo.title = "";
+          }
+          hudVideo.className = "pill mono bad";
+          if (trackingEnabled || autoEngagePending) {
+            disengageTracking();
+          }
+          if (activeControl) {
+            setStatus(noInitialFeed ? "no video feed — disengaged" : "video stalled — disengaged", "bad");
+          }
+        }
+      }
+    }, 250);
+  }
+
   function resetVideoUI() {
+    stopVideoWatchdog();
     videoCanvas.hidden = true;
     videoCanvas.width = 0;
     videoCanvas.height = 0;
-    placeholder.hidden = false;
     fpsFrames = 0;
     videoConnectedAt = 0;
     lastVideoFrameAt = 0;
@@ -265,49 +312,13 @@
     hudVideo.className = "pill mono";
   }
 
-  async function sendHttpStop({ sessionId = "", peerId = "", emergency = false } = {}) {
-    const headers = { "Content-Type": "application/json" };
-    if (tokenInput.value.trim()) headers["X-Rebot-Token"] = tokenInput.value.trim();
-    const payload = emergency
-      ? { emergency: true }
-      : { ...(peerId ? { peer_id: peerId } : {}), ...(sessionId ? { session_id: sessionId } : {}) };
-    try {
-      const resp = await fetch("/teleop/stop", {
-        method: "POST",
-        headers,
-        body: JSON.stringify(payload),
-        keepalive: true,
-      });
-      let doc = null;
-      try {
-        doc = await resp.json();
-      } catch {
-        doc = null;
-      }
-      const edgeErrors =
-        doc && doc.edge_errors && Object.keys(doc.edge_errors).length > 0
-          ? doc.edge_errors
-          : null;
-      const ok = Boolean(
-        resp.ok &&
-        doc &&
-        doc.ok !== false &&
-        doc.edge_ok !== false &&
-        !edgeErrors
-      );
-      const error =
-        (doc && (doc.error || doc.edge_error)) ||
-        (edgeErrors ? JSON.stringify(edgeErrors) : "") ||
-        (!resp.ok ? `HTTP ${resp.status}` : (!doc ? "invalid JSON response" : ""));
-      return { ok, status: resp.status, error, body: doc };
-    } catch (err) {
-      return {
-        ok: false,
-        status: 0,
-        error: err && err.message ? err.message : String(err || "network error"),
-        body: null,
-      };
-    }
+  function sendHttpStop({ sessionId = "", peerId = "", emergency = false } = {}) {
+    return window.RebotTeleop.sendTeleopStop({
+      token: tokenInput.value.trim(),
+      peerId,
+      sessionId,
+      emergency,
+    });
   }
 
   function showEstopFailed(detail) {
@@ -321,42 +332,38 @@
     return (statusBanner.textContent || "").includes("E-STOP FAILED");
   }
 
+  function applyInactiveStatusReason(msg, defaultText, defaultCls) {
+    if (msg.reason === "emergency_stop_failed" || msg.reason === "stop_failed") {
+      showEstopFailed(msg.detail || "edge stop failed");
+      return true;
+    }
+    if (msg.reason === "emergency_stop") {
+      if (!hasEstopFailedBanner()) setStatus("E-Stop triggered", "bad");
+    } else if (msg.reason === "fault") {
+      setStatus(msg.detail ? `arm fault: ${msg.detail}` : "arm fault — control released", "bad");
+    } else if (!hasEstopFailedBanner()) {
+      setStatus(defaultText, defaultCls);
+    }
+    return false;
+  }
+
   function handleControlStatus(msg) {
     remoteActiveArm = msg.active ? (msg.arm || "arm") : null;
     remoteOwnerPeerId = msg.active ? (msg.owner_peer_id || null) : null;
     if (!msg.active && activeControl) {
       // Control was ended remotely (e.g. another viewer hit E-Stop or edge faulted).
-      const c = activeControl;
-      activeControl = null;
-      disengageTracking();
-      c.stop({ notifyServer: false });
-      if (msg.reason === "emergency_stop_failed" || msg.reason === "stop_failed") {
-        showEstopFailed(msg.detail || "edge stop failed");
-      } else {
+      clearLocalControl();
+      const failed = applyInactiveStatusReason(msg, activePeer ? "watching video" : "idle", "");
+      if (!failed) {
         hudState.textContent = "state: idle";
         hudState.className = "pill mono";
-        if (msg.reason === "emergency_stop") {
-          if (!hasEstopFailedBanner()) setStatus("E-Stop triggered", "bad");
-        } else if (msg.reason === "fault") {
-          setStatus(msg.detail ? `arm fault: ${msg.detail}` : "arm fault — control released", "bad");
-        } else {
-          setStatus(activePeer ? "watching video" : "idle");
-        }
       }
     } else if (isHeldByOther() && !activeControl) {
       if (!hasEstopFailedBanner()) {
         setStatus(`watching · controlled (${remoteActiveArm})`, "warn");
       }
     } else if (!msg.active && activePeer && !activeControl) {
-      if (msg.reason === "emergency_stop_failed" || msg.reason === "stop_failed") {
-        showEstopFailed(msg.detail || "edge stop failed");
-      } else if (msg.reason === "fault") {
-        setStatus(msg.detail ? `arm fault: ${msg.detail}` : "arm fault — control released", "bad");
-      } else if (msg.reason === "emergency_stop") {
-        if (!hasEstopFailedBanner()) setStatus("E-Stop triggered", "bad");
-      } else if (!hasEstopFailedBanner()) {
-        setStatus("watching video", "ok");
-      }
+      applyInactiveStatusReason(msg, "watching video", "ok");
     }
     renderControls();
   }
@@ -432,7 +439,6 @@
           if (myPeerGen !== peerGen || (!activePeer && !peerConnecting)) return;
           if (videoCanvas.hidden) {
             videoCanvas.hidden = false;
-            placeholder.hidden = true;
           }
           const now = performance.now();
           lastVideoFrameAt = now;
@@ -488,10 +494,7 @@
             hudState.className = "pill mono bad";
             setStatus(`fault: ${msg}`, "bad");
             if (lostControl && activeControl) {
-              const c = activeControl;
-              activeControl = null;
-              disengageTracking();
-              c.stop({ notifyServer: false });
+              clearLocalControl();
               renderControls();
             }
             return;
@@ -503,12 +506,7 @@
           if (myPeerGen !== peerGen) return;
           peerGen += 1;
           activePeer = null;
-          if (activeControl) {
-            const c = activeControl;
-            activeControl = null;
-            disengageTracking();
-            c.stop({ notifyServer: false });
-          }
+          if (activeControl) clearLocalControl();
           resetVideoUI();
           if (!hasEstopFailedBanner()) {
             hudState.textContent = "state: idle";
@@ -524,6 +522,7 @@
       }
       activePeer = peer;
       videoConnectedAt = isVideoExpected() ? performance.now() : 0;
+      startVideoWatchdog();
       remoteActiveArm = peer.active ? peer.activeArm : null;
       remoteOwnerPeerId = peer.active ? peer.ownerPeerId : null;
       if (!activeControl && !hasEstopFailedBanner()) {
@@ -596,7 +595,6 @@
   }
 
   if (!webSerialSupported) {
-    connectBtn.title = "Web Serial requires Chrome or Edge over HTTPS or localhost";
     setStatus("video viewer only", "warn");
   }
 
@@ -731,7 +729,8 @@
   window.addEventListener("blur", disengageTracking);
   window.addEventListener("contextmenu", disengageTracking);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState !== "visible") disengageTracking();
+    if (document.visibilityState === "visible") pollHealth();
+    else disengageTracking();
   });
   window.addEventListener("pagehide", () => {
     if (activeControl || controlConnecting) {
@@ -763,10 +762,7 @@
         remoteOwnerPeerId = h.active ? (h.owner_peer_id || null) : null;
         // Reconcile local leader loop if the server ended control (e.g. idle timeout or restart).
         if (activeControl && !controlConnecting && (!h.active || (activePeer && h.owner_peer_id && h.owner_peer_id !== activePeer.peerId))) {
-          const c = activeControl;
-          activeControl = null;
-          disengageTracking();
-          c.stop({ notifyServer: false });
+          clearLocalControl();
           if (!hasEstopFailedBanner()) {
             hudState.textContent = "state: idle";
             hudState.className = "pill mono";
@@ -821,38 +817,10 @@
     }
   }
 
-  // Video staleness watchdog: block clutch before first frame and auto-release if live frames freeze.
-  setInterval(() => {
-    if (!isVideoExpected()) return;
-    const now = performance.now();
-    const noInitialFeed = lastVideoFrameAt <= 0 && videoConnectedAt > 0 && (now - videoConnectedAt > VIDEO_INIT_TIMEOUT_MS);
-    const frameFrozen = lastVideoFrameAt > 0 && (now - lastVideoFrameAt > VIDEO_STALL_TIMEOUT_MS);
-    if (noInitialFeed || frameFrozen) {
-      if (!videoStalled) {
-        videoStalled = true;
-        if (noInitialFeed && lastVideoError) {
-          hudVideo.textContent = `video: NO FEED (${lastVideoError.slice(0, 40)})`;
-          hudVideo.title = lastVideoError;
-        } else {
-          hudVideo.textContent = noInitialFeed ? "video: NO FEED" : "video: STALLED";
-          hudVideo.title = "";
-        }
-        hudVideo.className = "pill mono bad";
-        if (trackingEnabled || autoEngagePending) {
-          disengageTracking();
-        }
-        if (activeControl) {
-          setStatus(noInitialFeed ? "no video feed — disengaged" : "video stalled — disengaged", "bad");
-        }
-      }
-    }
-  }, 250);
-
   renderControls();
   resetVideoUI();
   pollHealth();
   setInterval(() => { if (document.visibilityState === "visible") pollHealth(); }, 5000);
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") pollHealth(); });
 })();
 </script>
 </body>

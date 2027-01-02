@@ -67,22 +67,47 @@
     }
   }
 
-  if (typeof window !== "undefined") {
-    window.RebotApi = {
-      headers: headers,
-      request: request,
-      getJson: getJson,
-      postJson: postJson,
-      postForm: postForm,
-    };
+  function readTokenFromLocation() {
+    if (typeof location === "undefined") return "";
+    const query = new URLSearchParams(location.search);
+    const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
+    let stored = "";
+    try { stored = localStorage.getItem("rebot.token") || ""; } catch (_e) {}
+    const token = query.get("token") || hash.get("token") || stored;
+    if (token) {
+      try { localStorage.setItem("rebot.token", token); } catch (_e) {}
+    }
+    if (query.has("token") || hash.has("token")) {
+      try { history.replaceState({}, "", location.pathname); } catch (_e) {}
+    }
+    return token;
   }
-  if (typeof module !== "undefined" && module.exports) {
-    module.exports = {
-      headers: headers,
-      request: request,
-      getJson: getJson,
-      postJson: postJson,
-      postForm: postForm,
-    };
+
+  function waitForIce(pc, milliseconds) {
+    if (!pc || pc.iceGatheringState === "complete") return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(done, milliseconds || 2500);
+      function done() {
+        clearTimeout(timer);
+        pc.removeEventListener("icegatheringstatechange", check);
+        resolve();
+      }
+      function check() {
+        if (pc.iceGatheringState === "complete") done();
+      }
+      pc.addEventListener("icegatheringstatechange", check);
+    });
   }
+
+  const api = {
+    headers: headers,
+    request: request,
+    getJson: getJson,
+    postJson: postJson,
+    postForm: postForm,
+    readTokenFromLocation: readTokenFromLocation,
+    waitForIce: waitForIce,
+  };
+  if (typeof window !== "undefined") window.RebotApi = api;
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
 })();

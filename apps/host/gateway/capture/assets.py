@@ -35,6 +35,7 @@ WEB_JS_ASSETS = frozenset({
     "b601-model.js", "so101-model.js", "reach.js", "aruco.js", "markers.js",
     "height.js", "locate.js", "ekf.js", "stream.js", "chat-context.js",
     "trace.js", "fused-view.js", "cad-renderer.js",
+    "live-streams.js", "live-library.js",
 })
 
 

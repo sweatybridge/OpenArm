@@ -41,7 +41,6 @@
   .chip-group { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
   .height-badge { flex: 0 0 auto; }
   @media (max-width: 430px) {
-    .brand small { display: none; }
     .server { font-size: 12px; }
   }
 
@@ -131,7 +130,7 @@
     <div id="markers" class="markers-layer" aria-hidden="true"></div>
     <div id="hint" class="stage-hint">Tap <strong>Start streaming</strong> to publish this phone to <code>/live</code>. Tap the preview to place markers, or drag up/down to set height.</div>
   </div>
-  <div id="log" aria-live="polite" title="Tap to expand or collapse status log"></div>
+  <div id="log" role="button" tabindex="0" aria-expanded="false" aria-live="polite" title="Tap to expand or collapse status log"></div>
 </main>
 
 <footer>
@@ -199,7 +198,6 @@ const shotButton = $("#shot");
 const undoButton = $("#undo");
 const markerActionsRow = $("#markerActions");
 const camSlotSeg = $("#camSlotSeg");
-const moreDrawer = $("#moreDrawer");
 const restartCamButton = $("#restartCam");
 const cameraButton = $("#camera");
 const calibButton = $("#calib");
@@ -302,16 +300,7 @@ async function api(path, options) {
 }
 
 function initToken() {
-  const query = new URLSearchParams(location.search);
-  const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
-  const token = query.get("token") || hash.get("token") || localStorage.getItem("rebot.token") || "";
-  if (token) {
-    state.token = token;
-    localStorage.setItem("rebot.token", token);
-  }
-  if (query.has("token") || hash.has("token")) {
-    history.replaceState({}, "", location.pathname);
-  }
+  state.token = RebotApi.readTokenFromLocation();
 }
 
 /* --------------------------------------------------------------- server */
@@ -786,21 +775,11 @@ async function capture() {
   shotButton.disabled = true;
   shotButton.textContent = "Sending...";
   try {
-    const canvas = document.createElement("canvas");
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const context = canvas.getContext("2d");
-    context.drawImage(video, 0, 0, canvas.width, canvas.height);
-
-    const blob = await new Promise((resolve, reject) => {
-      canvas.toBlob((value) => (value ? resolve(value) : reject(new Error("JPEG encode failed"))),
-        "image/jpeg", 0.95);
-    });
-
-    const meta = buildMeta(canvas.width, canvas.height);
+    const grabbed = await RebotVideo.grabBlob(video, 0.95);
+    const meta = buildMeta(grabbed.width, grabbed.height);
     const form = new FormData();
     form.append("meta", JSON.stringify(meta));
-    form.append("frame", blob, "frame.jpg");
+    form.append("frame", grabbed.blob, "frame.jpg");
 
     const response = await api("/capture", { method: "POST", body: form });
     const text = await response.text();
@@ -827,22 +806,6 @@ async function capture() {
 
 /* ----------------------------------------------------------------- live */
 
-function waitForIce(pc, milliseconds) {
-  if (pc.iceGatheringState === "complete") return Promise.resolve();
-  return new Promise((resolve) => {
-    const timer = setTimeout(done, milliseconds || 2500);
-    function done() {
-      clearTimeout(timer);
-      pc.removeEventListener("icegatheringstatechange", check);
-      resolve();
-    }
-    function check() {
-      if (pc.iceGatheringState === "complete") done();
-    }
-    pc.addEventListener("icegatheringstatechange", check);
-  });
-}
-
 async function startPublish() {
   if (!state.stream || state.pc) return;
   if (state.health && state.health.whip === "") throw new Error("live preview is disabled on the host");
@@ -858,7 +821,7 @@ async function startPublish() {
   };
   state.stream.getTracks().forEach((track) => pc.addTrack(track, state.stream));
   await pc.setLocalDescription(await pc.createOffer());
-  await waitForIce(pc, 2500);
+  await RebotApi.waitForIce(pc, 2500);
 
   const endpoint = whipEndpoint();
   state.whipPath = endpoint;
@@ -1200,9 +1163,19 @@ if (restartCamButton) {
     startCamera(Boolean(state.pc));
   });
 }
+const toggleLogExpanded = () => {
+  const expanded = logBox.classList.toggle("expanded");
+  logBox.setAttribute("aria-expanded", String(expanded));
+};
 logBox.addEventListener("click", (e) => {
   if (e.target.closest("a")) return;
-  logBox.classList.toggle("expanded");
+  toggleLogExpanded();
+});
+logBox.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    toggleLogExpanded();
+  }
 });
 shotButton.addEventListener("click", () => {
   if (state.calib) capture();

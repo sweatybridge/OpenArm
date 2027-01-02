@@ -28,7 +28,6 @@
   #stages.cam2-only { grid-template-columns: 1fr; }
   #stages.cam2-only #stage { display: none; }
   #stages.cam1-only { grid-template-columns: 1fr; }
-  #stages.cam1-only #stage2 { display: none; }
   #stages:not(.dual):not(.cam2-only) #stage2 { display: none; }
   #stages:not(.with-fused):not(.fused-only) #fusedStage { display: none; }
   #fusedStage { grid-column: 1 / -1; position: relative; min-width: 0; min-height: 0;
@@ -40,6 +39,14 @@
     background: rgba(18, 22, 28, 0.96); border: 1px solid #2d3643; color: var(--ink);
     box-shadow: 0 10px 28px rgba(0, 0, 0, .55); backdrop-filter: blur(8px); }
   .pop-menu:popover-open { display: flex; flex-direction: column; gap: 6px; }
+  @supports (anchor-name: --a) {
+    #armMenuBtn { anchor-name: --arm-menu-btn; }
+    #armMenu { position-anchor: --arm-menu-btn; top: calc(anchor(bottom) + 6px); left: anchor(left);
+      position-try-fallbacks: flip-inline; }
+    #fusedLayersBtn { anchor-name: --fused-layers-btn; }
+    #fusedLayersMenu { position-anchor: --fused-layers-btn; top: calc(anchor(bottom) + 6px); left: anchor(left);
+      position-try-fallbacks: flip-inline; }
+  }
   .pop-menu .chip, .pop-menu .fused-pill { width: 100%; text-align: left;
     border-radius: 8px; padding: 6px 10px; font-size: 12px; }
   .pop-label { font-size: 10.5px; font-weight: 600; letter-spacing: .04em;
@@ -89,7 +96,10 @@
     #stages.dual { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
     #stages.dual.with-fused { grid-template-rows: 1fr 1fr 1.15fr; }
   }
-  #tapStatus { min-height: 18px; padding: 0 14px; color: #9aa4b2; font-size: 12.5px; }
+  #tapStatus { min-height: 18px; padding: 0 14px; color: var(--dim); font-size: 12.5px; }
+  #tapStatus[data-kind="bad"] { color: var(--bad); }
+  #tapStatus[data-kind="good"] { color: var(--good); }
+  #tapStatus[data-kind="warn"] { color: var(--warn); }
   footer { display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid #262c34;
     background: #14181d; flex-wrap: wrap; align-items: center; }
   footer button { font: inherit; font-weight: 600; padding: 10px 16px; border-radius: 10px;
@@ -120,6 +130,12 @@
   body.resizing-sidebar { cursor: col-resize; user-select: none; }
   #chat { flex: 0 0 clamp(260px, var(--chat-width), 55vw); min-height: 0; display: flex;
     flex-direction: column; background: #10141a; }
+  #chat[data-tab="library"] > #chatHarnessBar,
+  #chat[data-tab="library"] > #chatLog,
+  #chat[data-tab="library"] > #chatCtxBar,
+  #chat[data-tab="library"] > #chatSteerBar,
+  #chat[data-tab="library"] > .chat-input-wrap { display: none; }
+  #chat:not([data-tab="library"]) > #libraryPanel { display: none; }
   .chat-head { display: flex; align-items: center; gap: 8px; padding: 9px 12px;
     min-height: var(--head-height); box-sizing: border-box;
     border-bottom: 1px solid #262c34; }
@@ -165,17 +181,20 @@
     border-radius: 6px; border: 1px solid #2b3644; background: #141a22; color: #c7d1de; cursor: pointer; }
   .chat-harness select:hover, .chat-harness button:hover:not(:disabled) { border-color: #4ea1ff; color: #e8eaed; }
   .chat-harness button:disabled, .chat-harness select:disabled { opacity: .45; cursor: default; }
-  #execModeSelect.mode-confirm { border-color: #b47d1e; color: #f7c36a; background: #1d180e; }
-  #execModeSelect.mode-dry { border-color: #2f6ea8; color: #8cc8ff; background: #101c29; }
+  #execModeSelect:has(option[value="confirm"]:checked) { border-color: #b47d1e; color: #f7c36a; background: #1d180e; }
+  #execModeSelect:has(option[value="dry"]:checked) { border-color: #2f6ea8; color: #8cc8ff; background: #101c29; }
   #thinkToggleBtn.off { color: #7e8a99; border-style: dashed; }
   #chatSessionSelect { flex: 1 1 95px; min-width: 80px; max-width: 170px; text-overflow: ellipsis; }
-  .msg.tool { flex-wrap: wrap; cursor: pointer; }
+  .msg.tool { flex-wrap: wrap; }
   .msg.tool:hover { border-color: #425164; }
   .msg.tool .tool-ms { margin-left: auto; color: #647182; font-size: 10px; }
-  .tool-detail { flex: 1 0 100%; margin-top: 6px; padding-top: 6px; border-top: 1px dashed #252e3a;
-    display: flex; flex-direction: column; gap: 6px; cursor: default; }
+  details.tool-detail { flex: 1 0 100%; margin-top: 4px; }
+  details.tool-detail > summary { cursor: pointer; font-size: 10.5px; color: #7e8a99; user-select: none; }
+  details.tool-detail > summary:hover { color: #b7c2d0; }
+  details.tool-detail[open] > .tool-detail-body { margin-top: 6px; padding-top: 6px; border-top: 1px dashed #252e3a;
+    display: flex; flex-direction: column; gap: 6px; }
   .tool-detail-lbl { font-size: 10px; text-transform: uppercase; letter-spacing: .05em; color: #7e8a99; }
-  .tool-detail pre { margin: 2px 0 0; padding: 6px 8px; border-radius: 6px; background: #0b0f14;
+  details.tool-detail pre { margin: 2px 0 0; padding: 6px 8px; border-radius: 6px; background: #0b0f14;
     border: 1px solid #1e2530; color: #b7c2d0; font-size: 10.8px; line-height: 1.35;
     max-height: 170px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
   .msg-frames { margin-top: 6px; }
@@ -202,6 +221,7 @@
   .retry-btn:hover:not(:disabled) { border-color: #ff6b6b; color: #fff; }
   .chat-steer { display: flex; flex-wrap: wrap; gap: 5px; padding: 5px 12px;
     border-top: 1px solid #1e242c; background: #101722; font-size: 11px; }
+  .chat-steer:empty { display: none; }
   .steer-chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px;
     border-radius: 999px; background: #1b2b3f; border: 1px solid #355a85; color: #c9dff7; max-width: 100%; }
   .steer-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
@@ -267,7 +287,7 @@
     border-top: 1px solid #262c34; }
   #chatText { flex: 1 1 auto; min-width: 0; resize: none; font: inherit; font-size: 13px;
     line-height: 1.4; padding: 8px 10px; border-radius: 10px; border: 1px solid #262c34;
-    background: #0d1116; color: #e8eaed; }
+    background: #0d1116; color: #e8eaed; field-sizing: content; min-height: 36px; max-height: 140px; }
   #chatText:disabled { opacity: .5; }
   /* One button, two jobs: an up arrow sends, a stop square interrupts. */
   #chatSend { flex: 0 0 auto; width: 36px; height: 36px; padding: 0; display: inline-flex;
@@ -353,10 +373,10 @@
     </span>
     <span class="seg" id="armSeg" role="group" aria-label="Active arm for taps" hidden>
       <button type="button" class="on" data-arm="b601" title="Route manual taps to B601-RS">
-        <span class="arm-dot" id="armDotB601"></span>B601
+        <span class="arm-dot"></span>B601
       </button>
       <button type="button" data-arm="so101" title="Route manual taps to SO-101">
-        <span class="arm-dot" id="armDotSo101"></span>SO-101
+        <span class="arm-dot"></span>SO-101
       </button>
     </span>
     <span class="pop-wrap">
@@ -441,7 +461,7 @@
 </div>
 <div id="chatResizer" role="separator" aria-orientation="vertical"
      aria-label="Resize sidebar" title="Drag to resize sidebar (double-click to reset)"></div>
-<aside id="chat" aria-label="Agent chat and saved library">
+<aside id="chat" data-tab="agent" aria-label="Agent chat and saved library">
   <div class="chat-head">
     <span class="side-tabs" role="tablist" aria-label="Sidebar mode">
       <button type="button" id="tabAgent" class="on" role="tab" aria-selected="true">Agent</button>
@@ -461,7 +481,7 @@
     <button type="button" id="chatExportBtn" title="Export session transcript and history JSON">↓</button>
   </div>
   <div id="chatLog" role="log" aria-live="polite"></div>
-  <div id="libraryPanel" hidden>
+  <div id="libraryPanel">
     <div id="libRunStatus" class="lib-status" hidden>
       <span id="libRunText"></span>
       <button type="button" id="libStopBtn" class="danger">Stop</button>
@@ -509,11 +529,11 @@
     </div>
     <div class="chat-ctx-track"><div id="chatCtxFill" class="chat-ctx-fill"></div></div>
   </div>
-  <div id="chatSteerBar" class="chat-steer" hidden aria-label="Queued steering messages"></div>
-  <div class="chat-input-wrap" id="chatInputWrap">
+  <div id="chatSteerBar" class="chat-steer" aria-label="Queued steering messages"></div>
+  <div class="chat-input-wrap">
     <div id="chatSuggest" class="chat-suggest" hidden role="listbox" aria-label="Command and skill suggestions"></div>
     <div class="chat-input" id="chatInputBar">
-      <textarea id="chatText" rows="2" placeholder="Message agent, /command, or @skill"
+      <textarea id="chatText" rows="1" placeholder="Message agent, /command, or @skill"
                 aria-label="Message the agent"></textarea>
       <button id="chatQueueBtn" type="button" hidden title="Queue steering message for next step">Queue</button>
       <button id="chatSend" type="button" aria-label="Send" title="Send"></button>
@@ -541,6 +561,8 @@
 <script src="/markers.js"></script>
 <script src="/cad-renderer.js"></script>
 <script src="/fused-view.js"></script>
+<script src="/live-streams.js"></script>
+<script src="/live-library.js"></script>
 <script>
 "use strict";
 const $ = (selector) => document.querySelector(selector);
@@ -636,7 +658,6 @@ const state = {
   syncMode: "simultaneous", // "simultaneous" | "rendezvous"
   interArmReport: null,     // latest parry3d / capsule clearance report
   layout: "all",            // "all" (Dual+3D) | "cams" (Dual only) | "fused" (3D full pane)
-  dualView: true,           // kept in sync with layout
   fusedMode: "3d",          // "3d" | "topdown"
   showHeightfield: true,    // live dual-camera 3D Visual Hull object heightfield
   armPoseQ: null,           // latest [q1..q6] from /pose for live 3D arm rendering
@@ -735,18 +756,14 @@ function gripperPlanOptions() {
   if (state.snugGrip) base.close_width_mm = 20;
   return base;
 }
-let pc = null;
-let sessionUrl = null;
-let pc2 = null;
-let sessionUrl2 = null;
+let liveStreams = null;
+let liveLibrary = null;
 
 /* ------------------------------------------------------------------ utils */
 
 function status(message, kind) {
   tapStatus.textContent = message;
-  tapStatus.style.color = kind === "bad" ? "#ff6b6b"
-    : kind === "good" ? "#45c98a"
-      : kind === "warn" ? "#f0b429" : "#9aa4b2";
+  tapStatus.dataset.kind = kind || "";
 }
 
 function api(path, options) {
@@ -763,16 +780,7 @@ function api(path, options) {
 // handed -- so read it once, remember it, and take it back out of the address
 // bar. Every other request in this page goes through `api()` afterwards.
 function initToken() {
-  const query = new URLSearchParams(location.search);
-  const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
-  const token = query.get("token") || hash.get("token") || localStorage.getItem("rebot.token") || "";
-  if (token) {
-    state.token = token;
-    localStorage.setItem("rebot.token", token);
-  }
-  if (query.has("token") || hash.has("token")) {
-    history.replaceState({}, "", location.pathname);
-  }
+  state.token = RebotApi.readTokenFromLocation();
 }
 
 function setState(text, kind) {
@@ -903,7 +911,7 @@ function setCamMode(camKey, mode, announce) {
 }
 
 function renderConnectButton() {
-  const live = Boolean(pc || pc2);
+  const live = Boolean(liveStreams && liveStreams.hasActivePeer());
   connectButton.textContent = live ? "Disconnect" : "Connect";
   connectButton.classList.toggle("primary", !live);
 }
@@ -911,7 +919,7 @@ function renderConnectButton() {
 function renderHost() {
   renderConnectButton();
   // While a media session exists, its own state owns the header and the button.
-  if (pc || pc2) {
+  if (liveStreams && liveStreams.hasActivePeer()) {
     connectButton.disabled = false;
     return;
   }
@@ -990,6 +998,7 @@ TapPlanner.rig(() => state.token);
 let lastRenderedMarkers = [];
 let lastMarkersDisabled = false;
 let lastMarkersCalibrating = false;
+const cam2Pins = MarkerSequence.createPinPool(markersContainer2);
 
 function renderMarkersOnCam2(entries, disabled, calibrating) {
   if (Array.isArray(entries)) {
@@ -1001,16 +1010,16 @@ function renderMarkersOnCam2(entries, disabled, calibrating) {
   markersContainer2.hidden = lastMarkersCalibrating;
   markersContainer2.classList.toggle("disabled", lastMarkersDisabled);
   if (!video2.videoWidth || !video2.videoHeight || !lastRenderedMarkers.length) {
-    markersContainer2.replaceChildren();
+    cam2Pins.clear();
     return;
   }
   const frame2 = RebotVideo.placement(video2);
   const hostRect2 = stage2.getBoundingClientRect();
   if (!frame2) {
-    markersContainer2.replaceChildren();
+    cam2Pins.clear();
     return;
   }
-  const frag = document.createDocumentFragment();
+  const specs = [];
   const prefixed = Boolean(
     state.multiArm || lastRenderedMarkers.some((m) => m && m.arm && m.arm !== "b601")
   );
@@ -1027,30 +1036,32 @@ function renderMarkersOnCam2(entries, disabled, calibrating) {
     if (!pixel || !Number.isFinite(pixel[0]) || !Number.isFinite(pixel[1])) return;
     const pt = RebotVideo.screenPointWithRects(frame2, hostRect2, pixel[0], pixel[1]);
     if (!pt) return;
-    const pin = document.createElement("div");
     const act = (marker.target && marker.target.action)
       || (armOrd % 2 === 1 ? "grasp" : "release");
     const pinTone = (act === "grasp" || act === "press") ? "half"
       : (act === "release" ? "open" : "via");
-    pin.className = "seq-pin " + pinTone + armClass
-      + (arm === "b601" && marker.radius > 0.75 ? " far" : "")
-      + (marker.adjusted ? " adjusted" : "");
-    pin.style.transform = "translate3d(" + pt.x + "px," + pt.y + "px,0)";
-    pin.textContent = lbl;
-    frag.appendChild(pin);
+    specs.push({
+      cls: "seq-pin " + pinTone + armClass
+        + (arm === "b601" && marker.radius > 0.75 ? " far" : "")
+        + (marker.adjusted ? " adjusted" : ""),
+      x: pt.x,
+      y: pt.y,
+      label: lbl,
+    });
     (marker.vias || []).forEach((via, viaIndex) => {
       const viaPx = reachOverlay2.projectPoint(via.tip);
       if (!viaPx || !Number.isFinite(viaPx[0]) || !Number.isFinite(viaPx[1])) return;
       const viaPt = RebotVideo.screenPointWithRects(frame2, hostRect2, viaPx[0], viaPx[1]);
       if (!viaPt) return;
-      const viaPin = document.createElement("div");
-      viaPin.className = "seq-pin via" + armClass;
-      viaPin.style.transform = "translate3d(" + viaPt.x + "px," + viaPt.y + "px,0)";
-      viaPin.textContent = lbl + String.fromCharCode(97 + viaIndex);
-      frag.appendChild(viaPin);
+      specs.push({
+        cls: "seq-pin via" + armClass,
+        x: viaPt.x,
+        y: viaPt.y,
+        label: lbl + String.fromCharCode(97 + viaIndex),
+      });
     });
   });
-  markersContainer2.replaceChildren(frag);
+  cam2Pins.render(specs);
 }
 
 // A tap adds a marker (or via), a drag sets the arm's height above
@@ -2161,11 +2172,8 @@ let RUNTIME_PROTOCOL_LINES = null;
         const idx = AGENT_TOOLS.findIndex((t) => t && t.function && t.function.name === name);
         if (idx >= 0) AGENT_TOOLS[idx] = spec;
         else AGENT_TOOLS.push(spec);
-        const props = spec.function.parameters && spec.function.parameters.properties;
-        if (props && typeof props === "object") {
-          TOOL_ALLOWED_ARGS[name] = Object.keys(props);
-        }
       }
+      rebuildToolAllowedArgs();
       _agentToolsChars = -1;
     }
   } catch (_err) {}
@@ -2261,8 +2269,6 @@ function saveHarnessPrefs() {
 function renderHarnessControls() {
   if (execModeSelect) {
     execModeSelect.value = CHAT.execMode;
-    execModeSelect.classList.toggle("mode-confirm", CHAT.execMode === "confirm");
-    execModeSelect.classList.toggle("mode-dry", CHAT.execMode === "dry");
   }
   if (thinkToggleBtn) {
     thinkToggleBtn.textContent = CHAT.thinkingEnabled ? "Think: on" : "Think: off";
@@ -2480,10 +2486,12 @@ function attachToolDetail(line, detail) {
     msEl.textContent = Math.round(Number(detail.ms)) + " ms";
     line.appendChild(msEl);
   }
-  const box = document.createElement("div");
-  box.className = "tool-detail";
-  box.hidden = true;
-  box.addEventListener("click", (ev) => ev.stopPropagation());
+  const det = document.createElement("details");
+  det.className = "tool-detail";
+  const sum = document.createElement("summary");
+  sum.textContent = "Inspect" + (detail.planId ? (" · id " + detail.planId) : "");
+  const body = document.createElement("div");
+  body.className = "tool-detail-body";
   const aLbl = document.createElement("div");
   aLbl.className = "tool-detail-lbl";
   aLbl.textContent = "Arguments" + (detail.planId ? (" · id " + detail.planId) : "");
@@ -2494,17 +2502,10 @@ function attachToolDetail(line, detail) {
   rLbl.textContent = "Result";
   const rPre = document.createElement("pre");
   rPre.textContent = detail.resultText || "{}";
-  box.append(aLbl, aPre, rLbl, rPre);
-  line.appendChild(box);
+  body.append(aLbl, aPre, rLbl, rPre);
+  det.append(sum, body);
+  line.appendChild(det);
   line.classList.toggle("bad", Boolean(detail.bad));
-  line.title = "Click to inspect tool arguments & JSON result";
-  if (!line._toolToggleBound) {
-    line._toolToggleBound = true;
-    line.addEventListener("click", () => {
-      const d = line.querySelector(".tool-detail");
-      if (d) d.hidden = !d.hidden;
-    });
-  }
 }
 
 function attachRetryAction(line) {
@@ -2710,12 +2711,11 @@ async function retryLastTurn() {
 
 function renderSteerQueue() {
   if (!chatSteerBar) return;
-  chatSteerBar.innerHTML = "";
   if (!CHAT.steerQueue.length) {
-    chatSteerBar.hidden = true;
+    chatSteerBar.replaceChildren();
     return;
   }
-  chatSteerBar.hidden = false;
+  const frag = document.createDocumentFragment();
   CHAT.steerQueue.forEach((text, idx) => {
     const chip = document.createElement("span");
     chip.className = "steer-chip";
@@ -2731,8 +2731,9 @@ function renderSteerQueue() {
       renderSteerQueue();
     });
     chip.append(lbl, x);
-    chatSteerBar.appendChild(chip);
+    frag.appendChild(chip);
   });
+  chatSteerBar.replaceChildren(frag);
 }
 
 function queueSteeringMessage(raw) {
@@ -2962,10 +2963,6 @@ let _agentToolsChars = -1;
 function agentToolsChars() {
   if (_agentToolsChars < 0) _agentToolsChars = JSON.stringify(AGENT_TOOLS).length;
   return _agentToolsChars;
-}
-
-function countFrames(messages) {
-  return window.RebotChatContext.countFrames(messages);
 }
 
 function estimateTokens(messages) {
@@ -3432,240 +3429,12 @@ function systemPrompt() {
   return lines.join("\n");
 }
 
-// Draw a light labeled pixel coordinate grid and any queued marker pins onto
-// the offscreen frame sent to the model, so it can read (u, v) accurately and
-// visually verify where its markers landed without altering the live preview.
-function drawFrameAnnotations(context, width, height, overlay, camTag) {
-  const step = Math.max(width, height) >= 1400 ? 200 : 160;
-  const fontPx = Math.max(14, Math.round(Math.min(width, height) / 55));
-  const projector = overlay || reachOverlay;
-  const isCam2 = camTag === "Cam 2";
-  context.save();
-
-  // Translucent pixel grid lines.
-  context.lineWidth = 1;
-  context.strokeStyle = "rgba(255, 255, 255, 0.24)";
-  context.beginPath();
-  for (let u = step; u < width; u += step) {
-    context.moveTo(u + 0.5, 0);
-    context.lineTo(u + 0.5, height);
-  }
-  for (let v = step; v < height; v += step) {
-    context.moveTo(0, v + 0.5);
-    context.lineTo(width, v + 0.5);
-  }
-  context.stroke();
-
-  // Coordinate tick labels along the top (u) and left (v) borders.
-  context.font = "600 " + fontPx + "px ui-monospace, SFMono-Regular, Consolas, monospace";
-  context.textBaseline = "middle";
-  function labelPill(text, x, y, align) {
-    const padX = Math.round(fontPx * 0.35);
-    const boxH = Math.round(fontPx * 1.35);
-    const textW = context.measureText(text).width;
-    const boxW = textW + padX * 2;
-    const left = align === "center" ? Math.max(2, Math.min(width - boxW - 2, x - boxW / 2))
-      : Math.max(2, x);
-    const top = Math.max(2, Math.min(height - boxH - 2, y - boxH / 2));
-    context.fillStyle = "rgba(11, 13, 16, 0.72)";
-    context.fillRect(left, top, boxW, boxH);
-    context.fillStyle = "#e8eaed";
-    context.textAlign = "left";
-    context.fillText(text, left + padX, top + boxH / 2 + 0.5);
-  }
-  labelPill((camTag ? camTag + " · " : "") + "u\u2192 v\u2193", 4, Math.round(fontPx * 0.8), "left");
-  for (let u = step; u < width - fontPx; u += step) {
-    labelPill(String(u), u, Math.round(fontPx * 0.8), "center");
-  }
-  for (let v = step; v < height - fontPx; v += step) {
-    labelPill(String(v), 4, v, "left");
-  }
-
-  // Queued marker pins + exact pixel crosshairs so capture_view() lets the
-  // model verify placement (with B#/S# arm prefixes when multi-arm is active).
-  const targets = markersOverlay && Array.isArray(markersOverlay.targets)
-    ? markersOverlay.targets : [];
-  const prefixed = Boolean(
-    state.multiArm || targets.some((t) => t && t.arm && t.arm !== "b601")
-  );
-  const armOrds = {};
-  const radius = Math.max(12, Math.round(fontPx * 0.95));
-  targets.forEach((target) => {
-    const arm = normalizeArmId(target && target.arm, "b601");
-    armOrds[arm] = (armOrds[arm] || 0) + 1;
-    const armOrd = armOrds[arm];
-    const lbl = prefixed ? (armPrefixFor(arm) + armOrd) : ("#" + armOrd);
-    const viaPrefix = prefixed ? (armPrefixFor(arm) + armOrd) : String(armOrd);
-    const projected = (projector && target && Array.isArray(target.tip))
-      ? projector.projectPoint(target.tip) : null;
-    const px = (projected && Number.isFinite(projected[0]) && Number.isFinite(projected[1]))
-      ? projected : (!isCam2 && target && Array.isArray(target.pixel) ? target.pixel : null);
-    if (!px || !Number.isFinite(px[0]) || !Number.isFinite(px[1])) return;
-    const color = arm !== "b601"
-      ? (armOrd % 2 === 1 ? "#c084fc" : "#38bdf8")
-      : (armOrd % 2 === 1 ? "#f0b429" : "#45c98a");
-    const cx = px[0], cy = px[1];
-    // Crosshair + center dot on the exact target pixel.
-    context.strokeStyle = "rgba(0, 0, 0, 0.85)";
-    context.lineWidth = 4;
-    context.beginPath();
-    context.moveTo(cx - radius - 5, cy); context.lineTo(cx + radius + 5, cy);
-    context.moveTo(cx, cy - radius - 5); context.lineTo(cx, cy + radius + 5);
-    context.stroke();
-    context.strokeStyle = color;
-    context.lineWidth = 2;
-    context.beginPath();
-    if (arm !== "b601") {
-      context.rect(cx - radius, cy - radius, radius * 2, radius * 2);
-    } else {
-      context.arc(cx, cy, radius, 0, Math.PI * 2);
-    }
-    context.moveTo(cx - radius - 4, cy); context.lineTo(cx + radius + 4, cy);
-    context.moveTo(cx, cy - radius - 4); context.lineTo(cx, cy + radius + 4);
-    context.stroke();
-    context.fillStyle = color;
-    context.beginPath();
-    context.arc(cx, cy, 3, 0, Math.PI * 2);
-    context.fill();
-    labelPill(lbl, cx + radius + 4, cy - radius, "left");
-
-    // Any pass-through via points attached to this marker.
-    const vias = target && Array.isArray(target.via) ? target.via : [];
-    vias.forEach((viaTip, viaIndex) => {
-      const viaPx = projector ? projector.projectPoint(viaTip) : null;
-      if (!viaPx || !Number.isFinite(viaPx[0]) || !Number.isFinite(viaPx[1])) return;
-      context.save();
-      context.setLineDash([5, 4]);
-      context.strokeStyle = arm !== "b601" ? "#a78bfa" : "#4ea1ff";
-      context.lineWidth = 2;
-      context.beginPath();
-      context.arc(viaPx[0], viaPx[1], Math.round(radius * 0.75), 0, Math.PI * 2);
-      context.stroke();
-      context.restore();
-      labelPill(viaPrefix + String.fromCharCode(97 + viaIndex),
-        viaPx[0] + radius, viaPx[1] - radius * 0.7, "left");
-    });
-  });
-
-  context.restore();
-}
-
-function grabRawFrame(camKey) {
-  const ctx = cameraContext(camKey || "cam1");
-  const vid = ctx.video;
-  const width = vid.videoWidth;
-  const height = vid.videoHeight;
-  if (!width || !height) return null;
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const context = canvas.getContext("2d");
-  context.drawImage(vid, 0, 0, width, height);
-  return { url: canvas.toDataURL("image/jpeg", 0.90), width: width, height: height, camera: ctx.key };
-}
-
-const _smallFrameScratch = {};
-function _drawSmallRawCanvas(camKey, maxDim) {
-  const ctx = cameraContext(camKey || "cam1");
-  const vid = ctx.video;
-  const vw = vid.videoWidth;
-  const vh = vid.videoHeight;
-  if (!vw || !vh) return null;
-  const lim = Number(maxDim) || 640;
-  const s = Math.min(1, lim / Math.max(vw, vh));
-  const w = Math.max(16, Math.round(vw * s));
-  const h = Math.max(16, Math.round(vh * s));
-  let entry = _smallFrameScratch[ctx.key];
-  if (!entry) {
-    const c = document.createElement("canvas");
-    entry = { canvas: c, ctx: c.getContext("2d") };
-    _smallFrameScratch[ctx.key] = entry;
-  }
-  if (entry.canvas.width !== w || entry.canvas.height !== h) {
-    entry.canvas.width = w;
-    entry.canvas.height = h;
-  }
-  entry.ctx.drawImage(vid, 0, 0, w, h);
-  return { canvas: entry.canvas, width: w, height: h, camera: ctx.key };
-}
-
-function grabSmallRawFrame(camKey, maxDim) {
-  const drawn = _drawSmallRawCanvas(camKey, maxDim);
-  if (!drawn) return null;
-  return { url: drawn.canvas.toDataURL("image/jpeg", 0.78), width: drawn.width, height: drawn.height, camera: drawn.camera };
-}
-
-async function canvasToJpegDataUrlAsync(canvas, quality) {
-  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
-  if (!blob) return null;
-  return new Promise((resolve, reject) => {
-    const fr = new FileReader();
-    fr.onload = () => resolve(String(fr.result || ""));
-    fr.onerror = () => reject(fr.error || new Error("blob read failed"));
-    fr.readAsDataURL(blob);
-  });
-}
-
-async function grabSmallRawFrameAsync(camKey, maxDim) {
-  const drawn = _drawSmallRawCanvas(camKey, maxDim);
-  if (!drawn) return null;
-  const url = await canvasToJpegDataUrlAsync(drawn.canvas, 0.78);
-  if (!url) return null;
-  return { url: url, width: drawn.width, height: drawn.height, camera: drawn.camera };
-}
-
-const _frameScratch = {};
-function _drawAnnotatedFrameCanvas(camKey) {
-  const ctx = cameraContext(camKey || "cam1");
-  const vid = ctx.video;
-  const width = vid.videoWidth;
-  const height = vid.videoHeight;
-  if (!width || !height) return null;
-  let entry = _frameScratch[ctx.key];
-  if (!entry) {
-    const c = document.createElement("canvas");
-    entry = { canvas: c, ctx: c.getContext("2d") };
-    _frameScratch[ctx.key] = entry;
-  }
-  if (entry.canvas.width !== width || entry.canvas.height !== height) {
-    entry.canvas.width = width;
-    entry.canvas.height = height;
-  }
-  entry.ctx.drawImage(vid, 0, 0, width, height);
-  drawFrameAnnotations(entry.ctx, width, height, ctx.overlay, ctx.key === "cam2" ? "Cam 2" : "Cam 1");
-  return { canvas: entry.canvas, width: width, height: height, camera: ctx.key };
-}
-
-function grabFrame(camKey) {
-  const drawn = _drawAnnotatedFrameCanvas(camKey);
-  if (!drawn) return null;
-  return { url: drawn.canvas.toDataURL("image/jpeg", 0.82), width: drawn.width, height: drawn.height, camera: drawn.camera };
-}
-
-async function grabFrameAsync(camKey) {
-  const drawn = _drawAnnotatedFrameCanvas(camKey);
-  if (!drawn) return null;
-  const url = await canvasToJpegDataUrlAsync(drawn.canvas, 0.82);
-  if (!url) return null;
-  return { url: url, width: drawn.width, height: drawn.height, camera: drawn.camera };
-}
-
-function grabFrames() {
-  const out = [];
-  const f1 = grabFrame("cam1");
-  if (f1) out.push(f1);
-  const f2 = grabFrame("cam2");
-  if (f2) out.push(f2);
-  return out;
-}
-
-async function grabFramesAsync() {
-  const [f1, f2] = await Promise.all([grabFrameAsync("cam1"), grabFrameAsync("cam2")]);
-  const out = [];
-  if (f1) out.push(f1);
-  if (f2) out.push(f2);
-  return out;
-}
+function grabRawFrame(camKey) { return liveStreams.grabRawFrame(camKey); }
+function grabSmallRawFrame(camKey, maxDim) { return liveStreams.grabSmallRawFrame(camKey, maxDim); }
+function grabSmallRawFrameAsync(camKey, maxDim) { return liveStreams.grabSmallRawFrameAsync(camKey, maxDim); }
+function grabFrame(camKey) { return liveStreams.grabFrame(camKey); }
+function grabFrames() { return liveStreams.grabFrames(); }
+function grabFramesAsync() { return liveStreams.grabFramesAsync(); }
 
 // Keep the newest frames and replace older ones with a note, so a long
 // conversation does not turn into megabytes of base64 on every turn.
@@ -3704,33 +3473,23 @@ function normalizeToolName(raw) {
   return name;
 }
 
-const TOOL_ALLOWED_ARGS = {
-  rig: [],
-  measure_object: ["u", "v", "height_m", "search_radius_px", "camera"],
-  pixel_to_arm: ["u", "v", "height_m", "camera"],
-  arm_to_pixel: ["x", "y", "z", "camera"],
-  triangulate_pixel: ["u1", "v1", "u2", "v2"],
-  add_marker: [
-    "u", "v", "height_m", "action", "yaw_deg", "close_width_mm",
-    "twist_deg", "twist_step_deg", "twist_lift_mm", "twist_open_width_mm",
-    "twist_rewind_lift_mm", "twist_probe_lift_mm", "twist_release",
-    "camera", "u2", "v2", "arm",
-  ],
-  add_via: ["u", "v", "height_m", "camera", "arm"],
-  clear_markers: ["arm"],
-  move_arm: ["execute", "arm", "gripper_force_profile", "gripper_max_torque"],
-  move_group: ["execute", "sync", "arms", "min_clearance_m", "start_lead_ms", "gripper_force_profile", "gripper_max_torque"],
-  lookup_object_prior: ["object_key", "cap_diameter_mm", "tolerance_mm"],
-  save_object_prior: [
-    "object_key", "label", "cap_diameter_mm", "stiffness_nm_per_rad",
-    "recommended_force_profile", "recommended_max_torque_nm",
-    "uncap_turns", "uncap_step_deg", "breakaway_tq6_nm", "pitch_mm_per_rev",
-    "closure_type", "payload_class",
-  ],
-  capture_view: [],
-  list_library: [],
-  run_library_item: ["kind", "id_or_name", "execute", "stop_on_contradicted"],
+const TOOL_EXTRA_ALLOWED_ARGS = {
+  run_library_item: ["stop_on_contradicted"],
 };
+const TOOL_ALLOWED_ARGS = {};
+function rebuildToolAllowedArgs() {
+  for (const spec of AGENT_TOOLS) {
+    const fn = spec && spec.function;
+    if (!fn || !fn.name) continue;
+    const props = fn.parameters && fn.parameters.properties;
+    const keys = props && typeof props === "object" ? Object.keys(props) : [];
+    const extras = TOOL_EXTRA_ALLOWED_ARGS[fn.name];
+    TOOL_ALLOWED_ARGS[fn.name] = extras
+      ? Array.from(new Set(keys.concat(extras)))
+      : keys;
+  }
+}
+rebuildToolAllowedArgs();
 
 function checkAllowedArgs(name, args) {
   const allowed = TOOL_ALLOWED_ARGS[name];
@@ -4118,20 +3877,10 @@ async function toolTriangulatePixel(args) {
 // servers reject the next turn over that gap. Give every unanswered call a
 // cancelled result so the history stays valid.
 function cancelUnansweredTools() {
-  const answered = new Set();
-  for (const message of CHAT.history) {
-    if (message.role === "tool") answered.add(message.tool_call_id);
-  }
-  for (const message of CHAT.history) {
-    if (message.role !== "assistant" || !Array.isArray(message.tool_calls)) continue;
-    for (const call of message.tool_calls) {
-      if (!answered.has(call.id)) {
-        CHAT.history.push({ role: "tool", tool_call_id: call.id,
-          content: JSON.stringify({ ok: false, error: "cancelled by user" }) });
-        answered.add(call.id);
-      }
-    }
-  }
+  CHAT.history = window.RebotChatContext.repairDanglingToolCalls(
+    CHAT.history,
+    "cancelled by user"
+  );
 }
 
 async function toolMeasureObject(args) {
@@ -4581,11 +4330,7 @@ function evaluatePolicyFailClosed(name, args) {
 }
 
 function ensureAgentTabVisible() {
-  const tabAgent = $("#tabAgent");
-  const libPanel = $("#libraryPanel");
-  if (tabAgent && libPanel && !libPanel.hidden) {
-    tabAgent.click();
-  }
+  if (liveLibrary) liveLibrary.selectTab("agent");
 }
 
 async function runToolWithPolicy(name, args) {
@@ -5614,7 +5359,8 @@ if (chatCompactBtn) {
   chatCompactBtn.addEventListener("click", manualCompactChat);
 }
 if (frameLightbox) {
-  frameLightbox.addEventListener("click", () => {
+  frameLightbox.addEventListener("click", (ev) => {
+    if (ev.target !== frameLightbox) return;
     if (typeof frameLightbox.close === "function") frameLightbox.close();
     else frameLightbox.open = false;
   });
@@ -5686,328 +5432,44 @@ chatText.addEventListener("keydown", (event) => {
 
 /* ----------------------------------------------------------------- live */
 
-function waitForIce(connection, milliseconds) {
-  if (connection.iceGatheringState === "complete") return Promise.resolve();
-  return new Promise((resolve) => {
-    const timer = setTimeout(done, milliseconds || 2500);
-    function done() {
-      clearTimeout(timer);
-      connection.removeEventListener("icegatheringstatechange", check);
-      resolve();
-    }
-    function check() {
-      if (connection.iceGatheringState === "complete") done();
-    }
-    connection.addEventListener("icegatheringstatechange", check);
-  });
-}
+liveStreams = window.RebotLiveStreams.create({
+  video1: video,
+  hint1: hint,
+  hint1StartHtml: HINT_START_HTML,
+  connect1Btn: connect1Button,
+  fitCam1Btn: fitCam1Button,
+  reachOverlay1: reachOverlay,
+  video2: video2,
+  hint2: hint2,
+  hint2StartHtml: HINT2_START_HTML,
+  connect2Btn: connect2Button,
+  fitCam2Btn: fitCam2Button,
+  reachOverlay2: reachOverlay2,
+  connectBtn: connectButton,
+  getToken: () => state.token,
+  api: api,
+  setState: setState,
+  status: status,
+  pushChat: pushChat,
+  setCamMode: setCamMode,
+  getCamMode: (camKey) => (camKey === "cam2" ? state.cam2Mode : state.cam1Mode),
+  streamTurnFor: streamTurnFor,
+  getMarkersOverlay: () => markersOverlay,
+  isMultiArm: () => state.multiArm,
+  normalizeArmId: normalizeArmId,
+  armPrefixFor: armPrefixFor,
+  onRenderHost: renderHost,
+  onRenderCamBadges: renderCamBadges,
+  onRenderConnectButton: renderConnectButton,
+  onRenderMarkersCam2: renderMarkersOnCam2,
+  onApplyFusedMode: applyFusedMode,
+});
 
-// The stream geometry this connection was made with. A proportional resize is
-// safe -- K is scaled with the frame, and `tipTarget` uses the current video
-// size -- but a different aspect (a quarter turn or a crop) is not: that leaves
-// the viewport alone and refuses the solves rather than quietly using the wrong
-// intrinsics. Reconnect to refit.
-let streamPin = null;
-
-function pinStream() {
-  const width = Number(video.videoWidth) || 0;
-  const height = Number(video.videoHeight) || 0;
-  streamPin = width && height ? { width: width, height: height } : null;
-  if (streamPin) {
-    RebotTrace.trace("stream_geometry", { width: width, height: height, event: "pin" });
-  }
-}
-
-let lastTracedMismatch = "";
-function streamMismatch() {
-  if (!streamPin) return "";
-  const width = Number(video.videoWidth) || 0;
-  const height = Number(video.videoHeight) || 0;
-  if (!width || !height) return "the preview has no frame";
-  if (width === streamPin.width && height === streamPin.height) return "";
-  // A proportional resize is safe: the browser scales K by the same factor the
-  // stream did, and `tipTarget` feeds it the current video size. Re-pin so a
-  // later resize is judged against the size actually in use. A quarter turn or
-  // a crop changes the geometry, and still has to be reconnected.
-  const shape = window.ReachGeometry
-    ? window.ReachGeometry.shapeTurn([streamPin.width, streamPin.height], [width, height])
-    : -1;
-  if (shape === 0) {
-    streamPin = { width: width, height: height };
-    RebotTrace.trace("stream_geometry", { width: width, height: height, event: "repin" });
-    return "";
-  }
-  const problem = "the stream changed from " + streamPin.width + "x" + streamPin.height
-    + " to " + width + "x" + height + " since it connected, and that is not a "
-    + "proportional resize; disconnect and connect again, and refit the intrinsics "
-    + "if the field of view changed";
-  // checkStream runs on every resize and tool call; trace a mismatch once per
-  // distinct problem, not once per poll.
-  if (problem !== lastTracedMismatch) {
-    lastTracedMismatch = problem;
-    RebotTrace.trace("stream_geometry", { width: width, height: height,
-                                          event: "mismatch" });
-  }
-  return problem;
-}
-
-let streamWarned = "";
-function checkStream() {
-  const problem = streamMismatch();
-  if (problem && problem !== streamWarned) {
-    streamWarned = problem;
-    status(problem, "warn");
-    pushChat("error", problem);
-  } else if (!problem && streamWarned) {
-    streamWarned = "";
-    status("the stream geometry is usable again", "good");
-  }
-  return problem;
-}
-
-video.addEventListener("resize", checkStream);
-window.addEventListener("orientationchange", checkStream);
-
-function renderStreamHeader() {
-  const has1 = Boolean(video && video.videoWidth && video.videoHeight);
-  const has2 = Boolean(video2 && video2.videoWidth && video2.videoHeight);
-  if (has1 && has2) {
-    setState("Cam 1 + Cam 2", "ok");
-  } else if (has1) {
-    setState("Cam 1 · " + video.videoWidth + "x" + video.videoHeight, "ok");
-  } else if (has2) {
-    setState("Cam 2 · " + video2.videoWidth + "x" + video2.videoHeight, "ok");
-  } else if (pc || pc2) {
-    const st = (pc && pc.connectionState) || (pc2 && pc2.connectionState) || "connecting";
-    setState(st, st === "connected" ? "ok" : "wait");
-  }
-  applyFusedMode();
-}
-
-async function connectCam1(silent) {
-  if (pc) await disconnectCam1();
-  connectButton.disabled = true;
-  if (connect1Button) {
-    connect1Button.disabled = true;
-    connect1Button.textContent = "…";
-  }
-  if (!pc2) setState("connecting", "wait");
-  const connection = new RTCPeerConnection({ iceServers: [] });
-  pc = connection;
-  connection.addTransceiver("video", { direction: "recvonly" });
-  connection.ontrack = (event) => {
-    video.srcObject = event.streams[0];
-    video.play().catch(() => {});
-    hint.hidden = true;
-  };
-  connection.onconnectionstatechange = () => {
-    renderStreamHeader();
-    renderCamBadges();
-    renderConnectButton();
-    if (connection.connectionState === "failed" || connection.connectionState === "disconnected") {
-      hint.hidden = false;
-      hint.textContent = "media did not arrive - check UDP 8189 between the phone and this host";
-    }
-  };
-  video.addEventListener("loadedmetadata", () => {
-    pinStream();          // this connection's geometry, for the rest of its life
-    streamWarned = "";
-    renderStreamHeader();
-    renderCamBadges();
-    reachOverlay.ensureLoaded().catch(() => {});
-  }, { once: true });
-
-  try {
-    await connection.setLocalDescription(await connection.createOffer());
-    await waitForIce(connection, 2500);
-    const response = await RebotApi.request("/whep", {
-      method: "POST",
-      headers: { "Content-Type": "application/sdp" },
-      body: connection.localDescription.sdp,
-    }, () => state.token);
-    if (!response.ok) throw new Error("whep " + response.status + ": " + (await response.text()).slice(0, 120));
-    sessionUrl = response.headers.get("Location");
-    await connection.setRemoteDescription({ type: "answer", sdp: await response.text() });
-    renderConnectButton();
-  } catch (error) {
-    hint.hidden = false;
-    hint.textContent = String(error.message || error);
-    await disconnectCam1();
-    if (!pc2 && !silent) setState("failed", "");
-  } finally {
-    if (connect1Button) {
-      connect1Button.disabled = false;
-      connect1Button.textContent = "↻";
-    }
-    renderHost();
-    renderStreamHeader();
-    renderCamBadges();
-  }
-}
-
-async function connectCam2(silent) {
-  if (pc2) await disconnectCam2();
-  connect2Button.disabled = true;
-  connect2Button.textContent = "…";
-  const connection = new RTCPeerConnection({ iceServers: [] });
-  pc2 = connection;
-  connection.addTransceiver("video", { direction: "recvonly" });
-  connection.ontrack = (event) => {
-    video2.srcObject = event.streams[0];
-    video2.play().catch(() => {});
-    hint2.hidden = true;
-  };
-  connection.onconnectionstatechange = () => {
-    renderStreamHeader();
-    renderCamBadges();
-    renderConnectButton();
-    if (connection.connectionState === "failed" || connection.connectionState === "disconnected") {
-      hint2.hidden = false;
-      hint2.innerHTML = HINT2_START_HTML;
-    }
-  };
-  video2.addEventListener("loadedmetadata", () => {
-    renderStreamHeader();
-    renderCamBadges();
-    renderMarkersOnCam2();
-    reachOverlay2.ensureLoaded().catch(() => {});
-  }, { once: true });
-
-  try {
-    await connection.setLocalDescription(await connection.createOffer());
-    await waitForIce(connection, 2500);
-    const response = await RebotApi.request("/whep2", {
-      method: "POST",
-      headers: { "Content-Type": "application/sdp" },
-      body: connection.localDescription.sdp,
-    }, () => state.token);
-    if (!response.ok) throw new Error("whep2 " + response.status + ": " + (await response.text()).slice(0, 120));
-    sessionUrl2 = response.headers.get("Location");
-    await connection.setRemoteDescription({ type: "answer", sdp: await response.text() });
-    renderConnectButton();
-  } catch (error) {
-    await disconnectCam2();
-    hint2.hidden = false;
-    if (!silent) {
-      status("Cam 2 offline (" + String(error.message || error) + ")", "warn");
-    }
-  } finally {
-    connect2Button.disabled = false;
-    connect2Button.textContent = "↻";
-    renderHost();
-    renderStreamHeader();
-    renderCamBadges();
-  }
-}
-
-async function connect() {
-  // Connect Cam 1 and Cam 2 in parallel; either camera can run standalone if
-  // the other is offline.
-  await Promise.allSettled([connectCam1(true), connectCam2(true)]);
-  if (!pc && !pc2) {
-    setState("no camera publishing", "");
-    status("neither Cam 1 nor Cam 2 is streaming yet — tap Start streaming on a phone", "warn");
-  } else {
-    renderStreamHeader();
-  }
-}
-
-async function disconnectCam1() {
-  const connection = pc;
-  const url = sessionUrl;
-  pc = null;
-  sessionUrl = null;
-  video.srcObject = null;
-  streamPin = null;           // the next connect pins its own geometry
-  streamWarned = "";
-  if (connection) {
-    try { connection.close(); } catch (error) { /* already closed */ }
-  }
-  if (url) {
-    const session = String(url).split("/").filter(Boolean).pop();
-    if (session) {
-      try {
-        await RebotApi.request("/whep/" + encodeURIComponent(session), {
-          method: "DELETE",
-        }, () => state.token);
-      } catch (error) { /* best effort */ }
-    }
-  }
-}
-
-async function disconnectCam2() {
-  const connection = pc2;
-  const url = sessionUrl2;
-  pc2 = null;
-  sessionUrl2 = null;
-  video2.srcObject = null;
-  if (connection) {
-    try { connection.close(); } catch (error) { /* already closed */ }
-  }
-  if (url) {
-    const session = String(url).split("/").filter(Boolean).pop();
-    if (session) {
-      try {
-        await RebotApi.request("/whep2/" + encodeURIComponent(session), {
-          method: "DELETE",
-        }, () => state.token);
-      } catch (error) { /* best effort */ }
-    }
-  }
-  connect2Button.textContent = "↻";
-}
-
-async function disconnect() {
-  connectButton.disabled = true;
-  await Promise.allSettled([disconnectCam1(), disconnectCam2()]);
-  setState("idle", "");
-  renderHost();
-  applyFusedMode();
-  renderCamBadges();
-}
-
-async function fitCamRig(camKey) {
-  const key = camKey === "cam2" ? "cam2" : "cam1";
-  const label = key === "cam2" ? "Cam 2" : "Cam 1";
-  const btn = key === "cam2" ? fitCam2Button : fitCam1Button;
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = "Fitting…";
-  }
-  try {
-    const payload = { camera: key };
-    const raw = grabRawFrame(key);
-    if (raw && raw.url) {
-      payload.frame_b64 = raw.url;
-      const t = streamTurnFor(key);
-      if (Number.isFinite(Number(t))) payload.turn = t;
-    }
-    const resp = await api("/capture/pose", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok || !data.ok || !data.written) {
-      throw new Error(data.error
-        || ((data.marker && data.marker.error) || ("could not solve " + label + " rig from base tag")));
-    }
-    if (window.RebotConfig) RebotConfig.invalidate();
-    window.dispatchEvent(new CustomEvent("rebot:rig", { detail: { camera: key } }));
-    setCamMode(key, "fixed", false);
-    const rms = data.marker && Number.isFinite(Number(data.marker.rms_px))
-      ? (" · rms " + Number(data.marker.rms_px).toFixed(2) + " px") : "";
-    status(label + " fixed rig fitted from base tag" + rms, "good");
-  } catch (err) {
-    status("Fit " + label + " rig failed: " + err.message, "bad");
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = "Fit rig";
-    }
-    renderCamBadges();
-  }
-}
+function checkStream() { return liveStreams.checkStream(); }
+function connectCam(camKey, silent) { return liveStreams.connectCam(camKey, silent); }
+function connect() { return liveStreams.connect(); }
+function disconnect() { return liveStreams.disconnect(); }
+function fitCamRig(camKey) { return liveStreams.fitCamRig(camKey); }
 
 const SIDEBAR_WIDTH_KEY = "rebot.sidebar.width.v1";
 const SIDEBAR_DEFAULT_W = 340;
@@ -6092,30 +5554,33 @@ for (const badge of [cam1Badge, cam2Badge]) {
   badge.addEventListener("pointerup", (e) => e.stopPropagation());
 }
 
-// Position native popovers directly below their trigger buttons on open.
-for (const [btn, menu] of [[armMenuBtn, armMenu], [fusedLayersBtn, fusedLayersMenu]]) {
-  if (!btn || !menu) continue;
-  menu.addEventListener("beforetoggle", (ev) => {
-    if (ev.newState !== "open") return;
-    const r = btn.getBoundingClientRect();
-    menu.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 220)) + "px";
-    menu.style.top = (r.bottom + 6) + "px";
-  });
+// Position native popovers directly below their trigger buttons on open when
+// CSS Anchor Positioning is not available.
+if (!(typeof CSS !== "undefined" && CSS.supports && CSS.supports("anchor-name", "--a"))) {
+  for (const [btn, menu] of [[armMenuBtn, armMenu], [fusedLayersBtn, fusedLayersMenu]]) {
+    if (!btn || !menu) continue;
+    menu.addEventListener("beforetoggle", (ev) => {
+      if (ev.newState !== "open") return;
+      const r = btn.getBoundingClientRect();
+      menu.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 220)) + "px";
+      menu.style.top = (r.bottom + 6) + "px";
+    });
+  }
 }
 
 video2.addEventListener("resize", () => { renderCamBadges(); renderMarkersOnCam2(); });
 
 connectButton.addEventListener("click", () => {
-  if (pc || pc2) disconnect();
+  if (liveStreams && liveStreams.hasActivePeer()) disconnect();
   else connect();
 });
-if (connect1Button) connect1Button.addEventListener("click", () => connectCam1(false));
-connect2Button.addEventListener("click", () => connectCam2(false));
+if (connect1Button) connect1Button.addEventListener("click", () => connectCam("cam1", false));
+connect2Button.addEventListener("click", () => connectCam("cam2", false));
 if (connect1InlineButton) {
-  connect1InlineButton.addEventListener("click", () => connectCam1(false));
+  connect1InlineButton.addEventListener("click", () => connectCam("cam1", false));
 }
 if (connect2InlineButton) {
-  connect2InlineButton.addEventListener("click", () => connectCam2(false));
+  connect2InlineButton.addEventListener("click", () => connectCam("cam2", false));
 }
 if (fitCam1Button) fitCam1Button.addEventListener("click", () => fitCamRig("cam1"));
 fitCam2Button.addEventListener("click", () => fitCamRig("cam2"));
@@ -6362,7 +5827,6 @@ function applyFusedMode() {
   const has2 = Boolean(video2 && video2.videoWidth && video2.videoHeight);
   const cam2Solo = !fusedOnly && !has1 && has2;
   const cam1Solo = !fusedOnly && has1 && !has2;
-  state.dualView = !fusedOnly;
   stagesBox.classList.toggle("dual", !fusedOnly && !cam2Solo && !cam1Solo);
   stagesBox.classList.toggle("cam2-only", cam2Solo);
   stagesBox.classList.toggle("cam1-only", cam1Solo);
@@ -6580,99 +6044,27 @@ const LIB = {
   runningAbort: null,
 };
 
-async function fetchLibrary() {
-  try {
-    const [sResp, tResp] = await Promise.all([api("/library/skills"), api("/library/tasks")]);
-    const sData = sResp.ok ? await sResp.json() : { skills: [] };
-    const tData = tResp.ok ? await tResp.json() : { tasks: [] };
-    LIB.skills = Array.isArray(sData.skills) ? sData.skills : [];
-    LIB.tasks = Array.isArray(tData.tasks) ? tData.tasks : [];
-    renderLibrary();
-  } catch (_err) {
-    // Host offline or older server; keep empty state silently.
-  }
-}
-
-async function saveExecutionAsSkill(execId, name, description) {
-  const payload = { exec_id: execId, name: name, description: description || "" };
-  const frame = (await grabSmallRawFrameAsync("cam1", 480))
-    || (await grabSmallRawFrameAsync("cam2", 480));
-  if (frame && frame.url) payload.thumbnail_b64 = frame.url;
-  const resp = await api("/library/skills", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok || !data.ok) {
-    throw new Error(data.error || ("save failed: " + resp.status));
-  }
-  status("saved skill '" + data.skill.name + "'", "good");
-  await fetchLibrary();
-  return data.skill;
-}
-
-function setLibRunStatus(text, kind, showStop) {
-  const box = $("#libRunStatus");
-  const label = $("#libRunText");
-  const stopBtn = $("#libStopBtn");
-  if (!box || !label) return;
-  if (!text) {
-    box.hidden = true;
-    return;
-  }
-  box.hidden = false;
-  box.className = "lib-status" + (kind ? " " + kind : "");
-  label.textContent = text;
-  if (stopBtn) stopBtn.hidden = !showStop;
-}
-
-function previewTargetsOnStage(targets, options) {
-  markersOverlay.clear();
-  if (options && options.tool_axis) {
-    const wantTopDown = options.tool_axis === "x+";
-    if (Boolean(state.topDown) !== wantTopDown) {
-      setTopDownMode(wantTopDown, true);
-    }
-  }
-  for (const tgt of targets || []) {
-    const tip = tgt.tip || tgt.point;
-    if (!Array.isArray(tip) || tip.length !== 3) continue;
-    const meta = {};
-    if (tgt.action) meta.action = tgt.action;
-    if (tgt.yaw_deg !== undefined) meta.yaw_deg = tgt.yaw_deg;
-    if (tgt.close_width_mm !== undefined) meta.close_width_mm = tgt.close_width_mm;
-    const placed = markersOverlay.addTip(tip, meta, Array.isArray(tgt.pixel) ? tgt.pixel : null);
-    if (placed && placed.ok && Array.isArray(tgt.via)) {
-      for (const vp of tgt.via) {
-        if (Array.isArray(vp) && vp.length === 3) markersOverlay.addViaTip(vp, null);
-      }
-    }
-  }
-  markersOverlay.redraw();
-  status("previewing " + markersOverlay.count + " saved target(s) on live view", "good");
-}
-
-function previewSkill(skill) {
-  const spec = skill && skill.spec ? skill.spec : {};
-  previewTargetsOnStage(spec.targets || [], spec.options || {});
-}
-
-function previewSteps(steps) {
-  const byId = new Map(LIB.skills.map((s) => [s.skill_id, s]));
-  const combined = [];
-  let firstOpts = {};
-  for (const step of steps || []) {
-    const sk = byId.get(step.skill_id);
-    if (!sk || !sk.spec) continue;
-    if (!firstOpts.tool_axis && sk.spec.options) firstOpts = sk.spec.options;
-    const rep = Math.max(1, Number(step.repeat) || 1);
-    for (let r = 0; r < rep; r += 1) {
-      for (const t of sk.spec.targets || []) combined.push(t);
-    }
-  }
-  previewTargetsOnStage(combined, firstOpts);
-}
+liveLibrary = window.RebotLiveLibrary.create({
+  libState: LIB,
+  api: api,
+  status: status,
+  getMarkersOverlay: () => markersOverlay,
+  isTopDown: () => state.topDown,
+  setTopDownMode: setTopDownMode,
+  getLastExecId: () => state.lastExecId,
+  grabThumbAsync: async () => (await grabSmallRawFrameAsync("cam1", 480))
+    || (await grabSmallRawFrameAsync("cam2", 480)),
+  onRunSkill: (sk) => runLibraryWithPolicy("skill", sk),
+  onRunTask: (tk) => runLibraryWithPolicy("task", tk),
+  onEmergencyStop: (reason) => triggerEmergencyStop(reason),
+});
+const fetchLibrary = () => liveLibrary.fetchLibrary();
+const saveExecutionAsSkill = (execId, name, description) =>
+  liveLibrary.saveExecutionAsSkill(execId, name, description);
+const setLibRunStatus = (text, kind, showStop) =>
+  liveLibrary.setLibRunStatus(text, kind, showStop);
+const saveLibraryDraft = () => liveLibrary.saveLibraryDraft();
+const renderLibrary = () => liveLibrary.renderLibrary();
 
 async function replaySkill(skill, execute) {
   let ac = null;
@@ -6835,267 +6227,6 @@ async function toolRunLibraryItem(args) {
   }
 }
 
-const LIB_DRAFT_STORAGE_KEY = "rebot.library.draft.v1";
-
-function saveLibraryDraft() {
-  const tabLib = $("#tabLibrary");
-  const tab = (tabLib && tabLib.classList.contains("on")) ? "library" : "agent";
-  const nameEl = $("#taskNameInput");
-  const modeEl = $("#taskModeSelect");
-  const stopEl = $("#taskStopOnErr");
-  const payload = {
-    version: 1,
-    tab: tab,
-    name: nameEl ? String(nameEl.value || "").slice(0, 120) : "",
-    mode: modeEl && modeEl.value === "chained" ? "chained" : "sequential",
-    stopOnError: stopEl ? Boolean(stopEl.checked) : true,
-    draftSteps: (LIB.draftSteps || []).slice(0, 20).map((s) => ({
-      skill_id: String(s.skill_id || ""),
-      repeat: Math.max(1, Math.min(20, parseInt(s.repeat, 10) || 1)),
-      on_fail: s.on_fail || "stop",
-    })).filter((s) => s.skill_id),
-  };
-  try {
-    localStorage.setItem(LIB_DRAFT_STORAGE_KEY, JSON.stringify(payload));
-  } catch (_err) {}
-}
-
-function restoreLibraryDraft() {
-  let raw = "";
-  try { raw = localStorage.getItem(LIB_DRAFT_STORAGE_KEY) || ""; } catch (_err) { return "agent"; }
-  if (!raw) return "agent";
-  let parsed = null;
-  try { parsed = JSON.parse(raw); } catch (_err) { return "agent"; }
-  if (!parsed || typeof parsed !== "object") return "agent";
-  const nameEl = $("#taskNameInput");
-  const modeEl = $("#taskModeSelect");
-  const stopEl = $("#taskStopOnErr");
-  if (nameEl && typeof parsed.name === "string") nameEl.value = parsed.name;
-  if (modeEl && (parsed.mode === "sequential" || parsed.mode === "chained")) modeEl.value = parsed.mode;
-  if (stopEl && typeof parsed.stopOnError === "boolean") stopEl.checked = parsed.stopOnError;
-  if (Array.isArray(parsed.draftSteps)) {
-    LIB.draftSteps = parsed.draftSteps
-      .filter((s) => s && typeof s.skill_id === "string" && s.skill_id)
-      .slice(0, 20)
-      .map((s) => ({
-        skill_id: s.skill_id,
-        repeat: Math.max(1, Math.min(20, parseInt(s.repeat, 10) || 1)),
-        on_fail: s.on_fail || "stop",
-      }));
-  }
-  return parsed.tab === "library" ? "library" : "agent";
-}
-
-function renderTaskComposer() {
-  const box = $("#taskStepsList");
-  if (!box) return;
-  box.innerHTML = "";
-  if (!LIB.draftSteps.length) {
-    const empty = document.createElement("div");
-    empty.className = "lib-empty";
-    empty.textContent = "Click '+ Task' on saved skills above to compose a multi-step task.";
-    box.appendChild(empty);
-    return;
-  }
-  const byId = new Map(LIB.skills.map((s) => [s.skill_id, s]));
-  LIB.draftSteps.forEach((step, idx) => {
-    const sk = byId.get(step.skill_id);
-    const row = document.createElement("div");
-    row.className = "lib-step";
-    const lbl = document.createElement("span");
-    lbl.textContent = (idx + 1) + ". " + (sk ? sk.name : step.skill_id);
-    const rep = document.createElement("input");
-    rep.type = "number";
-    rep.min = "1";
-    rep.max = "20";
-    rep.value = String(step.repeat || 1);
-    rep.title = "Repeat count";
-    rep.addEventListener("change", () => {
-      step.repeat = Math.max(1, Math.min(20, parseInt(rep.value, 10) || 1));
-      saveLibraryDraft();
-    });
-    const up = document.createElement("button");
-    up.type = "button";
-    up.textContent = "↑";
-    up.disabled = idx === 0;
-    up.addEventListener("click", () => {
-      const tmp = LIB.draftSteps[idx - 1];
-      LIB.draftSteps[idx - 1] = step;
-      LIB.draftSteps[idx] = tmp;
-      renderTaskComposer();
-      saveLibraryDraft();
-    });
-    const dn = document.createElement("button");
-    dn.type = "button";
-    dn.textContent = "↓";
-    dn.disabled = idx === LIB.draftSteps.length - 1;
-    dn.addEventListener("click", () => {
-      const tmp = LIB.draftSteps[idx + 1];
-      LIB.draftSteps[idx + 1] = step;
-      LIB.draftSteps[idx] = tmp;
-      renderTaskComposer();
-      saveLibraryDraft();
-    });
-    const rm = document.createElement("button");
-    rm.type = "button";
-    rm.textContent = "×";
-    rm.addEventListener("click", () => {
-      LIB.draftSteps.splice(idx, 1);
-      renderTaskComposer();
-      saveLibraryDraft();
-    });
-    row.append(lbl, rep, up, dn, rm);
-    box.appendChild(row);
-  });
-}
-
-function renderLibrary() {
-  const badge = $("#libCount");
-  const total = LIB.skills.length + LIB.tasks.length;
-  if (badge) badge.textContent = total ? "(" + total + ")" : "";
-
-  const sBox = $("#libSkillsList");
-  if (sBox) {
-    sBox.innerHTML = "";
-    if (!LIB.skills.length) {
-      const empty = document.createElement("div");
-      empty.className = "lib-empty";
-      empty.textContent = "No saved skills yet. Run a move and click 'Save skill'.";
-      sBox.appendChild(empty);
-    } else {
-      for (const sk of LIB.skills) {
-        const card = document.createElement("div");
-        card.className = "lib-card";
-        const top = document.createElement("div");
-        top.className = "lib-card-top";
-        if (sk.thumbnail_url) {
-          const img = document.createElement("img");
-          img.className = "lib-thumb";
-          img.loading = "lazy";
-          img.decoding = "async";
-          img.src = sk.thumbnail_url;
-          img.alt = sk.name;
-          top.appendChild(img);
-        }
-        const info = document.createElement("div");
-        info.className = "lib-info";
-        const nm = document.createElement("div");
-        nm.className = "lib-name";
-        nm.textContent = sk.name;
-        const meta = document.createElement("div");
-        meta.className = "lib-meta";
-        const pAxis = document.createElement("span");
-        pAxis.className = "lib-pill";
-        pAxis.textContent = (sk.tool_axis === "x+" ? "vert" : "horiz") + " · " + sk.target_count + " pt";
-        meta.appendChild(pAxis);
-        if (sk.run_count > 0) {
-          const pRate = document.createElement("span");
-          pRate.className = "lib-pill " + (sk.success_count === sk.run_count ? "good" : "");
-          pRate.textContent = sk.success_count + "/" + sk.run_count;
-          meta.appendChild(pRate);
-        }
-        if (sk.rig_match === false) {
-          const pWarn = document.createElement("span");
-          pWarn.className = "lib-pill warn";
-          pWarn.textContent = "rig drifted";
-          pWarn.title = "Saved under a different rig calibration; preview before running";
-          meta.appendChild(pWarn);
-        }
-        info.append(nm, meta);
-        top.appendChild(info);
-
-        const acts = document.createElement("div");
-        acts.className = "lib-actions";
-        const bPrev = document.createElement("button");
-        bPrev.type = "button";
-        bPrev.textContent = "Preview";
-        bPrev.addEventListener("click", () => previewSkill(sk));
-        const bRun = document.createElement("button");
-        bRun.type = "button";
-        bRun.className = "primary";
-        bRun.textContent = "Run";
-        bRun.addEventListener("click", () => runLibraryWithPolicy("skill", sk).catch(() => {}));
-        const bAdd = document.createElement("button");
-        bAdd.type = "button";
-        bAdd.textContent = "+ Task";
-        bAdd.addEventListener("click", () => {
-          LIB.draftSteps.push({ skill_id: sk.skill_id, repeat: 1, on_fail: "stop" });
-          renderTaskComposer();
-          saveLibraryDraft();
-        });
-        const bDel = document.createElement("button");
-        bDel.type = "button";
-        bDel.className = "danger";
-        bDel.textContent = "×";
-        bDel.title = "Delete skill";
-        bDel.addEventListener("click", async () => {
-          const r = await api("/library/skills/" + encodeURIComponent(sk.skill_id), { method: "DELETE" });
-          if (r.ok) await fetchLibrary();
-        });
-        acts.append(bPrev, bRun, bAdd, bDel);
-        card.append(top, acts);
-        sBox.appendChild(card);
-      }
-    }
-  }
-
-  renderTaskComposer();
-
-  const tBox = $("#libTasksList");
-  if (tBox) {
-    tBox.innerHTML = "";
-    if (!LIB.tasks.length) {
-      const empty = document.createElement("div");
-      empty.className = "lib-empty";
-      empty.textContent = "No composed tasks yet.";
-      tBox.appendChild(empty);
-    } else {
-      for (const tk of LIB.tasks) {
-        const card = document.createElement("div");
-        card.className = "lib-card";
-        const nm = document.createElement("div");
-        nm.className = "lib-name";
-        nm.textContent = tk.name;
-        const meta = document.createElement("div");
-        meta.className = "lib-meta";
-        const pMode = document.createElement("span");
-        pMode.className = "lib-pill";
-        pMode.textContent = tk.mode + " · " + (tk.steps || []).length + " step(s)";
-        meta.appendChild(pMode);
-        if (tk.run_count > 0) {
-          const pRate = document.createElement("span");
-          pRate.className = "lib-pill " + (tk.success_count === tk.run_count ? "good" : "");
-          pRate.textContent = tk.success_count + "/" + tk.run_count;
-          meta.appendChild(pRate);
-        }
-        const acts = document.createElement("div");
-        acts.className = "lib-actions";
-        const bPrev = document.createElement("button");
-        bPrev.type = "button";
-        bPrev.textContent = "Preview";
-        bPrev.addEventListener("click", () => previewSteps(tk.steps || []));
-        const bRun = document.createElement("button");
-        bRun.type = "button";
-        bRun.className = "primary";
-        bRun.textContent = "Run task";
-        bRun.addEventListener("click", () => runLibraryWithPolicy("task", tk).catch(() => {}));
-        const bDel = document.createElement("button");
-        bDel.type = "button";
-        bDel.className = "danger";
-        bDel.textContent = "×";
-        bDel.title = "Delete task";
-        bDel.addEventListener("click", async () => {
-          const r = await api("/library/tasks/" + encodeURIComponent(tk.task_id), { method: "DELETE" });
-          if (r.ok) await fetchLibrary();
-        });
-        acts.append(bPrev, bRun, bDel);
-        card.append(nm, meta, acts);
-        tBox.appendChild(card);
-      }
-    }
-  }
-}
-
 async function runLibraryWithPolicy(kind, item) {
   const rawMode = CHAT.execMode;
   const mode = (rawMode === "dry" || rawMode === "confirm" || rawMode === "auto") ? rawMode : "confirm";
@@ -7177,86 +6308,6 @@ async function runLibraryWithPolicy(kind, item) {
   return kind === "skill" ? replaySkill(item, true) : runSavedTask(item, true);
 }
 
-function initLibraryUI() {
-  const tabAgent = $("#tabAgent");
-  const tabLib = $("#tabLibrary");
-  const libPanel = $("#libraryPanel");
-  const chatInputBar = $("#chatInputBar");
-  const selectTab = (which, skipSave) => {
-    const isLib = which === "library";
-    if (tabAgent) { tabAgent.classList.toggle("on", !isLib); tabAgent.setAttribute("aria-selected", String(!isLib)); }
-    if (tabLib) { tabLib.classList.toggle("on", isLib); tabLib.setAttribute("aria-selected", String(isLib)); }
-    if (chatHarnessBar) chatHarnessBar.hidden = isLib;
-    if (chatLog) chatLog.hidden = isLib;
-    if (chatCtxBar) chatCtxBar.hidden = isLib;
-    if (chatSteerBar) chatSteerBar.hidden = isLib || !CHAT.steerQueue.length;
-    if (chatInputBar) chatInputBar.hidden = isLib;
-    if (libPanel) libPanel.hidden = !isLib;
-    if (!skipSave) saveLibraryDraft();
-    if (isLib) fetchLibrary();
-  };
-  if (tabAgent) tabAgent.addEventListener("click", () => selectTab("agent"));
-  if (tabLib) tabLib.addEventListener("click", () => selectTab("library"));
-  if ($("#taskNameInput")) $("#taskNameInput").addEventListener("input", saveLibraryDraft);
-  if ($("#taskModeSelect")) $("#taskModeSelect").addEventListener("change", saveLibraryDraft);
-  if ($("#taskStopOnErr")) $("#taskStopOnErr").addEventListener("change", saveLibraryDraft);
-  if ($("#libRefreshBtn")) $("#libRefreshBtn").addEventListener("click", () => fetchLibrary());
-  if ($("#libStopBtn")) {
-    $("#libStopBtn").addEventListener("click", () => {
-      triggerEmergencyStop("lib_stop_btn");
-    });
-  }
-  if ($("#taskPreviewBtn")) $("#taskPreviewBtn").addEventListener("click", () => previewSteps(LIB.draftSteps));
-  if ($("#taskClearBtn")) {
-    $("#taskClearBtn").addEventListener("click", () => {
-      LIB.draftSteps = [];
-      renderTaskComposer();
-      saveLibraryDraft();
-    });
-  }
-  if ($("#taskSaveBtn")) {
-    $("#taskSaveBtn").addEventListener("click", async () => {
-      const name = ($("#taskNameInput") && $("#taskNameInput").value || "").trim();
-      if (!name) { setLibRunStatus("Enter a task name first", "bad", false); return; }
-      if (!LIB.draftSteps.length) { setLibRunStatus("Add at least one skill step first", "bad", false); return; }
-      const mode = ($("#taskModeSelect") && $("#taskModeSelect").value) || "sequential";
-      const stopOnErr = Boolean($("#taskStopOnErr") && $("#taskStopOnErr").checked);
-      const resp = await api("/library/tasks", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: name, mode: mode, stop_on_error: stopOnErr, steps: LIB.draftSteps }),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok || !data.ok) {
-        setLibRunStatus(data.error || ("save task failed: " + resp.status), "bad", false);
-        return;
-      }
-      $("#taskNameInput").value = "";
-      LIB.draftSteps = [];
-      saveLibraryDraft();
-      setLibRunStatus("Saved task '" + data.task.name + "'", "good", false);
-      await fetchLibrary();
-    });
-  }
-  if ($("#saveSkillFooter")) {
-    $("#saveSkillFooter").addEventListener("click", async () => {
-      if (!state.lastExecId) return;
-      const name = window.prompt("Name for this saved skill:", "Skill " + state.lastExecId.slice(-6));
-      if (!name || !name.trim()) return;
-      try {
-        await saveExecutionAsSkill(state.lastExecId, name.trim());
-        selectTab("library");
-      } catch (err) {
-        status("save skill failed: " + err.message, "bad");
-      }
-    });
-  }
-  const initialTab = restoreLibraryDraft();
-  renderTaskComposer();
-  selectTab(initialTab, true);
-  if (initialTab !== "library") fetchLibrary();
-}
-
 initToken();
 restoreChatState();
 RebotTrace.init({ session: CHAT.sessionId, token: () => state.token });
@@ -7265,11 +6316,9 @@ markersOverlay.setEnabled(true);
 renderAction();
 applyFusedMode();
 renderAgent();
-initLibraryUI();
+liveLibrary.init();
 healthLoop();
 if (window.RebotConfig) window.RebotConfig.load(() => state.token).catch(() => {});
-posePollLoop();
-heightmapPollLoop();
 </script>
 </body>
 </html>

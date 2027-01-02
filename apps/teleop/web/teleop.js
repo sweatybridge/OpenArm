@@ -623,7 +623,7 @@
         isOpen() {
           return !closed && channel.readyState === "open";
         },
-        async claimControl({ arm = "b601", hz = 50, watchdogMs = 250, posScale = 1.2 } = {}) {
+        async claimControl({ arm = "b601" } = {}) {
           const r = await fetch("/teleop/start", {
             method: "POST",
             headers: authHeaders(),
@@ -631,9 +631,6 @@
             body: JSON.stringify({
               peer_id: peerId,
               arm,
-              hz,
-              watchdog_ms: watchdogMs,
-              pos_scale: posScale,
             }),
           });
           const doc = await r.json().catch(() => ({}));
@@ -661,46 +658,7 @@
               // ignore UDP send failure; HTTP stop below is reliable
             }
           }
-          const payload = emergency
-            ? { emergency: true }
-            : { peer_id: peerId, ...(sessionId ? { session_id: sessionId } : {}) };
-          try {
-            const resp = await fetch("/teleop/stop", {
-              method: "POST",
-              headers: authHeaders(),
-              body: JSON.stringify(payload),
-              keepalive: true,
-            });
-            let doc = null;
-            try {
-              doc = await resp.json();
-            } catch {
-              doc = null;
-            }
-            const edgeErrors =
-              doc && doc.edge_errors && Object.keys(doc.edge_errors).length > 0
-                ? doc.edge_errors
-                : null;
-            const ok = Boolean(
-              resp.ok &&
-              doc &&
-              doc.ok !== false &&
-              doc.edge_ok !== false &&
-              !edgeErrors
-            );
-            const error =
-              (doc && (doc.error || doc.edge_error)) ||
-              (edgeErrors ? JSON.stringify(edgeErrors) : "") ||
-              (!resp.ok ? `HTTP ${resp.status}` : (!doc ? "invalid JSON response" : ""));
-            return { ok, status: resp.status, error, body: doc };
-          } catch (err) {
-            return {
-              ok: false,
-              status: 0,
-              error: err && err.message ? err.message : String(err || "network error"),
-              body: null,
-            };
-          }
+          return sendTeleopStop({ token, peerId, sessionId, emergency });
         },
         sendPose(q, clutch = false, sessionId = "") {
           if (channel.readyState !== "open") return false;
@@ -731,6 +689,55 @@
         // ignore close error
       }
       throw err;
+    }
+  }
+
+  /**
+   * Reliable HTTP stop / E-Stop request shared by both the WebRTC peer wrapper
+   * and the page-level E-Stop / pagehide fallback.
+   */
+  async function sendTeleopStop({ token = "", peerId = "", sessionId = "", emergency = false } = {}) {
+    const headers = { "Content-Type": "application/json" };
+    if (token) headers["X-Rebot-Token"] = token;
+    const payload = emergency
+      ? { emergency: true }
+      : { ...(peerId ? { peer_id: peerId } : {}), ...(sessionId ? { session_id: sessionId } : {}) };
+    try {
+      const resp = await fetch("/teleop/stop", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        keepalive: true,
+      });
+      let doc = null;
+      try {
+        doc = await resp.json();
+      } catch {
+        doc = null;
+      }
+      const edgeErrors =
+        doc && doc.edge_errors && Object.keys(doc.edge_errors).length > 0
+          ? doc.edge_errors
+          : null;
+      const ok = Boolean(
+        resp.ok &&
+        doc &&
+        doc.ok !== false &&
+        doc.edge_ok !== false &&
+        !edgeErrors
+      );
+      const error =
+        (doc && (doc.error || doc.edge_error)) ||
+        (edgeErrors ? JSON.stringify(edgeErrors) : "") ||
+        (!resp.ok ? `HTTP ${resp.status}` : (!doc ? "invalid JSON response" : ""));
+      return { ok, status: resp.status, error, body: doc };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        error: err && err.message ? err.message : String(err || "network error"),
+        body: null,
+      };
     }
   }
 
@@ -802,7 +809,7 @@
     });
 
     try {
-      claimed = await peer.claimControl({ arm, hz });
+      claimed = await peer.claimControl({ arm });
       sessionId = claimed.sessionId;
     } catch (err) {
       running = false;
@@ -874,67 +881,6 @@
     };
   }
 
-  /**
-   * Convenience one-shot helper: connects a WebRTC peer and immediately claims
-   * leader control (closing the peer when control stops).
-   */
-  async function startWebSerialTeleop({
-    arm = "b601",
-    hz = 50,
-    baudRate = 1000000,
-    token = "",
-    videoCanvas = null,
-    videoSource = "",
-    onVideoFrame = null,
-    getClutch = () => false,
-    onTelemetry = () => {},
-    onControlStatus = () => {},
-    onError = () => {},
-    onStop = () => {},
-  } = {}) {
-    let control = null;
-    const peer = await connectWebRTCTeleop({
-      token,
-      videoCanvas,
-      videoSource,
-      onVideoFrame,
-      onTelemetry,
-      onControlStatus,
-      onClose: () => {
-        if (control) control.stop({ notifyServer: false });
-      },
-    });
-    try {
-      control = await startLeaderControl({
-        peer,
-        arm,
-        hz,
-        baudRate,
-        getClutch,
-        onError,
-        onStop: () => {
-          peer.stop();
-          onStop();
-        },
-      });
-    } catch (err) {
-      peer.stop();
-      throw err;
-    }
-    return {
-      transport: peer.transport,
-      peerId: peer.peerId,
-      sessionId: control.sessionId,
-      arm: control.arm,
-      mode: control.mode,
-      calibration: control.calibration,
-      async stop(opts) {
-        await control.stop(opts);
-        peer.stop();
-      },
-    };
-  }
-
   return {
     STS_MIDPOINT,
     STS_RESOLUTION,
@@ -949,8 +895,8 @@
     parseStatusPackets,
     ticksToRadians,
     WebSerialFeetechBus,
+    sendTeleopStop,
     connectWebRTCTeleop,
     startLeaderControl,
-    startWebSerialTeleop,
   };
 });
