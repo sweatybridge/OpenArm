@@ -16,13 +16,19 @@
     return stamp + "-" + hex;
   }
 
+  const TIME_FMT = new Intl.DateTimeFormat(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+
   function create(opts) {
     const $ = (sel) => document.querySelector(sel);
     const CHAT = opts.chatState;
     const LIB = opts.libState;
     const state = opts.state;
     const api = opts.api;
-    const status = opts.status || function () {};
     const getAgentTools = opts.getAgentTools || (() => []);
     const systemPrompt = opts.systemPrompt || (() => "");
     const grabFramesAsync = opts.grabFramesAsync || (async () => []);
@@ -33,7 +39,6 @@
     const round3 = opts.round3;
     const cancelUnansweredTools = opts.cancelUnansweredTools;
     const runTool = opts.runTool;
-    const runToolWithPolicy = opts.runToolWithPolicy;
     const renderAction = opts.renderAction || function () {};
     const fetchLibrary = opts.fetchLibrary || (async () => {});
     const saveExecutionAsSkill = opts.saveExecutionAsSkill;
@@ -989,7 +994,7 @@
       const stamp = (restoredEntry && restoredEntry.timeIso) ? new Date(restoredEntry.timeIso) : new Date();
       const validDate = Number.isNaN(stamp.getTime()) ? new Date() : stamp;
       when.dateTime = validDate.toISOString();
-      when.textContent = validDate.toLocaleTimeString([], { hour12: false });
+      when.textContent = TIME_FMT.format(validDate);
       const body = document.createElement("span");
       body.className = "text";
       body.textContent = text;
@@ -1453,7 +1458,7 @@
       let lastExecId = null;
       let step = 0;
       let trippedReason = "";
-      const activePromptMsg = CHAT.history.slice().reverse().find((m) =>
+      const activePromptMsg = CHAT.history.findLast((m) =>
         window.RebotChatContext ? window.RebotChatContext.isRealUserTurn(m) : (m && m.role === "user")
       );
       const activePromptText = activePromptMsg
@@ -1887,7 +1892,7 @@
           if (stopLine._uiEntry) stopLine._uiEntry.retryable = true;
           attachRetryAction(stopLine);
         } else if (trippedReason) {
-          const last = CHAT.history.slice().reverse().find((m) => m.role === "assistant");
+          const last = CHAT.history.findLast((m) => m.role === "assistant");
           RebotTrace.trace("task_end", { final_text: (last && last.content) || "",
                                          turns: step + 1, exhausted: true, reason: trippedReason });
           const agentLines = chatLog.querySelectorAll(".msg.agent");

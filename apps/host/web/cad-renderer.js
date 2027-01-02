@@ -1023,8 +1023,6 @@
 
   const exported = {
     create: create,
-    parseBinaryStl: parseBinaryStl,
-    buildVoxelMeshGeometry: buildVoxelMeshGeometry,
     computeLinkTransforms: computeLinkTransforms,
     makeOrbitViewProj: makeOrbitViewProj,
     makeTopDownViewProj: makeTopDownViewProj,

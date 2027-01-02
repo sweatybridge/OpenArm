@@ -68,23 +68,32 @@
     return removed;
   }
 
+  function messageCost(message) {
+    let chars = 0;
+    let images = 0;
+    if (!message) return { chars: 0, images: 0 };
+    if (typeof message.content === "string") {
+      chars += message.content.length;
+    } else if (Array.isArray(message.content)) {
+      for (const part of message.content) {
+        if (!part) continue;
+        if (part.type === "text") chars += String(part.text || "").length;
+        else if (part.type === "image_url") images += 1;
+      }
+    }
+    if (Array.isArray(message.tool_calls)) {
+      chars += JSON.stringify(message.tool_calls).length;
+    }
+    return { chars: chars, images: images };
+  }
+
   function estimateTokens(messages, overheadChars) {
     let chars = Math.max(0, Number(overheadChars) || 0);
     let images = 0;
     for (const message of messages || []) {
-      if (!message) continue;
-      if (typeof message.content === "string") {
-        chars += message.content.length;
-      } else if (Array.isArray(message.content)) {
-        for (const part of message.content) {
-          if (!part) continue;
-          if (part.type === "text") chars += String(part.text || "").length;
-          else if (part.type === "image_url") images += 1;
-        }
-      }
-      if (Array.isArray(message.tool_calls)) {
-        chars += JSON.stringify(message.tool_calls).length;
-      }
+      const cost = messageCost(message);
+      chars += cost.chars;
+      images += cost.images;
     }
     return Math.ceil(chars / 3.5) + images * 1200;
   }
@@ -368,25 +377,6 @@
     let shrunkTools = 0;
     let foldedUnits = 0;
     let highestTier = 0;
-
-    function messageCost(message) {
-      let c = 0;
-      let img = 0;
-      if (!message) return { chars: 0, images: 0 };
-      if (typeof message.content === "string") {
-        c += message.content.length;
-      } else if (Array.isArray(message.content)) {
-        for (const part of message.content) {
-          if (!part) continue;
-          if (part.type === "text") c += String(part.text || "").length;
-          else if (part.type === "image_url") img += 1;
-        }
-      }
-      if (Array.isArray(message.tool_calls)) {
-        c += JSON.stringify(message.tool_calls).length;
-      }
-      return { chars: c, images: img };
-    }
 
     function tallyAll() {
       let c = overheadChars;

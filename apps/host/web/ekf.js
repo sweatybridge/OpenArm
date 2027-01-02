@@ -460,30 +460,10 @@
       };
     }
 
-    function matrix() {
-      if (!p || !R) return null;
-      return [
-        [R[0][0], R[0][1], R[0][2], p[0]],
-        [R[1][0], R[1][1], R[1][2], p[1]],
-        [R[2][0], R[2][1], R[2][2], p[2]],
-        [0, 0, 0, 1],
-      ];
-    }
-
     return {
       predict: predict,
       updateTag: updateTag,
-      reset: reset,
       pose: pose,
-      matrix: matrix,
-      position: function () { return p ? p.slice() : null; },
-      rotation: function () { return R ? R.map((row) => row.slice()) : null; },
-      velocity: function () { return v.slice(); },
-      biases: function () { return { gyro: bg.slice(), accel: ba.slice() }; },
-      covariance: function () { return covariance; },
-      get initialized() { return initialized; },
-      get last() { return last; },
-      get rejectionCount() { return rejectStreak; },
     };
   }
 

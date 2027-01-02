@@ -8,50 +8,6 @@
 (function () {
   "use strict";
 
-  const STYLE = `
-  .rp-open{position:fixed;right:14px;bottom:14px;z-index:44;font:600 12.5px/1 system-ui,-apple-system,
-    "Segoe UI",Roboto,sans-serif;padding:10px 13px;border-radius:10px;border:1px solid var(--line,#2b323c);
-    background:rgba(16,20,26,.9);color:#cfd6e0;cursor:pointer;backdrop-filter:blur(6px);
-    touch-action:manipulation;}
-  .rp-open:hover{color:#fff;border-color:var(--accent,#4ea1ff);}
-  .rp-dialog{border:0;padding:16px;background:transparent;color:var(--ink,#e8eaed);
-    max-width:100vw;max-height:100vh;width:min(592px,calc(100vw - 32px));margin:auto;overflow:auto;}
-  .rp-dialog::backdrop{background:rgba(6,9,13,.72);}
-  .rp-card{box-sizing:border-box;width:100%;white-space:normal;
-    background:#12171d;border:1px solid var(--line,#2b323c);border-radius:14px;padding:16px 18px;
-    color:var(--ink,#e8eaed);font:13px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
-    box-shadow:0 20px 60px rgba(0,0,0,.6);}
-  .rp-card h2{font-size:15px;margin:0 0 2px;}
-  .rp-card .rp-sub{color:var(--dim,#9aa4b2);font-size:12px;}
-  .rp-card .rp-kv{display:grid;grid-template-columns:104px 1fr;gap:3px 10px;font-size:12.5px;margin:10px 0;}
-  .rp-card .rp-kv span:nth-child(odd){color:var(--dim,#9aa4b2);}
-  .rp-card .rp-row{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center;}
-  .rp-card button{box-sizing:border-box;font:inherit;font-size:12.5px;font-weight:600;padding:8px 12px;
-    border-radius:9px;border:1px solid var(--line,#2b323c);background:var(--surface,#1b2027);
-    color:var(--ink,#e8eaed);cursor:pointer;touch-action:manipulation;}
-  .rp-card button.primary{background:var(--accent,#4ea1ff);border-color:var(--accent,#4ea1ff);color:#04121f;}
-  .rp-card button.armed{background:var(--bad,#ff6b6b);border-color:var(--bad,#ff6b6b);color:#210404;}
-  .rp-card button.estop{background:#7a141c;border-color:var(--bad,#ff6b6b);color:#fff;}
-  .rp-card button:disabled{opacity:.45;cursor:default;}
-  .rp-card .rp-bar{height:6px;border-radius:3px;background:var(--surface,#1b2027);overflow:hidden;margin:10px 0 6px;}
-  .rp-card .rp-bar i{display:block;height:100%;background:var(--accent,#4ea1ff);width:0;transition:width .3s ease;}
-  .rp-card .rp-good{color:var(--good,#45c98a);}
-  .rp-card .rp-bad{color:var(--bad,#ff6b6b);}
-  .rp-card .rp-warn{color:var(--warn,#f0b429);}
-  .rp-card ul{margin:6px 0 0 18px;padding:0;}
-  .rp-card table{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px;}
-  .rp-card th,.rp-card td{text-align:left;padding:3px 6px;border-bottom:1px solid #1f252d;}
-  .rp-card th{color:var(--dim,#9aa4b2);font-weight:600;}
-  `;
-
-  function styleOnce() {
-    if (document.getElementById("tp-style")) return;
-    const style = document.createElement("style");
-    style.id = "tp-style";
-    style.textContent = STYLE;
-    document.head.appendChild(style);
-  }
-
   function escapeHtml(text) {
     return String(text == null ? "" : text).replace(/[&<>"']/g, (character) => ({
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -84,7 +40,6 @@
   }
 
   function createRig(getToken) {
-    styleOnce();
 
     const open = document.createElement("button");
     open.type = "button";

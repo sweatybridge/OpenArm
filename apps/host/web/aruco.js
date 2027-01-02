@@ -713,8 +713,13 @@
     return detectGray(gray, width, height, debug, 0, allowedIds, true);
   }
 
-  /* ------------------------------------------------------------------ pose */
+  const sharedGeom = (typeof window !== "undefined" && window.ReachGeometry)
+    || (typeof require === "function" ? require("./geometry.js") : null);
+
   function undistort(u, v, camera) {
+    if (sharedGeom && typeof sharedGeom.undistort === "function") {
+      return sharedGeom.undistort(u, v, camera);
+    }
     const xd = (u - camera.cx) / camera.fx;
     const yd = (v - camera.cy) / camera.fy;
     let x = xd;
@@ -1198,9 +1203,7 @@
       poseFromCorners: poseFromCorners,
       baseFromMarker: baseFromMarker,
       refineQuad: refineQuad,
-      decodeQuad: decodeQuad,
       grayscale: grayscale,
-      TAG_BITS: TAG_BITS,
       TAG_BITS_BY_ID: TAG_BITS_BY_ID,
     };
   }
@@ -1210,16 +1213,10 @@
       detectFrame: detectFrame,
       poseFromCorners: poseFromCorners,
       baseFromMarker: baseFromMarker,
-      poseFromHomography: poseFromHomography,
-      refinePose: refinePose,
       refineQuad: refineQuad,
-      decodeQuad: decodeQuad,
       grayscale: grayscale,
-      cameraFrom: cameraFrom,
-      undistort: undistort,
       rodrigues: rodrigues,
       rotationToVector: rotationToVector,
-      TAG_BITS: TAG_BITS,
       TAG_BITS_BY_ID: TAG_BITS_BY_ID,
     };
   }

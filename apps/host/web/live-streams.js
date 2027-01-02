@@ -152,7 +152,6 @@
         if (cams.cam2.overlay && cams.cam2.overlay.ensureLoaded) cams.cam2.overlay.ensureLoaded().catch(() => {});
       });
     }
-    window.addEventListener("orientationchange", checkStream);
 
     function renderStreamHeader() {
       const v1 = cams.cam1.video;
@@ -580,7 +579,6 @@
 
     return {
       connectCam: connectCam,
-      disconnectCam: disconnectCam,
       connect: connect,
       disconnect: disconnect,
       hasActivePeer: hasActivePeer,
@@ -588,7 +586,6 @@
       fitCamRig: fitCamRig,
       grabRawFrameAsync: grabRawFrameAsync,
       grabSmallRawFrameAsync: grabSmallRawFrameAsync,
-      grabFrameAsync: grabFrameAsync,
       grabFramesAsync: grabFramesAsync,
     };
   }

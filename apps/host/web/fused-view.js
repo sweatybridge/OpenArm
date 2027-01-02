@@ -426,7 +426,6 @@
     let hoverPoint = null;
     let bandCacheKey = "";
     let bandCache = null;
-    let so101BandCache = {};
 
     const STANDBY_Q = [0, 2.02, 0.52, 1.5, 0, 0, 2.0];
     const SO101_STANDBY_Q = [0.0, -0.35, 0.65, 0.75, 0.0, 0.2];
@@ -1127,13 +1126,7 @@
           const spec = armsMap[armId];
           if (!spec || spec.kind !== "so101") return;
           const bp = window.So101Model.parseBasePose(spec.base_pose);
-          const ck = armId + "|" + z.toFixed(3) + "|" + bp.map((v) => v.toFixed(3)).join(",");
-          if (!Object.prototype.hasOwnProperty.call(so101BandCache, ck)) {
-            const keys = Object.keys(so101BandCache);
-            if (keys.length >= 16) delete so101BandCache[keys[0]];
-            so101BandCache[ck] = window.So101Model.computeReachBand(z, bp);
-          }
-          const sBand = so101BandCache[ck];
+          const sBand = window.So101Model.computeReachBand(z, bp);
           if (!sBand) return;
           const sampleArmArc = (radius) => {
             const worldPts = window.So101Model.sampleReachArc(sBand, radius, 72);
@@ -1983,32 +1976,13 @@
         markInteractive();
         resetCamera();
       },
-      get mode() { return viewMode; },
       get source() { return sourceFilter; },
       get armStyle() { return armStyle; },
-      get showHeightfield() { return showHeightfield; },
-      get heightfield() { return heightfield; },
       get cadStatus() { return cadRenderer ? cadRenderer.getStatus() : { state: "unavailable" }; },
-      get active() { return active; },
     };
   }
 
-  const exported = {
-    create: create,
-    BOUNDS: BOUNDS,
-    TEX_W: TEX_W,
-    TEX_H: TEX_H,
-    makeOrbitCamera: makeOrbitCamera,
-    projectOrbit: projectOrbit,
-    unprojectOrbitToPlane: unprojectOrbitToPlane,
-    makeTopDownView: makeTopDownView,
-    projectTopDown: projectTopDown,
-    unprojectTopDown: unprojectTopDown,
-    buildTableLut: buildTableLut,
-    cameraFrustumCorners: cameraFrustumCorners,
-    decodeHeightfield: decodeHeightfield,
-    sampleHeightAt: sampleHeightAt,
-  };
+  const exported = { create: create };
   if (typeof window !== "undefined") window.FusedView = exported;
   if (typeof module !== "undefined" && module.exports) module.exports = exported;
 })();

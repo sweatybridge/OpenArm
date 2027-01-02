@@ -60,10 +60,10 @@
     padding: 6px 14px; font-size: 12px; line-height: 1.45;
     transition: max-height .18s ease;
   }
-  #log.expanded { max-height: 28vh; overflow-y: auto; }
+  #log[aria-expanded="true"] { max-height: 28vh; overflow-y: auto; }
   #log p { margin: 0 0 4px; color: var(--dim); display: flex; gap: 8px; }
-  #log:not(.expanded) p:first-child { margin-bottom: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #log:not(.expanded) p:not(:first-child) { display: none; }
+  #log:not([aria-expanded="true"]) p:first-child { margin-bottom: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #log:not([aria-expanded="true"]) p:not(:first-child) { display: none; }
   #log time { color: #626d7d; flex: 0 0 auto; font-variant-numeric: tabular-nums; }
   #log p.bad { color: var(--bad); }
   #log p.good { color: var(--good); }
@@ -176,8 +176,8 @@
 
 <script src="/api.js"></script>
 <script src="/video.js"></script>
-<script src="/aruco.js"></script>
 <script src="/geometry.js"></script>
+<script src="/aruco.js"></script>
 <script src="/b601-model.js"></script>
 <script src="/reach-config.js"></script>
 <script src="/reach.js"></script>
@@ -257,11 +257,18 @@ function updateStreamSlotChip() {
 
 /* ------------------------------------------------------------------ utils */
 
+const TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+
 function log(message, kind, extraNode) {
   const line = document.createElement("p");
   if (kind) line.className = kind;
   const time = document.createElement("time");
-  time.textContent = new Date().toLocaleTimeString([], { hour12: false });
+  time.textContent = TIME_FMT.format(new Date());
   const text = document.createElement("span");
   text.textContent = String(message);
   if (extraNode) text.appendChild(extraNode);
@@ -1203,7 +1210,7 @@ if (restartCamButton) {
   });
 }
 const toggleLogExpanded = () => {
-  const expanded = logBox.classList.toggle("expanded");
+  const expanded = logBox.getAttribute("aria-expanded") !== "true";
   logBox.setAttribute("aria-expanded", String(expanded));
 };
 logBox.addEventListener("click", (e) => {

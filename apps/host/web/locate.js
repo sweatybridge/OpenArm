@@ -268,33 +268,23 @@
         video.videoWidth, video.videoHeight, measured);
     }
 
-    return { locate: locate, get config() { return configStore ? configStore.get() : null; } };
+    return { locate: locate };
   }
 
   if (typeof window !== "undefined") {
     window.BrowserLocate = {
       create: create,
-      makeCamera: makeCamera,
-      rayPlane: rayPlane,
       tipTarget: tipTarget,
       triangulateTips: triangulateTips,
       solveTag: solveTag,
-      solveTagDetailed: solveTagDetailed,
       rotateFrame: rotateFrame,
-      scaleCalibration: scaleCalibration,
-      cameraData: cameraData,
     };
   }
 
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
-      makeCamera: makeCamera,
-      rayPlane: rayPlane,
       tipTarget: tipTarget,
       triangulateTips: triangulateTips,
-      scaleCalibration: scaleCalibration,
-      cameraData: cameraData,
-      normalizeMarkers: normalizeMarkers,
     };
   }
 })();

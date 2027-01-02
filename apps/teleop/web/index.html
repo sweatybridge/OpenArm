@@ -19,11 +19,11 @@
   }
   * { box-sizing: border-box; }
   html, body {
-    margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    margin: 0; height: 100%; height: 100dvh; background: var(--bg); color: var(--text);
     font: 14px/1.4 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
   }
   .shell {
-    display: grid; grid-template-rows: auto 1fr auto; height: 100%;
+    display: grid; grid-template-rows: auto 1fr auto; height: 100%; height: 100dvh;
   }
   header {
     display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
@@ -58,6 +58,7 @@
     align-items: center; justify-content: center; gap: 8px;
     color: var(--muted); text-align: center; padding: 24px; pointer-events: none;
   }
+  #placeholder > :first-child { font-size: 16px; color: var(--text); }
   .hud {
     position: absolute; top: 12px; left: 12px; display: flex; flex-wrap: wrap; gap: 8px;
     pointer-events: none;
@@ -105,7 +106,7 @@
   <main>
     <canvas id="videoCanvas" hidden></canvas>
     <div id="placeholder">
-      <div style="font-size:16px;color:var(--text)">Shared Camera + Exclusive SO-101 Teleoperation</div>
+      <div>Shared Camera + Exclusive SO-101 Teleoperation</div>
       <div>Click <b>Watch Video</b> to view the live camera, or plug in an SO-101 leader and click <b>Connect Leader</b> to take control.</div>
       <div>Connect leader to track automatically &middot; Press <b>Space</b> (or click <b>Tracking</b>) to toggle tracking/disengaged &middot; Press <b>Esc</b> for E-Stop.</div>
     </div>
@@ -801,9 +802,15 @@
     }
     const ac = new AbortController();
     healthAbort = ac;
-    const timer = setTimeout(() => ac.abort(), 4000);
+    const hasNativeTimeout = typeof AbortSignal !== "undefined"
+      && typeof AbortSignal.timeout === "function"
+      && typeof AbortSignal.any === "function";
+    const signal = hasNativeTimeout
+      ? AbortSignal.any([ac.signal, AbortSignal.timeout(4000)])
+      : ac.signal;
+    const timer = hasNativeTimeout ? null : setTimeout(() => ac.abort(), 4000);
     try {
-      const r = await fetch("/health", { cache: "no-store", signal: ac.signal });
+      const r = await fetch("/health", { cache: "no-store", signal });
       if (!r.ok) throw new Error("HTTP " + r.status);
       const h = await r.json();
       tokenWrap.hidden = !h.auth_required;
@@ -862,7 +869,7 @@
       if (ac.signal.aborted && healthAbort !== ac) return;
       footerServer.textContent = "server: unreachable";
     } finally {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       if (healthAbort === ac) healthAbort = null;
     }
   }

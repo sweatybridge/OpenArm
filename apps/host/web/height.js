@@ -79,7 +79,7 @@
     function bindWindowFallback() {
       if (winBound) return;
       winBound = true;
-      window.addEventListener("pointermove", move, { passive: false });
+      window.addEventListener("pointermove", move);
       window.addEventListener("pointerup", up);
       window.addEventListener("pointercancel", cancel);
     }
@@ -140,7 +140,6 @@
         startAdjust();
       }
       if (mode !== "adjusting") return;
-      event.preventDefault();
       apply(startHeight + (startY - event.clientY) * PER_PX, true);
     }
 
@@ -176,8 +175,6 @@
 
     return {
       get height() { return height; },
-      get touched() { return touched; },
-      get adjusting() { return mode === "adjusting"; },
       setHeight: function (value) {
         touched = true;
         apply(value, false);
@@ -204,7 +201,6 @@
   window.HeightControl = {
     create: create,
     format: formatHeight,
-    MIN: MIN_HEIGHT,
     MAX: MAX_HEIGHT,
     STEP: STEP,
   };

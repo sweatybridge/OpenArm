@@ -41,8 +41,6 @@
   const project = G.project;
   const matrixPose = G.matrixPose;
   const computeReachBand = A.computeReachBand;
-  const forward = A.forward;
-  const inverseKinematics = A.inverseKinematics;
   const configStore = (typeof window !== "undefined" && window.RebotConfig) || null;
 
   /* ---------------------------------------------------------------- drawing */
@@ -101,7 +99,6 @@
     let band = null;                // computed annulus, cached by flange height + orientation
     let bandKey = "";
     let extraArms = null;
-    let so101BandCache = {};
     let heightM = null;             // page override of hover_m, metres above the worktop
     let toolAxis = null;            // page override of tool_axis ("current" | "x+")
     let heightTimer = 0;            // coalesces band recomputes during a height drag
@@ -515,13 +512,7 @@
           const spec = armsMap[armId];
           if (!spec || spec.kind !== "so101") return;
           const bp = window.So101Model.parseBasePose(spec.base_pose);
-          const ck = armId + "|" + band.tipHeight.toFixed(3) + "|" + bp.map((v) => v.toFixed(3)).join(",");
-          if (!Object.prototype.hasOwnProperty.call(so101BandCache, ck)) {
-            const keys = Object.keys(so101BandCache);
-            if (keys.length >= 16) delete so101BandCache[keys[0]];
-            so101BandCache[ck] = window.So101Model.computeReachBand(band.tipHeight, bp);
-          }
-          const sBand = so101BandCache[ck];
+          const sBand = window.So101Model.computeReachBand(band.tipHeight, bp);
           if (!sBand) return;
           const sampleArmRing = (radius) => {
             const worldPts = window.So101Model.sampleReachArc(sBand, radius, 72);
@@ -1110,36 +1101,20 @@
       setPose: setPose,
       getPose: activePose,
       getPoseInfo: getPoseInfo,
-      getConfig: () => config,
       projectPoint: projectPoint,
       projectPointLoaded: projectPointLoaded,
       setHeight: setHeight,
       setToolAxis: setToolAxis,
       setArms: function (armsMap) {
         extraArms = armsMap || null;
-        so101BandCache = {};
         if (visible) draw();
       },
       get height() { return heightM; },
-      get toolAxis() { return effectiveToolAxis(); },
       get visible() { return visible; },
     };
   }
 
   if (typeof window !== "undefined") {
-    window.ReachOverlay = { create: create, computeReachBand: computeReachBand };
-  }
-
-  // Node sees the geometry without a DOM: the same code that runs in the page
-  // can be checked against `b601_ik.py` in the test harness.
-  if (typeof module !== "undefined" && module.exports) {
-    module.exports = {
-      computeReachBand: computeReachBand,
-      forward: forward,
-      inverseKinematics: inverseKinematics,
-      projectPoint: function (calibration, T, videoWidth, videoHeight, point) {
-        return project(makeCamera(calibration, videoWidth, videoHeight), matrixPose(T), point);
-      },
-    };
+    window.ReachOverlay = { create: create };
   }
 })();

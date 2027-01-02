@@ -200,8 +200,8 @@
 <script src="/chat-context.js"></script>
 <script src="/video.js"></script>
 <script src="/viewer.js"></script>
-<script src="/aruco.js"></script>
 <script src="/geometry.js"></script>
+<script src="/aruco.js"></script>
 <script src="/b601-model.js"></script>
 <script src="/so101-model.js"></script>
 <script src="/reach-config.js"></script>
@@ -437,9 +437,7 @@ async function healthLoop() {
   if (document.visibilityState === "hidden" || healthPollInFlight) return;
   healthPollInFlight = true;
   try {
-    const opts = (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function")
-      ? { signal: AbortSignal.timeout(4000) } : {};
-    const response = await api("/health", opts);
+    const response = await api("/health", { timeoutMs: 4000 });
     if (!response.ok) throw new Error("health " + response.status);
     const data = await response.json();
     state.health = data;
@@ -3047,7 +3045,6 @@ liveChat = window.RebotLiveChat.create({
   libState: LIB,
   state: state,
   api: api,
-  status: status,
   getAgentTools: () => AGENT_TOOLS,
   systemPrompt: systemPrompt,
   grabFramesAsync: grabFramesAsync,
@@ -3058,7 +3055,6 @@ liveChat = window.RebotLiveChat.create({
   round3: round3,
   cancelUnansweredTools: cancelUnansweredTools,
   runTool: runTool,
-  runToolWithPolicy: runToolWithPolicy,
   renderAction: renderAction,
   fetchLibrary: () => fetchLibrary(),
   saveExecutionAsSkill: (id, name, desc) => saveExecutionAsSkill(id, name, desc),
@@ -3434,7 +3430,6 @@ viaModeButton.addEventListener("click", () => {
   const next = !markersOverlay.viaMode;
   markersOverlay.setViaMode(next);
   viaModeButton.textContent = "Via: " + (next ? "on" : "off");
-  viaModeButton.classList.toggle("on", next);
   viaModeButton.setAttribute("aria-pressed", String(next));
   status(next ? "via mode: taps add pass-through points on the way to the last marker"
               : "via mode off: taps add markers again", "warn");
@@ -3605,9 +3600,7 @@ async function posePollLoop() {
   if (state.health !== null) {
     posePollInFlight = true;
     try {
-      const opts = (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function")
-        ? { signal: AbortSignal.timeout(4000) } : {};
-      const resp = await api(state.multiArm ? "/pose?arm=all" : "/pose", opts);
+      const resp = await api(state.multiArm ? "/pose?arm=all" : "/pose", { timeoutMs: 4000 });
       if (resp.ok) {
         const data = await resp.json();
         const q = data && data.pose && Array.isArray(data.pose.q) ? data.pose.q : null;

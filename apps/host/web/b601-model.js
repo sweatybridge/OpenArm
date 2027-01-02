@@ -374,7 +374,6 @@
     window.ReachArm = {
       computeReachBand: computeReachBand,
       forward: forward,
-      inverseKinematics: inverseKinematics,
       MAX_REACH: MAX_REACH,
     };
   }
@@ -382,7 +381,6 @@
     module.exports = {
       computeReachBand: computeReachBand,
       forward: forward,
-      inverseKinematics: inverseKinematics,
       MAX_REACH: MAX_REACH,
     };
   }

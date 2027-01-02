@@ -754,7 +754,6 @@
     createPinPool: createPinPool,
     reverseTargets: reverseTargets,
     MAX_MARKERS: MAX_MARKERS,
-    MAX_VIAS: MAX_VIAS,
   };
   if (typeof window !== "undefined") window.MarkerSequence = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
