@@ -505,29 +505,6 @@
     const vboCache = new Map(); // url -> Promise<{ buffer, vertexCount, triCount } | null>
 
     if (gl) {
-      glCanvas.addEventListener("webglcontextlost", (ev) => {
-        ev.preventDefault();
-        program = null;
-        objProgram = null;
-        tableProgram = null;
-        tableTexUploaded = false;
-        tableTexW = 0;
-        tableTexH = 0;
-        lastVpW = 0;
-        lastVpH = 0;
-        tableQuadKey = "";
-        vboCache.clear();
-        for (const k of Object.keys(models)) {
-          models[k].parts = [];
-          models[k].state = "unavailable";
-          models[k].errorMsg = "WebGL context lost";
-        }
-      });
-      gl.clearColor(0, 0, 0, 0);
-      gl.enable(gl.DEPTH_TEST);
-      gl.depthFunc(gl.LESS);
-      gl.disable(gl.CULL_FACE);
-
       function compile(type, src) {
         const s = gl.createShader(type);
         gl.shaderSource(s, src);
@@ -552,56 +529,105 @@
         gl.deleteShader(vs);
         gl.deleteShader(fs);
         if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-          throw new Error("WebGL link error: " + gl.getProgramInfoLog(prog));
+          const msg = gl.getProgramInfoLog(prog);
+          gl.deleteProgram(prog);
+          throw new Error("WebGL link error: " + msg);
         }
         return prog;
       }
-      try {
-        program = linkProgram(VERT_SRC, FRAG_SRC, [["aPos", 0], ["aNorm", 1]]);
-        loc = {
-          aPos: gl.getAttribLocation(program, "aPos"),
-          aNorm: gl.getAttribLocation(program, "aNorm"),
-          uViewProj: gl.getUniformLocation(program, "uViewProj"),
-          uModel: gl.getUniformLocation(program, "uModel"),
-          uColor: gl.getUniformLocation(program, "uColor"),
-          uSpec: gl.getUniformLocation(program, "uSpec"),
-          uShininess: gl.getUniformLocation(program, "uShininess"),
-          uEye: gl.getUniformLocation(program, "uEye"),
-        };
-      } catch (_err) {
+      function initGlResources() {
+        gl.clearColor(0, 0, 0, 0);
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.LESS);
+        gl.disable(gl.CULL_FACE);
+        try {
+          program = linkProgram(VERT_SRC, FRAG_SRC, [["aPos", 0], ["aNorm", 1]]);
+          loc = {
+            aPos: gl.getAttribLocation(program, "aPos"),
+            aNorm: gl.getAttribLocation(program, "aNorm"),
+            uViewProj: gl.getUniformLocation(program, "uViewProj"),
+            uModel: gl.getUniformLocation(program, "uModel"),
+            uColor: gl.getUniformLocation(program, "uColor"),
+            uSpec: gl.getUniformLocation(program, "uSpec"),
+            uShininess: gl.getUniformLocation(program, "uShininess"),
+            uEye: gl.getUniformLocation(program, "uEye"),
+          };
+        } catch (_err) {
+          program = null;
+        }
+        try {
+          objProgram = linkProgram(OBJ_VERT_SRC, OBJ_FRAG_SRC, [["aPos", 0], ["aNorm", 1], ["aCol", 2]]);
+          objLoc = {
+            aPos: gl.getAttribLocation(objProgram, "aPos"),
+            aNorm: gl.getAttribLocation(objProgram, "aNorm"),
+            aCol: gl.getAttribLocation(objProgram, "aCol"),
+            uViewProj: gl.getUniformLocation(objProgram, "uViewProj"),
+            uEye: gl.getUniformLocation(objProgram, "uEye"),
+          };
+          objVbo = gl.createBuffer();
+        } catch (_err) {
+          objProgram = null;
+          objVbo = null;
+        }
+        try {
+          tableProgram = linkProgram(TABLE_VERT_SRC, TABLE_FRAG_SRC, [["aPos", 0], ["aUv", 1]]);
+          tableLoc = {
+            aPos: gl.getAttribLocation(tableProgram, "aPos"),
+            aUv: gl.getAttribLocation(tableProgram, "aUv"),
+            uViewProj: gl.getUniformLocation(tableProgram, "uViewProj"),
+            uTex: gl.getUniformLocation(tableProgram, "uTex"),
+          };
+          tableVbo = gl.createBuffer();
+          tableTex = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, tableTex);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        } catch (_err) {
+          tableProgram = null;
+          tableVbo = null;
+          tableTex = null;
+        }
+      }
+      glCanvas.addEventListener("webglcontextlost", (ev) => {
+        ev.preventDefault();
         program = null;
-      }
-      try {
-        objProgram = linkProgram(OBJ_VERT_SRC, OBJ_FRAG_SRC, [["aPos", 0], ["aNorm", 1], ["aCol", 2]]);
-        objLoc = {
-          aPos: gl.getAttribLocation(objProgram, "aPos"),
-          aNorm: gl.getAttribLocation(objProgram, "aNorm"),
-          aCol: gl.getAttribLocation(objProgram, "aCol"),
-          uViewProj: gl.getUniformLocation(objProgram, "uViewProj"),
-          uEye: gl.getUniformLocation(objProgram, "uEye"),
-        };
-        objVbo = gl.createBuffer();
-      } catch (_err) {
         objProgram = null;
-      }
-      try {
-        tableProgram = linkProgram(TABLE_VERT_SRC, TABLE_FRAG_SRC, [["aPos", 0], ["aUv", 1]]);
-        tableLoc = {
-          aPos: gl.getAttribLocation(tableProgram, "aPos"),
-          aUv: gl.getAttribLocation(tableProgram, "aUv"),
-          uViewProj: gl.getUniformLocation(tableProgram, "uViewProj"),
-          uTex: gl.getUniformLocation(tableProgram, "uTex"),
-        };
-        tableVbo = gl.createBuffer();
-        tableTex = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D, tableTex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      } catch (_err) {
         tableProgram = null;
-      }
+        objVbo = null;
+        objVertexCount = 0;
+        tableVbo = null;
+        tableTex = null;
+        tableTexUploaded = false;
+        tableTexW = 0;
+        tableTexH = 0;
+        lastVpW = 0;
+        lastVpH = 0;
+        tableQuadKey = "";
+        vboCache.clear();
+        for (const k of Object.keys(models)) {
+          models[k].parts = [];
+          models[k].loadedCount = 0;
+          models[k].totalTriangles = 0;
+          models[k].loadPromise = null;
+          models[k].state = "unavailable";
+          models[k].errorMsg = "WebGL context lost";
+        }
+      });
+      glCanvas.addEventListener("webglcontextrestored", () => {
+        initGlResources();
+        for (const k of Object.keys(models)) {
+          models[k].parts = [];
+          models[k].loadedCount = 0;
+          models[k].totalTriangles = 0;
+          models[k].loadPromise = null;
+          models[k].state = program ? "idle" : "unavailable";
+          models[k].errorMsg = program ? "" : "WebGL unavailable";
+          emitProgress(k);
+        }
+      });
+      initGlResources();
     }
 
     function getModel(kind) {
@@ -727,9 +753,27 @@
               }
             }));
           }
+          if (gl.isContextLost() || !program) {
+            m.parts = [];
+            m.loadedCount = 0;
+            m.totalTriangles = 0;
+            m.state = "unavailable";
+            m.loadPromise = null;
+            emitProgress(k);
+            return statusObj(k);
+          }
           let builtCount = 0;
           for (const vis of visuals) {
             const gpu = await fetchVbo(vis.url);
+            if (gl.isContextLost() || !program) {
+              m.parts = [];
+              m.loadedCount = 0;
+              m.totalTriangles = 0;
+              m.state = "unavailable";
+              m.loadPromise = null;
+              emitProgress(k);
+              return statusObj(k);
+            }
             if (!gpu) continue;
             const mat = materialParams(vis.material, vis.rgba);
             const hasOrigin = (vis.xyz && (vis.xyz[0] || vis.xyz[1] || vis.xyz[2]))
@@ -768,12 +812,14 @@
     function load() { return loadArm("b601"); }
 
     function setObjectMeshes(meshes) {
-      if (!gl || !objProgram || !objVbo) return;
+      if (!gl || !objProgram || !objVbo || gl.isContextLost()) return;
       const geom = buildVoxelMeshGeometry(meshes);
       objVertexCount = geom.vertexCount;
+      gl.bindBuffer(gl.ARRAY_BUFFER, objVbo);
       if (objVertexCount > 0) {
-        gl.bindBuffer(gl.ARRAY_BUFFER, objVbo);
         gl.bufferData(gl.ARRAY_BUFFER, geom.interleaved, gl.DYNAMIC_DRAW);
+      } else {
+        gl.bufferData(gl.ARRAY_BUFFER, 0, gl.DYNAMIC_DRAW);
       }
     }
 

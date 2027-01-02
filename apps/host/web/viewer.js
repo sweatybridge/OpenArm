@@ -337,11 +337,6 @@
       if (info.error) rows.push('<div class="rp-bad">' + escapeHtml(info.error) + "</div>");
       if (note) rows.push('<div class="rp-sub rp-warn">' + escapeHtml(note) + "</div>");
 
-      if (!running && cameraMode !== "fixed") {
-        rows.push('<div class="rp-sub">The page is set to <b>handheld + base tag</b>: switch '
-          + "it on the camera corner badge before fitting a rig for a bolted-down camera.</div>");
-      }
-
       if (!running) {
         const hasMarker = Boolean(info.marker);
         const ready = info.execute && info.camera && hasMarker;

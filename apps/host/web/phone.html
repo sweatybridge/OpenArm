@@ -257,19 +257,14 @@ function updateStreamSlotChip() {
 
 /* ------------------------------------------------------------------ utils */
 
-function escapeHtml(text) {
-  return String(text).replace(/[&<>"']/g, (character) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-  }[character]));
-}
-
-function log(message, kind) {
+function log(message, kind, extraNode) {
   const line = document.createElement("p");
   if (kind) line.className = kind;
   const time = document.createElement("time");
   time.textContent = new Date().toLocaleTimeString([], { hour12: false });
   const text = document.createElement("span");
-  text.innerHTML = message;
+  text.textContent = String(message);
+  if (extraNode) text.appendChild(extraNode);
   line.append(time, text);
   logBox.prepend(line);
   while (logBox.children.length > 8) logBox.lastElementChild.remove();
@@ -536,7 +531,7 @@ async function startCamera(autoPublish) {
       try {
         await startPublish();
       } catch (pubErr) {
-        log("live preview: " + escapeHtml(explain(pubErr)), "warn");
+        log("live preview: " + explain(pubErr), "warn");
       }
     }
   } catch (error) {
@@ -553,7 +548,7 @@ async function startCamera(autoPublish) {
     startButton.classList.remove("stop");
     updateStartButton();
     renderChips();
-    log(escapeHtml(explain(error)), "bad");
+    log(explain(error), "bad");
   }
 }
 
@@ -606,7 +601,7 @@ function checkGeometry() {
   if (problem) {
     if (problem !== geometryWarned) {
       geometryWarned = problem;
-      log(escapeHtml(problem), "warn");
+      log(problem, "warn");
     }
     return problem;
   }
@@ -629,6 +624,7 @@ function checkGeometry() {
 
 window.addEventListener("orientationchange", checkGeometry);
 window.addEventListener("resize", checkGeometry);
+video.addEventListener("resize", checkGeometry);
 if (window.screen && window.screen.orientation && window.screen.orientation.addEventListener) {
   window.screen.orientation.addEventListener("change", checkGeometry);
 }
@@ -668,7 +664,7 @@ async function toggleLock() {
     lockButton.classList.toggle("on", wanted);
     log("focus/exposure " + (wanted ? "locked" : "auto"), "good");
   } catch (error) {
-    log("could not lock focus: " + escapeHtml(explain(error)), "warn");
+    log("could not lock focus: " + explain(error), "warn");
   }
 }
 
@@ -784,13 +780,17 @@ async function publishOrientation() {
     log("orientation published (" + state.cameraKey + "): " + state.pinned.angle + " deg, "
       + state.pinned.width + "x" + state.pinned.height, "");
   } catch (error) {
-    log("could not publish the orientation: " + escapeHtml(explain(error)), "warn");
+    log("could not publish the orientation: " + explain(error), "warn");
   }
 }
 
 function captureLink(id) {
-  const safe = encodeURIComponent(id);
-  return '<a target="_blank" rel="noreferrer" href="/captures/' + safe + '/frame.jpg">' + escapeHtml(id) + "</a>";
+  const a = document.createElement("a");
+  a.target = "_blank";
+  a.rel = "noreferrer";
+  a.href = "/captures/" + encodeURIComponent(id) + "/frame.jpg";
+  a.textContent = String(id);
+  return a;
 }
 
 async function capture() {
@@ -801,7 +801,7 @@ async function capture() {
   }
   const wrongFrame = checkGeometry();
   if (wrongFrame) {
-    log("not capturing: " + escapeHtml(wrongFrame), "bad");
+    log("not capturing: " + wrongFrame, "bad");
     return;
   }
   state.busy = true;
@@ -819,10 +819,10 @@ async function capture() {
     if (!ans.ok) throw new Error(data.error || ("server said " + ans.status));
 
     state.calibCount += 1;
-    log("calibration shot " + state.calibCount + " saved as " + captureLink(data.id), "good");
+    log("calibration shot " + state.calibCount + " saved as ", "good", captureLink(data.id));
     renderChips();
   } catch (error) {
-    log("capture failed: " + escapeHtml(explain(error)), "bad");
+    log("capture failed: " + explain(error), "bad");
   } finally {
     state.busy = false;
     updateStartButton();
@@ -922,7 +922,7 @@ async function togglePublish() {
     await startPublish();
   } catch (error) {
     liveButton.textContent = "Live preview: off";
-    log("live preview: " + escapeHtml(explain(error)), "warn");
+    log("live preview: " + explain(error), "warn");
   }
 }
 
@@ -942,7 +942,7 @@ const reachOverlay = window.ReachOverlay.create({
   // The frame is what the camera started at; if that is a quarter turn from the
   // calibration, every pixel drawn has to be mapped into it.
   turn: () => cameraTurn(),
-  onStatus: (message, kind) => log(escapeHtml(message), kind),
+  onStatus: (message, kind) => log(message, kind),
   onPose: () => { if (typeof markersOverlay !== "undefined" && markersOverlay.count) markersOverlay.redraw(); },
 });
 
@@ -955,14 +955,14 @@ const browserLocate = window.BrowserLocate.create({
   mode: () => state.cameraMode,
   turn: () => cameraTurn(),
   livePose: () => reachOverlay.getPose(),
-  onStatus: (message, kind) => log(escapeHtml(message), kind),
+  onStatus: (message, kind) => log(message, kind),
 });
 
 const markersOverlay = MarkerSequence.create({
   video: video,
   stage: stage,
   pins: markersContainer,
-  onStatus: (message, kind) => log(escapeHtml(message), kind),
+  onStatus: (message, kind) => log(message, kind),
   onChange: () => updateStartButton(),
   project: (point) => reachOverlay.projectPoint(point),
   height: () => heightControl.height,
@@ -978,14 +978,14 @@ const heightControl = window.HeightControl.create({
   onTap: (x, y) => {
     const wrongFrame = checkGeometry();
     if (wrongFrame) {
-      log("not marking: " + escapeHtml(wrongFrame), "warn");
+      log("not marking: " + wrongFrame, "warn");
       return;
     }
     if (markersOverlay.viaMode) markersOverlay.addViaAt(x, y);
     else markersOverlay.addAt(x, y);
   },
   onChange: (height) => reachOverlay.setHeight(height),
-  onStatus: (message, kind) => log(escapeHtml(message), kind),
+  onStatus: (message, kind) => log(message, kind),
 });
 reachOverlay.setHeight(heightControl.height);
 
@@ -1093,14 +1093,14 @@ async function triggerEmergencyStop() {
     let data = {};
     try { data = text ? JSON.parse(text) : {}; } catch (_e) { data = { error: text.trim().slice(0, 160) }; }
     if (!resp.ok || data.ok === false) {
-      log("E-STOP FAILED (" + escapeHtml(data.error || ("HTTP " + resp.status))
+      log("E-STOP FAILED (" + data.error || ("HTTP " + resp.status)
         + ") — CUT POWER / USE PHYSICAL E-STOP!", "bad");
       return false;
     }
     log("emergency stop acknowledged (all arms)", "warn");
     return true;
   } catch (err) {
-    log("E-STOP FAILED (" + escapeHtml((err && err.message) || String(err))
+    log("E-STOP FAILED (" + (err && err.message) || String(err)
       + ") — CUT POWER / USE PHYSICAL E-STOP!", "bad");
     return false;
   }
@@ -1131,7 +1131,7 @@ async function startSequence(options) {
       if (!reverse && data.advice) {
         const note = applySequenceAdvice(data.advice);
         if (note) {
-          log(escapeHtml(note), "warn");
+          log(note, "warn");
           return;
         }
       }
@@ -1161,7 +1161,7 @@ async function startSequence(options) {
     }
     log((reverse ? "undo finished: " : "arm finished: ") + plan.id, "good");
   } catch (error) {
-    log((reverse ? "undo failed: " : "sequence failed: ") + escapeHtml(error.message), "bad");
+    log((reverse ? "undo failed: " : "sequence failed: ") + error.message, "bad");
   } finally {
     state.busy = false;
     state.busyAction = "";
@@ -1269,7 +1269,7 @@ camSlotSeg.addEventListener("click", async (e) => {
     log("stream slot set to " + state.cameraKey + " (" + whipEndpoint() + ")", "good");
     if (wasPublishing) {
       try { await startPublish(); } catch (error) {
-        log("live preview: " + escapeHtml(explain(error)), "warn");
+        log("live preview: " + explain(error), "warn");
       }
     }
   } finally {

@@ -178,7 +178,13 @@
     }
     const matched = markers.find((m) => Number(m.id || 0) === found.id) || markers[0];
     const scaled = scaleCalibration(calibration, frame.width, frame.height);
-    const pose = window.ArucoPose.poseFromCorners(found.corners, scaled, matched, planeZ);
+    let corners = found.corners;
+    if (typeof window.ArucoPose.refineQuad === "function" && typeof window.ArucoPose.grayscale === "function") {
+      const gray = window.ArucoPose.grayscale(frame.data, frame.width, frame.height);
+      const refined = window.ArucoPose.refineQuad(gray, frame.width, frame.height, corners);
+      if (refined) corners = refined;
+    }
+    const pose = window.ArucoPose.poseFromCorners(corners, scaled, matched, planeZ);
     if (!pose || !pose.T_base_cam) {
       throw new Error("the base tag pose could not be solved");
     }

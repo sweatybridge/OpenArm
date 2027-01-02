@@ -714,6 +714,7 @@
       animationId = 0;
       if (!visible || !config || isFixed()) return;
       if (livePose && Date.now() - liveAt < 3000) {
+        if (useEkf && ekf) onPose(getPoseInfo());
         draw();
         animationId = requestAnimationFrame(animate);
       }
@@ -908,10 +909,16 @@
       drawBand(camera, pose, label);
     }
 
+    let pendingApply = false;
+
     async function apply() {
       if (!visible && !trackWhenHidden) return;
-      if (loading) return;
+      if (loading) {
+        pendingApply = true;
+        return;
+      }
       loading = true;
+      pendingApply = false;
       stopDetection();
       clearHeightTimer();
       livePose = null;
@@ -932,6 +939,10 @@
         }
       } finally {
         loading = false;
+        if (pendingApply) {
+          pendingApply = false;
+          apply();
+        }
       }
     }
 
@@ -1008,7 +1019,6 @@
     });
     // The rig panel can fit a camera after this page loaded; use it at once.
     window.addEventListener("rebot:rig", () => {
-      if (configStore) configStore.invalidate();
       stopDetection();
       clearHeightTimer();
       detector = null;

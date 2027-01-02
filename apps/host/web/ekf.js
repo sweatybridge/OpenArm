@@ -264,10 +264,8 @@
       p = pose.position.slice();
       v = [0, 0, 0];
       R = pose.rotation.map((row) => row.slice());
-      if (!initialized) {
-        bg = [0, 0, 0];
-        ba = [0, 0, 0];
-      }
+      bg = [0, 0, 0];
+      ba = [0, 0, 0];
       covariance = initialCovariance();
       initialized = true;
       rejectStreak = 0;
@@ -423,7 +421,24 @@
       }
       const dTheta = [delta[6][0], delta[7][0], delta[8][0]];
       if (norm(dTheta) > 0) R = orthonormalize(mul(R, expSO3(dTheta)));
-      covariance = sub(covariance, mul(K, transpose(PHt)));
+      // Joseph form: P = (I - K H) P (I - K H)^T + K R K^T preserves PSD under roundoff.
+      const IminusKH = identity(15);
+      for (let i = 0; i < 15; i += 1) {
+        for (let j = 0; j < 3; j += 1) {
+          IminusKH[i][j] -= K[i][j];
+          IminusKH[i][6 + j] -= K[i][3 + j];
+        }
+      }
+      const KR = zeros(15, 6);
+      const posVar = positionNoise * positionNoise;
+      const rotVar = orientationNoise * orientationNoise;
+      for (let i = 0; i < 15; i += 1) {
+        for (let j = 0; j < 3; j += 1) {
+          KR[i][j] = K[i][j] * posVar;
+          KR[i][3 + j] = K[i][3 + j] * rotVar;
+        }
+      }
+      covariance = add(mul(mul(IminusKH, covariance), transpose(IminusKH)), mul(KR, transpose(K)));
       symmetrize(covariance);
 
       rejectStreak = 0;

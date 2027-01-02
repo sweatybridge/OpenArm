@@ -984,11 +984,7 @@ function applySequenceAdvice(advice) {
 let stopGen = 0;
 let pendingApprovalAbort = null;
 
-window.addEventListener("rebot:estop", () => {
-  stopGen += 1;
-});
-
-async function triggerEmergencyStop(reason) {
+function abortLocalOperations() {
   stopGen += 1;
   if (pendingApprovalAbort) {
     try { pendingApprovalAbort.abort(); } catch (_err) {}
@@ -1000,6 +996,14 @@ async function triggerEmergencyStop(reason) {
   if (typeof LIB !== "undefined" && LIB.runningAbort) {
     try { LIB.runningAbort.abort(); } catch (_err) {}
   }
+}
+
+window.addEventListener("rebot:estop", () => {
+  abortLocalOperations();
+});
+
+async function triggerEmergencyStop(reason) {
+  abortLocalOperations();
   status("sending emergency /stop to all arms…", "bad");
   try {
     const resp = await api("/stop", {
@@ -1958,6 +1962,7 @@ function grabFramesAsync() { return liveStreams.grabFramesAsync(); }
 // Keep the newest frames and replace older ones with a note, so a long
 // conversation does not turn into megabytes of base64 on every turn.
 function pruneFrames(limit) {
+  if (!window.RebotChatContext) return;
   const max = limit === undefined ? CHAT.maxFrames : limit;
   window.RebotChatContext.pruneFrames(CHAT.history, max);
 }
@@ -2396,6 +2401,7 @@ async function toolTriangulatePixel(args) {
 // servers reject the next turn over that gap. Give every unanswered call a
 // cancelled result so the history stays valid.
 function cancelUnansweredTools() {
+  if (!window.RebotChatContext) return;
   CHAT.history = window.RebotChatContext.repairDanglingToolCalls(
     CHAT.history,
     "cancelled by user"
@@ -3869,6 +3875,9 @@ async function toolRunLibraryItem(args) {
     const reqPayload = { execute: args.execute === true, stream: false };
     if (typeof args.stop_on_contradicted === "boolean") {
       reqPayload.stop_on_contradicted = args.stop_on_contradicted;
+    }
+    if (args.allow_rig_mismatch === true) {
+      reqPayload.allow_rig_mismatch = true;
     }
     const fetchOpts = {
       method: "POST",

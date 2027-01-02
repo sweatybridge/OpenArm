@@ -185,17 +185,20 @@
       } catch (_err) { /* best effort */ }
     }
 
-    async function disconnectCam(camKey) {
+    async function disconnectCam(camKey, opts) {
       const c = camOf(camKey);
       const connection = c.pc;
       const url = c.sessionUrl;
       c.pc = null;
       c.sessionUrl = null;
       if (c.video) c.video.srcObject = null;
-      releaseScratch(c.key);
       if (c.hint) {
         c.hint.hidden = false;
-        if (c.hintStartHtml) c.hint.innerHTML = c.hintStartHtml;
+        if (opts && opts.hintText) {
+          c.hint.textContent = opts.hintText;
+        } else if (c.hintStartHtml) {
+          c.hint.innerHTML = c.hintStartHtml;
+        }
       }
       if (c.key === "cam1") {
         streamPin = null;
@@ -208,6 +211,9 @@
       }
       await deleteWhepSession(c.whepPath, url);
       if (c.connectBtn) c.connectBtn.textContent = "↻";
+      renderStreamHeader();
+      onRenderCamBadges();
+      onRenderConnectButton();
     }
 
     async function connectCam(camKey, silent) {
@@ -239,7 +245,11 @@
         onRenderConnectButton();
         if (connection.connectionState === "connected") {
           if (c.hint) c.hint.hidden = true;
-        } else if (connection.connectionState === "failed" || connection.connectionState === "disconnected") {
+        } else if (connection.connectionState === "failed") {
+          disconnectCam(c.key, c.key === "cam1"
+            ? { hintText: "media did not arrive - check UDP 8189 between the phone and this host" }
+            : null);
+        } else if (connection.connectionState === "disconnected") {
           if (c.hint) {
             c.hint.hidden = false;
             if (c.key === "cam1") {
@@ -434,44 +444,27 @@
       context.restore();
     }
 
-    const smallFrameScratch = {};
-    const frameScratch = {};
-    const rawFrameScratch = {};
-
-    function getScratch(map, key, width, height) {
-      let entry = map[key];
-      if (!entry) {
-        const c = document.createElement("canvas");
-        entry = { canvas: c, ctx: c.getContext("2d") };
-        map[key] = entry;
-      }
-      if (entry.canvas.width !== width || entry.canvas.height !== height) {
-        entry.canvas.width = width;
-        entry.canvas.height = height;
-      }
-      return entry;
-    }
-
-    function releaseScratch(key) {
-      for (const map of [smallFrameScratch, frameScratch, rawFrameScratch]) {
-        const entry = map[key];
-        if (entry && entry.canvas) {
-          entry.canvas.width = 0;
-          entry.canvas.height = 0;
-          delete map[key];
-        }
-      }
+    function makeCaptureCanvas(width, height) {
+      const c = document.createElement("canvas");
+      c.width = width;
+      c.height = height;
+      return { canvas: c, ctx: c.getContext("2d") };
     }
 
     async function canvasToJpegDataUrlAsync(canvas, quality) {
-      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
-      if (!blob) return null;
-      return new Promise((resolve, reject) => {
-        const fr = new FileReader();
-        fr.onload = () => resolve(String(fr.result || ""));
-        fr.onerror = () => reject(fr.error || new Error("blob read failed"));
-        fr.readAsDataURL(blob);
-      });
+      try {
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
+        if (!blob) return null;
+        return await new Promise((resolve, reject) => {
+          const fr = new FileReader();
+          fr.onload = () => resolve(String(fr.result || ""));
+          fr.onerror = () => reject(fr.error || new Error("blob read failed"));
+          fr.readAsDataURL(blob);
+        });
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
     }
 
     function drawRawFrameCanvas(camKey) {
@@ -480,7 +473,7 @@
       const width = vid && vid.videoWidth;
       const height = vid && vid.videoHeight;
       if (!width || !height) return null;
-      const entry = getScratch(rawFrameScratch, c.key, width, height);
+      const entry = makeCaptureCanvas(width, height);
       entry.ctx.drawImage(vid, 0, 0, width, height);
       return { canvas: entry.canvas, width: width, height: height, camera: c.key };
     }
@@ -503,7 +496,7 @@
       const s = Math.min(1, lim / Math.max(vw, vh));
       const w = Math.max(16, Math.round(vw * s));
       const h = Math.max(16, Math.round(vh * s));
-      const entry = getScratch(smallFrameScratch, c.key, w, h);
+      const entry = makeCaptureCanvas(w, h);
       entry.ctx.drawImage(vid, 0, 0, w, h);
       return { canvas: entry.canvas, width: w, height: h, camera: c.key };
     }
@@ -522,7 +515,7 @@
       const width = vid && vid.videoWidth;
       const height = vid && vid.videoHeight;
       if (!width || !height) return null;
-      const entry = getScratch(frameScratch, c.key, width, height);
+      const entry = makeCaptureCanvas(width, height);
       entry.ctx.drawImage(vid, 0, 0, width, height);
       drawFrameAnnotations(entry.ctx, width, height, c.overlay, c.label);
       return { canvas: entry.canvas, width: width, height: height, camera: c.key };
@@ -569,7 +562,6 @@
           throw new Error(data.error
             || ((data.marker && data.marker.error) || ("could not solve " + c.label + " rig from base tag")));
         }
-        if (window.RebotConfig) window.RebotConfig.invalidate();
         window.dispatchEvent(new CustomEvent("rebot:rig", { detail: { camera: c.key } }));
         setCamMode(c.key, "fixed", false);
         const rms = data.marker && Number.isFinite(Number(data.marker.rms_px))

@@ -64,10 +64,14 @@
     const parser = create();
     if (typeof TextDecoderStream === "function" && typeof response.body.pipeThrough === "function") {
       const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      let finished = false;
       try {
         while (true) {
           const step = await reader.read();
-          if (step.done) break;
+          if (step.done) {
+            finished = true;
+            break;
+          }
           for (const ev of parser.feed(step.value)) {
             if (onEvent(ev) === false) return;
           }
@@ -76,16 +80,23 @@
           if (onEvent(ev) === false) return;
         }
       } finally {
+        if (!finished) {
+          try { await reader.cancel().catch(() => {}); } catch (_err) {}
+        }
         try { reader.releaseLock(); } catch (_err) {}
       }
       return;
     }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
+    let finished = false;
     try {
       while (true) {
         const step = await reader.read();
-        if (step.done) break;
+        if (step.done) {
+          finished = true;
+          break;
+        }
         const text = decoder.decode(step.value, { stream: true });
         for (const ev of parser.feed(text)) {
           if (onEvent(ev) === false) return;
@@ -101,6 +112,9 @@
         if (onEvent(ev) === false) return;
       }
     } finally {
+      if (!finished) {
+        try { await reader.cancel().catch(() => {}); } catch (_err) {}
+      }
       try { reader.releaseLock(); } catch (_err) {}
     }
   }

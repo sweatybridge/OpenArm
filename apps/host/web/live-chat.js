@@ -158,7 +158,9 @@
       if (!chatSessionSelect) return;
       const ctx = window.RebotChatContext;
       const index = readSessionIndex();
-      const curTitle = ctx.deriveSessionTitle(CHAT.uiLog, "Current session");
+      const curTitle = (ctx && typeof ctx.deriveSessionTitle === "function")
+        ? ctx.deriveSessionTitle(CHAT.uiLog, "Current session")
+        : "Current session";
       const entries = [{ id: CHAT.sessionId, title: curTitle }];
       for (const item of index) {
         if (item.sessionId === CHAT.sessionId) continue;
@@ -730,6 +732,9 @@
           localStorage.removeItem(CHAT_SESSION_PREFIX + CHAT.sessionId);
           localStorage.removeItem(CHAT_STORAGE_KEY);
         } catch (_e) {}
+        const idx = readSessionIndex().filter((item) => item.sessionId !== CHAT.sessionId);
+        writeSessionIndex(idx);
+        renderSessionPicker();
         if (!res.restoredPrompt) clearDraft(CHAT.sessionId);
       } else {
         saveChatNow();
@@ -825,11 +830,13 @@
     }
 
     function estimateTokens(messages) {
+      if (!window.RebotChatContext) return 0;
       const overhead = systemPrompt().length + agentToolsChars();
       return window.RebotChatContext.estimateTokens(messages, overhead);
     }
 
     function compactHistory(targetTokens, reason) {
+      if (!window.RebotChatContext) return { changed: false };
       const overhead = systemPrompt().length + agentToolsChars();
       const res = window.RebotChatContext.compactHistory(CHAT.history, {
         targetTokens: targetTokens,
@@ -1082,7 +1089,7 @@
       function done(verdict, note, chosen) {
         if (settled) return;
         applySettled(verdict, chosen);
-        const input = row.querySelector("input");
+        const input = row.querySelector("input.feedback-note");
         if (input) input.remove();
         if (line._uiEntry) {
           line._uiEntry.feedbackVerdict = verdict;
@@ -1092,9 +1099,10 @@
       }
       good.addEventListener("click", () => done("ok", "", good));
       bad.addEventListener("click", () => {
-        if (row.querySelector("input")) return;
+        if (row.querySelector("input.feedback-note")) return;
         const input = document.createElement("input");
         input.type = "text";
+        input.className = "feedback-note";
         input.placeholder = "what went wrong? (optional, Enter to save)";
         input.setAttribute("aria-label", "Optional note about the bad reply");
         row.appendChild(input);
@@ -2001,13 +2009,27 @@
       clearDraft(CHAT.sessionId);
       updateSendButton();
       let launched = false;
+      let userLine = null;
       try {
-        const userLine = pushChat("user", text);
+        userLine = pushChat("user", text);
         await new Promise((resolve) => requestAnimationFrame(resolve));
-        if (preAc.signal.aborted) return;
+        if (preAc.signal.aborted) {
+          removeChatLine(userLine);
+          return;
+        }
         const content = [{ type: "text", text: text }];
-        const frames = await grabFramesAsync();
-        if (preAc.signal.aborted) return;
+        let frames = [];
+        try {
+          frames = await grabFramesAsync();
+        } catch (err) {
+          removeChatLine(userLine);
+          pushChat("error", "frame capture failed: " + ((err && err.message) || String(err)));
+          return;
+        }
+        if (preAc.signal.aborted) {
+          removeChatLine(userLine);
+          return;
+        }
         frames.forEach((f) => content.push({ type: "image_url", image_url: { url: f.url } }));
         attachFramesPreview(userLine, frames);
         const primary = frames[0] || null;

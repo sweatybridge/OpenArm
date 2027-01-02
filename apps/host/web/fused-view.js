@@ -1701,19 +1701,39 @@
         : (topPan.x.toFixed(3) + "," + topPan.y.toFixed(3) + "," + topZoom.toFixed(4));
       let armSig = Array.isArray(armQ) ? armQ.map((v) => Number(v).toFixed(3)).join(",") : "";
       for (let i = 0; i < secArms.length; i += 1) {
-        const sq = secArms[i] && secArms[i].joints;
-        armSig += ";" + (secArms[i].id || i) + ":" + (Array.isArray(sq) ? sq.map((v) => Number(v).toFixed(3)).join(",") : "");
+        const sa = secArms[i];
+        if (!sa) continue;
+        const sq = sa.q;
+        const bp = sa.basePose;
+        const sCad = (armStyle === "cad" && cadRenderer && cadRenderer.getArmStatus)
+          ? cadRenderer.getArmStatus(sa.kind) : null;
+        armSig += ";" + (sa.armId || i) + ":" + (sa.isLive ? "1" : "0") + ":"
+          + (Array.isArray(sq) ? sq.map((v) => Number(v).toFixed(3)).join(",") : "")
+          + "@" + (Array.isArray(bp) ? bp.map((v) => Number(v).toFixed(3)).join(",") : "")
+          + (sCad ? ("#" + sCad.state + ":" + sCad.loaded + "/" + sCad.total) : "");
       }
       let mkSig = String(markers.length);
       for (let i = 0; i < markers.length; i += 1) {
-        const mt = markers[i] && markers[i].target && markers[i].target.tip;
-        mkSig += "|" + (mt ? (mt[0].toFixed(3) + "," + mt[1].toFixed(3) + "," + mt[2].toFixed(3)) : "")
-          + ":" + ((markers[i] && markers[i].vias && markers[i].vias.length) || 0);
+        const m = markers[i];
+        const mt = m && (m.tip || (m.target && m.target.tip));
+        const vias = m && (Array.isArray(m.via) ? m.via : (Array.isArray(m.vias) ? m.vias : null));
+        mkSig += "|" + (m && m.arm ? m.arm : "") + ":" + (m && m.action ? m.action : "") + ":"
+          + (mt ? (Number(mt[0]).toFixed(3) + "," + Number(mt[1]).toFixed(3) + "," + Number(mt[2]).toFixed(3)) : "");
+        if (vias && vias.length) {
+          mkSig += "~" + vias.length;
+          for (let j = 0; j < vias.length; j += 1) {
+            const vp = Array.isArray(vias[j]) ? vias[j] : (vias[j] && vias[j].tip);
+            if (vp && vp.length >= 3) {
+              mkSig += "," + Number(vp[0]).toFixed(3) + ":" + Number(vp[1]).toFixed(3) + ":" + Number(vp[2]).toFixed(3);
+            }
+          }
+        }
       }
       const hfSig = heightfield ? (heightfield.objects.length + ":" + heightfieldVer) : ("0:" + heightfieldVer);
       const clr = getInterArmReport();
       const clrSig = clr ? (String(clr.safe) + ":" + String(clr.min_clearance_m)) : "";
-      const frameSig = texSig + "|" + fusedCount + "|" + size.width + "x" + size.height + "|" + viewMode
+      const frameSig = texSig + "|" + fusedCount + "|" + size.width + "x" + size.height
+        + "@" + canvas.width + "x" + canvas.height + "|" + viewMode
         + "|" + camSig + "|" + height.toFixed(4) + "|" + String(getToolAxis() || "") + "|" + armStyle
         + "|" + (cadSt ? (cadSt.state + ":" + cadSt.loaded + "/" + cadSt.total) : "")
         + "|" + (showHeightfield ? 1 : 0)

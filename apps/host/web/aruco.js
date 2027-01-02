@@ -133,15 +133,23 @@
     const angle = Math.acos(cosine);
     if (angle < 1e-9) return [0, 0, 0];
     if (angle > Math.PI - 1e-6) {
-      // Near 180 degrees the antisymmetric part vanishes; use the diagonal.
+      // Near 180 degrees the antisymmetric part vanishes; recover signs from
+      // the symmetric off-diagonals anchored on the dominant diagonal element.
       const axis = [
         Math.sqrt(Math.max(0, (R[0][0] + 1) / 2)),
         Math.sqrt(Math.max(0, (R[1][1] + 1) / 2)),
         Math.sqrt(Math.max(0, (R[2][2] + 1) / 2)),
       ];
-      if (R[2][1] - R[1][2] < 0) axis[0] = -axis[0];
-      if (R[0][2] - R[2][0] < 0) axis[1] = -axis[1];
-      if (R[1][0] - R[0][1] < 0) axis[2] = -axis[2];
+      if (axis[0] >= axis[1] && axis[0] >= axis[2]) {
+        if (R[0][1] + R[1][0] < 0) axis[1] = -axis[1];
+        if (R[0][2] + R[2][0] < 0) axis[2] = -axis[2];
+      } else if (axis[1] >= axis[2]) {
+        if (R[0][1] + R[1][0] < 0) axis[0] = -axis[0];
+        if (R[1][2] + R[2][1] < 0) axis[2] = -axis[2];
+      } else {
+        if (R[0][2] + R[2][0] < 0) axis[0] = -axis[0];
+        if (R[1][2] + R[2][1] < 0) axis[1] = -axis[1];
+      }
       return scale(unit(axis), angle);
     }
     const axis = [

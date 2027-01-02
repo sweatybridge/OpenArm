@@ -129,18 +129,29 @@ def _parse_floats(text, default):
 
 
 def _cad_manifest_stamp(kind: str, urdf_path: Path) -> tuple:
-    """Cheap stat fingerprint of URDF + mesh dirs so partial-mesh manifests stay cached until files change."""
+    """Stat fingerprint of URDF + mesh files so manifests stay cached until any mesh or URDF changes."""
     try:
-        urdf_mtime = urdf_path.stat().st_mtime_ns
+        st_u = urdf_path.stat()
+        urdf_sig = (st_u.st_mtime_ns, st_u.st_size)
     except OSError:
-        urdf_mtime = -1
-    dir_mtimes = []
+        urdf_sig = (-1, -1)
+    mesh_sigs = []
     for d in _cad_mesh_dirs(kind):
         try:
-            dir_mtimes.append(d.stat().st_mtime_ns)
+            dir_entries = []
+            for entry in os.scandir(d):
+                if not entry.name.lower().endswith(".stl"):
+                    continue
+                try:
+                    st_f = entry.stat()
+                    dir_entries.append((entry.name, st_f.st_mtime_ns, st_f.st_size))
+                except OSError:
+                    dir_entries.append((entry.name, -1, -1))
+            dir_entries.sort()
+            mesh_sigs.append(tuple(dir_entries))
         except OSError:
-            dir_mtimes.append(-1)
-    return (urdf_mtime, tuple(dir_mtimes))
+            mesh_sigs.append(None)
+    return (urdf_sig, tuple(mesh_sigs))
 
 
 def _build_cad_manifest(arm_kind: str = "b601") -> dict:
@@ -263,7 +274,7 @@ def _build_cad_manifest(arm_kind: str = "b601") -> dict:
 
 async def handle_cad_manifest(request: web.Request) -> web.Response:
     arm = (request.query.get("arm", "b601") or "b601").strip().lower()
-    manifest = _build_cad_manifest(arm)
+    manifest = await asyncio.to_thread(_build_cad_manifest, arm)
     cached = _CAD_MANIFEST_CACHE.get(arm)
     if cached is not None and cached[2] is not None and cached[3] is not None:
         raw, etag = cached[2], cached[3]
@@ -350,9 +361,9 @@ def _load_static_asset(path: Path) -> tuple[str, bytes, bytes] | None:
     return etag, raw, gz
 
 
-def _static_text_response(request: web.Request, path: Path, content_type: str,
-                          missing_name: str) -> web.StreamResponse:
-    asset = _load_static_asset(path)
+async def _static_text_response(request: web.Request, path: Path, content_type: str,
+                                missing_name: str) -> web.StreamResponse:
+    asset = await asyncio.to_thread(_load_static_asset, path)
     if asset is None:
         return web.Response(text="%s is missing next to capture_server.py" % missing_name, status=500)
     etag, raw, gz = asset
@@ -370,11 +381,11 @@ async def handle_web_js(request: web.Request) -> web.StreamResponse:
     if name not in WEB_JS_ASSETS:
         raise web.HTTPNotFound()
     ctype = "text/css" if name.endswith(".css") else "text/javascript"
-    return _static_text_response(request, WEB_DIR / name, ctype, name)
+    return await _static_text_response(request, WEB_DIR / name, ctype, name)
 
 
 async def _page(request: web.Request, name: str) -> web.StreamResponse:
-    return _static_text_response(request, WEB_DIR / name, "text/html", name)
+    return await _static_text_response(request, WEB_DIR / name, "text/html", name)
 
 
 async def handle_file(request: web.Request) -> web.StreamResponse:

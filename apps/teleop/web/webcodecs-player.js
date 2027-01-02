@@ -100,10 +100,13 @@
       const hdr = parseChunkHeader(bytes);
       if (!hdr) return null;
 
-      if (hdr.frameId < this._currentId) {
+      const hasCurrent = this._currentId >= 0;
+      const diff = hasCurrent ? ((hdr.frameId - this._currentId) | 0) : 1;
+      const restarted = hasCurrent && hdr.isKey && hdr.frameId < 8 && this._currentId > 8;
+      if (hasCurrent && diff < 0 && !restarted) {
         return null; // stale packet from an already-superseded frame
       }
-      if (hdr.frameId > this._currentId) {
+      if (!hasCurrent || diff > 0 || restarted) {
         if (this._chunks !== null && this._received < this._meta.chunkCount) {
           this.droppedIncomplete += 1;
         }
@@ -209,7 +212,7 @@
         dec = new VideoDecoder({
           output: (videoFrame) => {
             try {
-              if (this._closed || this._decoder !== dec) return;
+              if (this._closed || this._decoder !== dec || !this.ctx) return;
               if (this.canvas.width !== videoFrame.displayWidth || this.canvas.height !== videoFrame.displayHeight) {
                 this.canvas.width = videoFrame.displayWidth;
                 this.canvas.height = videoFrame.displayHeight;
