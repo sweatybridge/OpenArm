@@ -214,6 +214,11 @@
       const camKey = cameraKey();
       const cam = cameraData(data, camKey);
       const calibration = cam.calibration || data.calibration;
+      // Prefer the host-measured turn (its sign is resolved from the tag);
+      // fall back to the page's turn() and then the frame shape.
+      const measured = cam.stream_turn && Number.isFinite(Number(cam.stream_turn.turns))
+        ? ((Math.round(Number(cam.stream_turn.turns)) % 4) + 4) % 4
+        : turn();
       let T = null;
       if (mode() === "fixed") {
         T = cam.T_base_cam;
@@ -225,11 +230,6 @@
         }
         status("locating the base tag in this frame", "");
         if (!videoTools) throw new Error("the video helpers are not loaded");
-        // Prefer the host-measured turn (its sign is resolved from the tag);
-        // fall back to the page's turn() and then the frame shape.
-        const measured = cam.stream_turn && Number.isFinite(Number(cam.stream_turn.turns))
-          ? ((Math.round(Number(cam.stream_turn.turns)) % 4) + 4) % 4
-          : turn();
         let applied = Number.isFinite(Number(measured))
           ? ((Math.round(Number(measured)) % 4) + 4) % 4
           : G.shapeTurn(calibration.image_size, [video.videoWidth, video.videoHeight]);
@@ -245,7 +245,7 @@
         }
       }
       return tipTarget(calibration, T, tap.u, tap.v, data.plane_z, tapHeight,
-        video.videoWidth, video.videoHeight, turn());
+        video.videoWidth, video.videoHeight, measured);
     }
 
     return { locate: locate, get config() { return configStore ? configStore.get() : null; } };

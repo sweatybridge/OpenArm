@@ -12,7 +12,7 @@
     let buffer = "";
 
     function feed(text) {
-      buffer += String(text || "").replace(/\r\n/g, "\n");
+      buffer = (buffer + String(text || "")).replace(/\r\n/g, "\n");
       const events = [];
       let cut;
       while ((cut = buffer.indexOf("\n\n")) >= 0) {
@@ -46,11 +46,19 @@
       return events;
     }
 
+    function flush() {
+      if (!buffer.trim()) {
+        buffer = "";
+        return [];
+      }
+      return feed("\n\n");
+    }
+
     function reset() {
       buffer = "";
     }
 
-    return { feed: feed, reset: reset };
+    return { feed: feed, flush: flush, reset: reset };
   }
 
   const api = { create: create };

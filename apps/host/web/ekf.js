@@ -129,6 +129,24 @@
     if (angle < 1e-8) {
       return [0.5 * (R[2][1] - R[1][2]), 0.5 * (R[0][2] - R[2][0]), 0.5 * (R[1][0] - R[0][1])];
     }
+    if (angle > Math.PI - 1e-6) {
+      const xx = Math.max(0, (R[0][0] + 1) / 2);
+      const yy = Math.max(0, (R[1][1] + 1) / 2);
+      const zz = Math.max(0, (R[2][2] + 1) / 2);
+      let ax = Math.sqrt(xx), ay = Math.sqrt(yy), az = Math.sqrt(zz);
+      if (ax >= ay && ax >= az) {
+        if (R[0][1] + R[1][0] < 0) ay = -ay;
+        if (R[0][2] + R[2][0] < 0) az = -az;
+      } else if (ay >= az) {
+        if (R[0][1] + R[1][0] < 0) ax = -ax;
+        if (R[1][2] + R[2][1] < 0) az = -az;
+      } else {
+        if (R[0][2] + R[2][0] < 0) ax = -ax;
+        if (R[1][2] + R[2][1] < 0) ay = -ay;
+      }
+      const n = Math.hypot(ax, ay, az) || 1;
+      return [(ax / n) * angle, (ay / n) * angle, (az / n) * angle];
+    }
     const factor = angle / (2 * Math.sin(angle));
     return [
       factor * (R[2][1] - R[1][2]),

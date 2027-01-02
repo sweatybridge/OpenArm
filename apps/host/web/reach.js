@@ -78,15 +78,18 @@
           s.src = "/ekf.js";
           s.async = true;
           s.onload = () => resolve(Boolean(window.RebotEkf));
-          s.onerror = () => resolve(false);
+          s.onerror = () => {
+            window.__rebotEkfPromise = null;
+            resolve(false);
+          };
           document.head.appendChild(s);
         });
       }
       window.__rebotEkfPromise.then((loaded) => {
         if (!loaded || !window.RebotEkf) return;
         useEkf = true;
+        if (livePose && !ekf) applyTagPose(livePose);
         if (visible && !isFixed()) {
-          requestMotionPermission();
           startMotion();
           draw();
         }
@@ -551,7 +554,7 @@
     }
 
     function requestMotionPermission() {
-      if (!useEkf) return;
+      if (POSE_FILTER !== "ekf") return;
       if (motionPermission !== "unknown") return;
       if (motionRequest) return;
       if (!window.DeviceMotionEvent) {
@@ -809,7 +812,7 @@
             applyTagPose(found.T_base_cam);
             livePose = found.T_base_cam;
             liveTagId = Number.isFinite(Number(found.id)) ? Number(found.id) : 0;
-            liveTagMode = (found.marker && found.marker.mode) || "";
+            liveTagMode = found.mode || (found.marker && found.marker.mode) || "";
             liveAt = Date.now();
             detectMisses = 0;
             lossLogged = false;

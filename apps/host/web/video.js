@@ -10,7 +10,7 @@
     const rect = video.getBoundingClientRect();
     const width = video.videoWidth;
     const height = video.videoHeight;
-    if (!width || !height) return null;
+    if (!width || !height || !rect.width || !rect.height) return null;
     const scale = Math.min(rect.width / width, rect.height / height);
     return {
       rect: rect,
@@ -89,10 +89,16 @@
   }
 
   async function grabBlob(video, type, quality) {
+    let mime = type;
+    let q = quality;
+    if (typeof type === "number" && quality === undefined) {
+      mime = "image/jpeg";
+      q = type;
+    }
     const canvas = drawFrame(video);
     const blob = await new Promise((resolve, reject) => {
       canvas.toBlob((value) => (value ? resolve(value) : reject(new Error("JPEG encode failed"))),
-        type || "image/jpeg", quality === undefined ? 0.95 : quality);
+        mime || "image/jpeg", q === undefined ? 0.95 : q);
     });
     return { blob: blob, width: canvas.width, height: canvas.height };
   }

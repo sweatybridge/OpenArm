@@ -497,6 +497,9 @@
     let tableTexUploaded = false;
     let tableQuadKey = "";
     const tableQuadBuf = new Float32Array(4 * 5);
+    const models = {};
+    const vboCache = new Map(); // url -> Promise<{ buffer, vertexCount, triCount } | null>
+
     if (gl) {
       glCanvas.addEventListener("webglcontextlost", (ev) => {
         ev.preventDefault();
@@ -505,6 +508,12 @@
         tableProgram = null;
         tableTexUploaded = false;
         tableQuadKey = "";
+        vboCache.clear();
+        for (const k of Object.keys(models)) {
+          models[k].parts = [];
+          models[k].state = "unavailable";
+          models[k].errorMsg = "WebGL context lost";
+        }
       });
       gl.clearColor(0, 0, 0, 0);
       gl.enable(gl.DEPTH_TEST);
@@ -522,12 +531,15 @@
         }
         return s;
       }
-      function linkProgram(vertSrc, fragSrc) {
+      function linkProgram(vertSrc, fragSrc, bindings) {
         const vs = compile(gl.VERTEX_SHADER, vertSrc);
         const fs = compile(gl.FRAGMENT_SHADER, fragSrc);
         const prog = gl.createProgram();
         gl.attachShader(prog, vs);
         gl.attachShader(prog, fs);
+        if (bindings) {
+          for (const [name, idx] of bindings) gl.bindAttribLocation(prog, idx, name);
+        }
         gl.linkProgram(prog);
         gl.deleteShader(vs);
         gl.deleteShader(fs);
@@ -537,7 +549,7 @@
         return prog;
       }
       try {
-        program = linkProgram(VERT_SRC, FRAG_SRC);
+        program = linkProgram(VERT_SRC, FRAG_SRC, [["aPos", 0], ["aNorm", 1]]);
         loc = {
           aPos: gl.getAttribLocation(program, "aPos"),
           aNorm: gl.getAttribLocation(program, "aNorm"),
@@ -552,7 +564,7 @@
         program = null;
       }
       try {
-        objProgram = linkProgram(OBJ_VERT_SRC, OBJ_FRAG_SRC);
+        objProgram = linkProgram(OBJ_VERT_SRC, OBJ_FRAG_SRC, [["aPos", 0], ["aNorm", 1], ["aCol", 2]]);
         objLoc = {
           aPos: gl.getAttribLocation(objProgram, "aPos"),
           aNorm: gl.getAttribLocation(objProgram, "aNorm"),
@@ -565,7 +577,7 @@
         objProgram = null;
       }
       try {
-        tableProgram = linkProgram(TABLE_VERT_SRC, TABLE_FRAG_SRC);
+        tableProgram = linkProgram(TABLE_VERT_SRC, TABLE_FRAG_SRC, [["aPos", 0], ["aUv", 1]]);
         tableLoc = {
           aPos: gl.getAttribLocation(tableProgram, "aPos"),
           aUv: gl.getAttribLocation(tableProgram, "aUv"),
@@ -583,9 +595,6 @@
         tableProgram = null;
       }
     }
-
-    const models = {};
-    const vboCache = new Map(); // url -> Promise<{ buffer, vertexCount, triCount } | null>
 
     function getModel(kind) {
       const k = String(kind || "b601").toLowerCase();
@@ -633,6 +642,7 @@
     }
 
     function fetchVbo(url) {
+      if (!gl || (gl.isContextLost && gl.isContextLost())) return Promise.resolve(null);
       if (vboCache.has(url)) return vboCache.get(url);
       const p = (async () => {
         try {
@@ -642,6 +652,10 @@
             return null;
           }
           const buf = await r.arrayBuffer();
+          if (!gl || (gl.isContextLost && gl.isContextLost())) {
+            vboCache.delete(url);
+            return null;
+          }
           const parsed = parseBinaryStl(buf);
           const vbo = gl.createBuffer();
           gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
@@ -850,6 +864,7 @@
       gl.vertexAttribPointer(tableLoc.aUv, 2, gl.FLOAT, false, tStride, 12);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       gl.disableVertexAttribArray(tableLoc.aUv);
+      gl.disableVertexAttribArray(tableLoc.aPos);
       return glCanvas;
     }
 
@@ -886,6 +901,8 @@
         gl.vertexAttribPointer(objLoc.aCol, 3, gl.FLOAT, false, oStride, 24);
         gl.drawArrays(gl.TRIANGLES, 0, objVertexCount);
         gl.disableVertexAttribArray(objLoc.aCol);
+        gl.disableVertexAttribArray(objLoc.aNorm);
+        gl.disableVertexAttribArray(objLoc.aPos);
       }
 
       if (canArm || readyExtras.length) {
@@ -902,8 +919,14 @@
           const m = models[String(entry.kind).toLowerCase()];
           drawModelParts(m, entry.q, entry.alpha, entry.basePose);
         }
+        gl.disableVertexAttribArray(loc.aNorm);
+        gl.disableVertexAttribArray(loc.aPos);
       }
       return glCanvas;
+    }
+
+    function hasArmGL() {
+      return Boolean(gl && program && !(gl.isContextLost && gl.isContextLost()));
     }
 
     return {
@@ -915,13 +938,14 @@
       getStatus: () => statusObj("b601"),
       getArmStatus: (kind) => statusObj(kind),
       isArmReady: (kind) => {
+        if (!hasArmGL()) return false;
         const m = models[String(kind || "b601").toLowerCase()];
         return Boolean(m && m.parts.length > 0);
       },
-      get hasWebGL() { return Boolean(gl && objProgram); },
-      get hasTableGL() { return Boolean(gl && tableProgram && tableVbo && tableTex); },
+      get hasWebGL() { return Boolean(gl && objProgram && !(gl.isContextLost && gl.isContextLost())); },
+      get hasTableGL() { return Boolean(gl && tableProgram && tableVbo && tableTex && !(gl.isContextLost && gl.isContextLost())); },
       get hasObjectMesh() { return objVertexCount > 0; },
-      get ready() { return getModel("b601").parts.length > 0; },
+      get ready() { return hasArmGL() && getModel("b601").parts.length > 0; },
       get manifest() { return getModel("b601").manifest; },
     };
   }

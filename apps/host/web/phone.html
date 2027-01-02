@@ -212,11 +212,13 @@ const markersContainer = $("#markers");
 const heightBadge = $("#heightBadge");
 
 const _urlCam = (new URLSearchParams(location.search).get("cam") || "").trim().toLowerCase();
+let _savedCam = "";
+try { _savedCam = localStorage.getItem("rebot.phone.cam") || ""; } catch (_e) {}
 const _initCam = (_urlCam === "cam2" || _urlCam === "2" || _urlCam === "phone2")
   ? "cam2"
   : ((_urlCam === "cam1" || _urlCam === "1" || _urlCam === "phone")
     ? "cam1"
-    : (localStorage.getItem("rebot.phone.cam") === "cam2" ? "cam2" : "cam1"));
+    : (_savedCam === "cam2" ? "cam2" : "cam1"));
 
 const state = {
   stream: null,
@@ -321,18 +323,19 @@ function setCameraMode(mode, announce) {
 }
 
 let healthTimer = 0;
+let healthInFlight = false;
 function scheduleHealth(delayMs) {
   if (healthTimer) clearTimeout(healthTimer);
+  if (document.visibilityState === "hidden") { healthTimer = 0; return; }
   healthTimer = setTimeout(healthLoop, delayMs);
 }
 
 async function healthLoop() {
   healthTimer = 0;
-  if (document.visibilityState === "hidden") return;
+  if (document.visibilityState === "hidden" || healthInFlight) return;
+  healthInFlight = true;
   try {
-    const opts = (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function")
-      ? { signal: AbortSignal.timeout(4000) } : {};
-    const response = await api("/health", opts);
+    const response = await api("/health", { timeoutMs: 4000 });
     const data = await response.json();
     state.health = data;
     // Follow the host's default once; after that the chip is in charge.
@@ -373,12 +376,11 @@ async function healthLoop() {
   } catch (error) {
     $("#serverDot").className = "dot";
     $("#serverText").textContent = "host unreachable";
+  } finally {
+    healthInFlight = false;
   }
   if (document.visibilityState !== "hidden") scheduleHealth(5000);
 }
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") scheduleHealth(0);
-});
 
 /* --------------------------------------------------------------- camera */
 
@@ -418,6 +420,9 @@ function renderChips() {
     }
   } else if (!state.pc) {
     liveButton.disabled = false;
+    if (liveButton.textContent === "Live preview: unavailable") {
+      liveButton.textContent = "Live preview: off";
+    }
   }
   const html = chips.join("");
   if (html === lastChipsHtml) return;
@@ -473,6 +478,24 @@ async function stopCamera() {
   log("camera stopped", "");
 }
 
+function waitForVideoSize(videoEl, ms) {
+  if (videoEl.videoWidth && videoEl.videoHeight) return Promise.resolve();
+  return new Promise((resolve) => {
+    const t = setTimeout(done, ms || 1500);
+    function done() {
+      clearTimeout(t);
+      videoEl.removeEventListener("loadedmetadata", check);
+      videoEl.removeEventListener("resize", check);
+      resolve();
+    }
+    function check() {
+      if (videoEl.videoWidth && videoEl.videoHeight) done();
+    }
+    videoEl.addEventListener("loadedmetadata", check);
+    videoEl.addEventListener("resize", check);
+  });
+}
+
 async function startCamera(autoPublish) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     log(secureHint(), "bad");
@@ -494,10 +517,11 @@ async function startCamera(autoPublish) {
     state.track = stream.getVideoTracks()[0];
     video.srcObject = stream;
     await video.play();
+    await waitForVideoSize(video, 1500);
     pinGeometry();
     await publishOrientation();
     hint.hidden = true;
-    markersOverlay.setEnabled(true);
+    markersOverlay.setEnabled(!state.calib);
     updateStartButton();
     startButton.textContent = "Stop streaming";
     startButton.classList.remove("primary");
@@ -516,11 +540,19 @@ async function startCamera(autoPublish) {
       }
     }
   } catch (error) {
+    if (state.stream) {
+      state.stream.getTracks().forEach((track) => track.stop());
+      state.stream = null;
+      state.track = null;
+      state.pinned = null;
+      video.srcObject = null;
+    }
     startButton.disabled = false;
     startButton.textContent = "Start streaming";
     startButton.classList.add("primary");
     startButton.classList.remove("stop");
     updateStartButton();
+    renderChips();
     log(escapeHtml(explain(error)), "bad");
   }
 }
@@ -642,6 +674,7 @@ async function toggleLock() {
 
 async function keepAwake() {
   if (!("wakeLock" in navigator)) return;
+  if (state.wake && !state.wake.released) return;
   try {
     state.wake = await navigator.wakeLock.request("screen");
   } catch (error) {
@@ -775,26 +808,18 @@ async function capture() {
   shotButton.disabled = true;
   shotButton.textContent = "Sending...";
   try {
-    const grabbed = await RebotVideo.grabBlob(video, 0.95);
+    const grabbed = await RebotVideo.grabBlob(video, "image/jpeg", 0.95);
     const meta = buildMeta(grabbed.width, grabbed.height);
     const form = new FormData();
     form.append("meta", JSON.stringify(meta));
     form.append("frame", grabbed.blob, "frame.jpg");
 
-    const response = await api("/capture", { method: "POST", body: form });
-    const text = await response.text();
-    let data = {};
-    try { data = JSON.parse(text); } catch (error) { /* plain-text error */ }
-    if (!response.ok) throw new Error(data.error || text.slice(0, 160) || ("server said " + response.status));
+    const ans = await RebotApi.postForm("/capture", form, () => state.token);
+    const data = ans.data || {};
+    if (!ans.ok) throw new Error(data.error || ("server said " + ans.status));
 
-    if (meta.purpose === "calib") {
-      state.calibCount += 1;
-      log("calibration shot " + state.calibCount + " saved as " + captureLink(data.id), "good");
-    } else if (meta.tap) {
-      log("saved " + captureLink(data.id) + " at (" + meta.tap.u + ", " + meta.tap.v + ") px", "good");
-    } else {
-      log("saved " + captureLink(data.id) + " with no tap; tap before capturing", "warn");
-    }
+    state.calibCount += 1;
+    log("calibration shot " + state.calibCount + " saved as " + captureLink(data.id), "good");
     renderChips();
   } catch (error) {
     log("capture failed: " + escapeHtml(explain(error)), "bad");
@@ -806,12 +831,27 @@ async function capture() {
 
 /* ----------------------------------------------------------------- live */
 
+async function deleteWhipSession(basePath, url, keepalive) {
+  if (!url) return;
+  const session = String(url).split("/").filter(Boolean).pop();
+  if (!session) return;
+  try {
+    await api(basePath + "/" + encodeURIComponent(session), {
+      method: "DELETE",
+      ...(keepalive ? { keepalive: true } : {}),
+    });
+  } catch (_err) { /* best effort */ }
+}
+
 async function startPublish() {
   if (!state.stream || state.pc) return;
   if (state.health && state.health.whip === "") throw new Error("live preview is disabled on the host");
   const pc = new RTCPeerConnection({ iceServers: [] });
+  const endpoint = whipEndpoint();
   state.pc = pc;
+  state.whipPath = endpoint;
   pc.onconnectionstatechange = () => {
+    if (state.pc !== pc) return;
     const value = pc.connectionState;
     liveButton.textContent = "Live preview: " + value;
     liveButton.classList.toggle("on", value === "connected");
@@ -819,28 +859,43 @@ async function startPublish() {
     if (value === "failed" || value === "closed") stopPublish();
     if (value === "failed") log("live preview failed: phone and host cannot reach each other (AP isolation?)", "bad");
   };
-  state.stream.getTracks().forEach((track) => pc.addTrack(track, state.stream));
-  await pc.setLocalDescription(await pc.createOffer());
-  await RebotApi.waitForIce(pc, 2500);
+  try {
+    state.stream.getTracks().forEach((track) => pc.addTrack(track, state.stream));
+    await pc.setLocalDescription(await pc.createOffer());
+    await RebotApi.waitForIce(pc, 2500);
+    if (state.pc !== pc) return;
 
-  const endpoint = whipEndpoint();
-  state.whipPath = endpoint;
-  const response = await api(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/sdp" },
-    body: pc.localDescription.sdp,
-  });
-  if (!response.ok) {
-    const detail = (await response.text()).slice(0, 160);
-    stopPublish();
-    throw new Error(endpoint + " " + response.status + ": " + detail);
+    const response = await api(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/sdp" },
+      body: pc.localDescription.sdp,
+    });
+    const loc = response.headers.get("Location");
+    if (state.pc !== pc) {
+      if (loc) deleteWhipSession(endpoint, loc, false);
+      return;
+    }
+    if (!response.ok) {
+      const detail = (await response.text()).slice(0, 160);
+      throw new Error(endpoint + " " + response.status + ": " + detail);
+    }
+    state.whipUrl = loc;
+    const answerSdp = await response.text();
+    if (state.pc !== pc) return;
+    await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+    log("publishing live preview to the host (" + state.cameraKey + " -> " + endpoint + ")", "good");
+  } catch (error) {
+    if (state.pc === pc) {
+      await stopPublish();
+    } else {
+      pc.onconnectionstatechange = null;
+      try { pc.close(); } catch (_err) {}
+    }
+    throw error;
   }
-  state.whipUrl = response.headers.get("Location");
-  await pc.setRemoteDescription({ type: "answer", sdp: await response.text() });
-  log("publishing live preview to the host (" + state.cameraKey + " -> " + endpoint + ")", "good");
 }
 
-async function stopPublish() {
+async function stopPublish(keepalive) {
   const pc = state.pc;
   const url = state.whipUrl;
   const basePath = state.whipPath || "/whip";
@@ -848,14 +903,12 @@ async function stopPublish() {
   state.whipUrl = null;
   liveButton.textContent = "Live preview: off";
   liveButton.classList.remove("on");
-  if (!pc) return;
-  try { pc.close(); } catch (error) { /* already closed */ }
-  if (url) {
-    const session = String(url).split("/").filter(Boolean).pop();
-    if (session) {
-      try { await api(basePath + "/" + encodeURIComponent(session), { method: "DELETE" }); } catch (error) { /* best effort */ }
-    }
+  renderChips();
+  if (pc) {
+    pc.onconnectionstatechange = null;
+    try { pc.close(); } catch (_err) { /* already closed */ }
   }
+  await deleteWhipSession(basePath, url, Boolean(keepalive));
 }
 
 async function togglePublish() {
@@ -1040,10 +1093,13 @@ async function triggerEmergencyStop() {
   try {
     const resp = await api("/stop", {
       method: "POST",
+      timeoutMs: 4000,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ arm: "all" }),
     });
-    const data = await resp.json().catch(() => ({}));
+    const text = await resp.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch (_e) { data = { error: text.trim().slice(0, 160) }; }
     if (!resp.ok || data.ok === false) {
       log("E-STOP FAILED (" + escapeHtml(data.error || ("HTTP " + resp.status))
         + ") — CUT POWER / USE PHYSICAL E-STOP!", "bad");
@@ -1072,18 +1128,14 @@ async function startSequence(options) {
   heightControl.setEnabled(false);
   updateStartButton();
   try {
-    const response = await api("/sequence", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        targets: targets,
-        options: state.topDown
-          ? { tool_axis: "x+", entry: "vertical" }
-          : { tool_axis: "current", entry: "front" },
-      }),
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || !data.ok) {
+    const seqAns = await RebotApi.postJson("/sequence", {
+      targets: targets,
+      options: state.topDown
+        ? { tool_axis: "x+", entry: "vertical" }
+        : { tool_axis: "current", entry: "front" },
+    }, () => state.token);
+    const data = seqAns.data || {};
+    if (!seqAns.ok || !data.ok) {
       if (!reverse && data.advice) {
         const note = applySequenceAdvice(data.advice);
         if (note) {
@@ -1091,7 +1143,7 @@ async function startSequence(options) {
           return;
         }
       }
-      throw new Error(data.error || ("sequence failed: " + response.status));
+      throw new Error(data.error || ("sequence failed: " + seqAns.status));
     }
     const plan = data.plan || {};
     const summary = plan.summary || {};
@@ -1110,14 +1162,10 @@ async function startSequence(options) {
     state.busyText = "Moving...";
     updateStartButton();
     log(prefix + "starting " + plan.id + " on the arm", "warn");
-    const answer = await api("/execute", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: plan.id }),
-    });
-    const result = await answer.json().catch(() => ({}));
-    if (!answer.ok || result.ok === false) {
-      throw new Error(result.error || ("execute failed: " + answer.status));
+    const execAns = await RebotApi.postJson("/execute", { id: plan.id }, () => state.token);
+    const result = execAns.data || {};
+    if (!execAns.ok || result.ok === false) {
+      throw new Error(result.error || ("execute failed: " + execAns.status));
     }
     log((reverse ? "undo finished: " : "arm finished: ") + plan.id, "good");
   } catch (error) {
@@ -1126,9 +1174,8 @@ async function startSequence(options) {
     state.busy = false;
     state.busyAction = "";
     state.busyText = "";
-    markersOverlay.setEnabled(true);
-    heightControl.setEnabled(true);
-    clearButton.disabled = false;
+    markersOverlay.setEnabled(Boolean(state.track && !state.calib));
+    heightControl.setEnabled(!state.calib);
     updateStartButton();
   }
 }
@@ -1206,28 +1253,35 @@ viaButton.addEventListener("click", () => {
   log(next ? "via mode: taps add pass-through points on the way to the last marker"
            : "via mode off: taps add markers again", "warn");
 });
+let switchingCamSlot = false;
 camSlotSeg.addEventListener("click", async (e) => {
   const btn = e.target.closest("button[data-cam]");
-  if (!btn || btn.dataset.cam === state.cameraKey) return;
+  if (!btn || btn.dataset.cam === state.cameraKey || switchingCamSlot) return;
   if (state.busy) {
     log("wait for the sequence to finish", "warn");
     return;
   }
-  const wasPublishing = Boolean(state.pc);
-  if (wasPublishing) await stopPublish();
-  state.cameraKey = btn.dataset.cam === "cam2" ? "cam2" : "cam1";
-  localStorage.setItem("rebot.phone.cam", state.cameraKey);
-  state.modeInitialized = false;
-  state.rigFingerprint = null;
-  updateStreamSlotChip();
-  if (window.RebotConfig) RebotConfig.invalidate();
-  if (state.pinned) await publishOrientation();
-  if (reachOverlay && reachOverlay.visible) reachOverlay.refresh();
-  log("stream slot set to " + state.cameraKey + " (" + whipEndpoint() + ")", "good");
-  if (wasPublishing) {
-    try { await startPublish(); } catch (error) {
-      log("live preview: " + escapeHtml(explain(error)), "warn");
+  switchingCamSlot = true;
+  try {
+    const wasPublishing = Boolean(state.pc);
+    if (wasPublishing) await stopPublish();
+    markersOverlay.clear();
+    state.cameraKey = btn.dataset.cam === "cam2" ? "cam2" : "cam1";
+    try { localStorage.setItem("rebot.phone.cam", state.cameraKey); } catch (_e) {}
+    state.modeInitialized = false;
+    state.rigFingerprint = null;
+    updateStreamSlotChip();
+    if (window.RebotConfig) RebotConfig.invalidate();
+    if (state.pinned) await publishOrientation();
+    if (reachOverlay && reachOverlay.visible) reachOverlay.refresh();
+    log("stream slot set to " + state.cameraKey + " (" + whipEndpoint() + ")", "good");
+    if (wasPublishing) {
+      try { await startPublish(); } catch (error) {
+        log("live preview: " + escapeHtml(explain(error)), "warn");
+      }
     }
+  } finally {
+    switchingCamSlot = false;
   }
 });
 // Which of the two ways in this phone uses. Handheld is the default: the tag on
@@ -1278,16 +1332,22 @@ liveButton.addEventListener("click", togglePublish);
 lockButton.addEventListener("click", toggleLock);
 
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") {
-    if (state.stream) keepAwake();
-    if (state.track && state.track.readyState === "ended") {
-      log("the camera stopped while the page was hidden; tap Restart camera", "warn");
-      startButton.textContent = "Restart camera";
-      state.track = null;
-      markersOverlay.setEnabled(false);
-      updateStartButton();
-    }
+  if (document.visibilityState === "hidden") {
+    if (healthTimer) { clearTimeout(healthTimer); healthTimer = 0; }
+    return;
   }
+  scheduleHealth(0);
+  if (state.track && state.track.readyState === "ended") {
+    stopCamera().then(() => {
+      startButton.textContent = "Restart camera";
+      log("the camera stopped while the page was hidden; tap Restart camera", "warn");
+    });
+  } else if (state.stream) {
+    keepAwake();
+  }
+});
+window.addEventListener("pagehide", () => {
+  if (state.pc || state.whipUrl) stopPublish(true);
 });
 
 initToken();

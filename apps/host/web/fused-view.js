@@ -511,6 +511,8 @@
           cachedCssSize = { width: cr.width, height: cr.height };
         }
       }).observe(canvas);
+    } else if (typeof window !== "undefined") {
+      window.addEventListener("resize", () => { cachedCssSize = null; });
     }
 
     function sizeCanvas() {
@@ -1622,7 +1624,7 @@
       ctx.restore();
     }
 
-    let lastTexAt = 0;
+    let lastTexAt = -1e9;
     let lastTexSig = "";
     let lastFusedCount = 0;
     let interactiveUntil = 0;
@@ -1655,11 +1657,16 @@
       const cams = getCameras() || [];
       const bounds = activeBounds();
 
-      // Only re-fuse video texture at <=20 Hz and when camera frames or settings actually advance.
-      let texSig = sourceFilter + "|" + planeZ.toFixed(3);
+      // Only re-fuse video texture at <=20 Hz and when camera frames, poses, turns, or bounds change.
+      let texSig = sourceFilter + "|" + planeZ.toFixed(3) + "|"
+        + bounds.xMin.toFixed(2) + "," + bounds.xMax.toFixed(2) + ","
+        + bounds.yMin.toFixed(2) + "," + bounds.yMax.toFixed(2);
       for (let i = 0; i < cams.length; i += 1) {
-        const v = cams[i] && cams[i].video;
-        texSig += "|" + (v && v.videoWidth ? v.currentTime.toFixed(3) : "0");
+        const c = cams[i];
+        const v = c && c.video;
+        texSig += "|" + (v && v.videoWidth ? v.currentTime.toFixed(3) : "0")
+          + ":" + (c && c.turn !== undefined ? c.turn : "")
+          + ":" + (c && c.T ? poseSignature(c.T) : "");
       }
       if ((tNow - lastTexAt) >= 48 && (texSig !== lastTexSig || lastFusedCount === 0)) {
         lastFusedCount = fuseTableTexture(cams, planeZ);
@@ -1865,6 +1872,7 @@
       },
       setSource: function (src) {
         sourceFilter = (src === "cam1" || src === "cam2") ? src : "fused";
+        lastTexSig = "";
       },
       setArmStyle: function (style) {
         armStyle = style === "urdf" ? "urdf" : "cad";

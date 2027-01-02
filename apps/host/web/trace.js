@@ -25,7 +25,13 @@
   const sentFrames = new Map();   // sha256 -> 1, insertion-ordered for eviction
 
   function init(options) {
-    session = String((options && options.session) || "");
+    const nextSession = String((options && options.session) || "");
+    if (session && nextSession !== session) {
+      if (queue.length) flush();
+      pseq = 0;
+      sentFrames.clear();
+    }
+    session = nextSession;
     token = (options && options.token) || (() => "");
     window.addEventListener("pagehide", flushOnHide);
   }
@@ -81,16 +87,25 @@
 
   function flushOnHide() {
     if (!session || !queue.length) return;
-    const batch = take();
-    const body = JSON.stringify({ session: session, events: batch });
     const value = typeof token === "function" ? token() : token;
-    if (!value && navigator.sendBeacon) {
-      navigator.sendBeacon("/trace", new Blob([body], { type: "application/json" }));
-      return;
+    const reqHeaders = headers(true);
+    while (queue.length) {
+      const batch = take().map((ev) => {
+        if (ev && typeof ev.frame === "string" && ev.frame.length > 32768) {
+          return Object.assign({}, ev, { frame: null, frame_omitted_on_hide: true });
+        }
+        return ev;
+      });
+      const body = JSON.stringify({ session: session, events: batch });
+      if (!value && navigator.sendBeacon) {
+        navigator.sendBeacon("/trace", new Blob([body], { type: "application/json" }));
+      } else {
+        // keepalive lets the request outlive the page; headers carry the token.
+        fetch("/trace", { method: "POST", headers: reqHeaders, body: body,
+                          cache: "no-store", keepalive: true }).catch(() => {});
+      }
     }
-    // keepalive lets the request outlive the page; headers carry the token.
-    fetch("/trace", { method: "POST", headers: headers(true), body: body,
-                      cache: "no-store", keepalive: true }).catch(() => {});
+    if (timer) { clearTimeout(timer); timer = 0; }
   }
 
   async function sha256Hex(bytes) {

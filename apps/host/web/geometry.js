@@ -80,6 +80,23 @@
     const cosine = Math.max(-1, Math.min(1, (error[0][0] + error[1][1] + error[2][2] - 1) / 2));
     const angle = Math.acos(cosine);
     if (angle < 1e-9) return [0, 0, 0];
+    if (angle > Math.PI - 1e-6) {
+      let ax = Math.sqrt(Math.max(0, (error[0][0] + 1) / 2));
+      let ay = Math.sqrt(Math.max(0, (error[1][1] + 1) / 2));
+      let az = Math.sqrt(Math.max(0, (error[2][2] + 1) / 2));
+      if (ax >= ay && ax >= az) {
+        if (error[0][1] + error[1][0] < 0) ay = -ay;
+        if (error[0][2] + error[2][0] < 0) az = -az;
+      } else if (ay >= az) {
+        if (error[0][1] + error[1][0] < 0) ax = -ax;
+        if (error[1][2] + error[2][1] < 0) az = -az;
+      } else {
+        if (error[0][2] + error[2][0] < 0) ax = -ax;
+        if (error[1][2] + error[2][1] < 0) ay = -ay;
+      }
+      const n = Math.hypot(ax, ay, az) || 1;
+      return [(ax / n) * angle, (ay / n) * angle, (az / n) * angle];
+    }
     const axis = [
       (error[2][1] - error[1][2]) / (2 * Math.sin(angle)),
       (error[0][2] - error[2][0]) / (2 * Math.sin(angle)),

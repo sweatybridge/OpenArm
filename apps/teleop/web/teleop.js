@@ -206,17 +206,17 @@
 
     async open() {
       await this.port.open({ baudRate: this.baudRate });
-      this._writer = this.port.writable.getWriter();
-      this._reader = this.port.readable.getReader();
       this._pendingRead = null;
-      if (typeof this.port.addEventListener === "function") {
-        this._disconnectHandler = () => {
-          this._closed = true;
-          if (this._onDisconnect) this._onDisconnect();
-        };
-        this.port.addEventListener("disconnect", this._disconnectHandler);
-      }
       try {
+        this._writer = this.port.writable.getWriter();
+        this._reader = this.port.readable.getReader();
+        if (typeof this.port.addEventListener === "function") {
+          this._disconnectHandler = () => {
+            this._closed = true;
+            if (this._onDisconnect) this._onDisconnect();
+          };
+          this.port.addEventListener("disconnect", this._disconnectHandler);
+        }
         await this.disableTorque();
         this.calibration = await this.readCalibrationFromEeprom();
       } catch (err) {
@@ -227,30 +227,37 @@
 
     async close() {
       this._closed = true;
-      if (this._disconnectHandler && typeof this.port.removeEventListener === "function") {
+      const disconnectHandler = this._disconnectHandler;
+      const reader = this._reader;
+      const writer = this._writer;
+      this._disconnectHandler = null;
+      this._onDisconnect = null;
+      this._reader = null;
+      this._writer = null;
+      this._pendingRead = null;
+      this._rxBuf = EMPTY_U8;
+      if (disconnectHandler && typeof this.port.removeEventListener === "function") {
         try {
-          this.port.removeEventListener("disconnect", this._disconnectHandler);
+          this.port.removeEventListener("disconnect", disconnectHandler);
         } catch {
           // ignore
         }
       }
-      this._disconnectHandler = null;
-      this._onDisconnect = null;
-      if (this._reader) {
+      if (reader) {
         try {
-          await this._reader.cancel();
+          await reader.cancel();
         } catch {
           // ignore close race
         }
         try {
-          this._reader.releaseLock();
+          reader.releaseLock();
         } catch {
           // ignore release race
         }
       }
       try {
-        if (this._writer) {
-          this._writer.releaseLock();
+        if (writer) {
+          writer.releaseLock();
         }
       } catch {
         // ignore close race
@@ -260,10 +267,6 @@
       } catch {
         // ignore already-closed port
       }
-      this._reader = null;
-      this._writer = null;
-      this._pendingRead = null;
-      this._rxBuf = new Uint8Array(0);
     }
 
     async _write(bytes) {
@@ -308,7 +311,11 @@
         const rem = deadline - performance.now();
         if (rem <= 0) break;
         const res = await this._nextChunk(rem);
-        if (res.timeout || res.done) break;
+        if (res.done) {
+          this._closed = true;
+          break;
+        }
+        if (res.timeout) break;
         if (res.value && res.value.length) {
           const merged = new Uint8Array(this._rxBuf.length + res.value.length);
           merged.set(this._rxBuf, 0);
@@ -518,13 +525,21 @@
     };
 
     let closed = false;
-    const fireClose = () => {
-      if (closed) return;
+    const cleanupPeer = () => {
       closed = true;
       channel.onmessage = null;
       channel.onclose = null;
       pc.onconnectionstatechange = null;
       closeVideo();
+      try {
+        pc.close();
+      } catch {
+        // ignore close error
+      }
+    };
+    const fireClose = () => {
+      if (closed) return;
+      cleanupPeer();
       onClose();
     };
 
@@ -541,7 +556,12 @@
         // ignore malformed telemetry
       }
     };
-    channel.onclose = fireClose;
+
+    const authHeaders = () => {
+      const h = { "Content-Type": "application/json" };
+      if (token) h["X-Rebot-Token"] = token;
+      return h;
+    };
 
     try {
       const offer = await pc.createOffer();
@@ -562,11 +582,9 @@
         });
       }
 
-      const headers = { "Content-Type": "application/json" };
-      if (token) headers["X-Rebot-Token"] = token;
       const resp = await fetch("/teleop/webrtc/offer", {
         method: "POST",
-        headers,
+        headers: authHeaders(),
         signal: timeoutSignal(10000),
         body: JSON.stringify({
           sdp: pc.localDescription.sdp,
@@ -591,6 +609,7 @@
           const timer = setTimeout(() => settle(reject, new Error("DataChannel open timeout")), 10000);
           channel.addEventListener("open", () => settle(resolve), { signal: ac.signal });
           channel.addEventListener("error", () => settle(reject, new Error("DataChannel error")), { signal: ac.signal });
+          channel.addEventListener("close", () => settle(reject, new Error("DataChannel closed during handshake")), { signal: ac.signal });
           pc.addEventListener("connectionstatechange", () => {
             if (pc.connectionState === "failed" || pc.connectionState === "closed") {
               settle(reject, new Error(`WebRTC connection ${pc.connectionState}`));
@@ -598,6 +617,7 @@
           }, { signal: ac.signal });
         });
       }
+      channel.onclose = fireClose;
       pc.onconnectionstatechange = () => {
         if (["failed", "closed", "disconnected"].includes(pc.connectionState)) {
           fireClose();
@@ -606,12 +626,6 @@
 
       const peerId = answer.peer_id || "";
       let seq = 0;
-
-      const authHeaders = () => {
-        const h = { "Content-Type": "application/json" };
-        if (token) h["X-Rebot-Token"] = token;
-        return h;
-      };
 
       return {
         transport: "webrtc",
@@ -661,7 +675,7 @@
           return sendTeleopStop({ token, peerId, sessionId, emergency });
         },
         sendPose(q, clutch = false, sessionId = "") {
-          if (channel.readyState !== "open") return false;
+          if (closed || channel.readyState !== "open") return false;
           seq += 1;
           const msg = { seq, t_ms: Date.now(), q, clutch };
           if (sessionId) msg.session_id = sessionId;
@@ -669,25 +683,11 @@
           return true;
         },
         stop() {
-          closed = true;
-          channel.onmessage = null;
-          channel.onclose = null;
-          pc.onconnectionstatechange = null;
-          closeVideo();
-          pc.close();
+          cleanupPeer();
         },
       };
     } catch (err) {
-      closed = true;
-      channel.onmessage = null;
-      channel.onclose = null;
-      pc.onconnectionstatechange = null;
-      closeVideo();
-      try {
-        pc.close();
-      } catch {
-        // ignore close error
-      }
+      cleanupPeer();
       throw err;
     }
   }
@@ -696,19 +696,24 @@
    * Reliable HTTP stop / E-Stop request shared by both the WebRTC peer wrapper
    * and the page-level E-Stop / pagehide fallback.
    */
-  async function sendTeleopStop({ token = "", peerId = "", sessionId = "", emergency = false } = {}) {
+  async function sendTeleopStop({ token = "", peerId = "", sessionId = "", emergency = false, timeoutMs = 15000 } = {}) {
     const headers = { "Content-Type": "application/json" };
     if (token) headers["X-Rebot-Token"] = token;
     const payload = emergency
       ? { emergency: true }
       : { ...(peerId ? { peer_id: peerId } : {}), ...(sessionId ? { session_id: sessionId } : {}) };
     try {
-      const resp = await fetch("/teleop/stop", {
+      const fetchOpts = {
         method: "POST",
         headers,
         body: JSON.stringify(payload),
         keepalive: true,
-      });
+      };
+      if (timeoutMs > 0) {
+        const sig = timeoutSignal(timeoutMs);
+        if (sig) fetchOpts.signal = sig;
+      }
+      const resp = await fetch("/teleop/stop", fetchOpts);
       let doc = null;
       try {
         doc = await resp.json();
@@ -773,6 +778,8 @@
       );
     }
     let running = true;
+    let started = false;
+    let usbDisconnected = false;
     let sessionId = "";
     let claimed = null;
     let inFlightRelease = null;
@@ -802,10 +809,15 @@
     }
 
     bus.setDisconnectListener(() => {
-      if (running) {
-        onError(new Error("SO-101 leader USB cable disconnected"));
-        stop({ emergency: false, notifyServer: true });
+      if (!running) return;
+      onError(new Error("SO-101 leader USB cable disconnected"));
+      if (!started) {
+        usbDisconnected = true;
+        running = false;
+        peer.releaseControl({ sessionId: "", emergency: false }).catch(() => {});
+        return;
       }
+      stop({ emergency: false, notifyServer: true });
     });
 
     try {
@@ -821,7 +833,7 @@
     // If the leader USB cable was unplugged, the peer closed, or connect was canceled
     // while POST /teleop/start was in flight, immediately release the newly created lease.
     if (!running || !peer.isOpen() || isCancelled()) {
-      const wasCanceled = Boolean(isCancelled());
+      const wasCanceled = !usbDisconnected && Boolean(isCancelled());
       const peerClosed = !peer.isOpen();
       running = false;
       bus.setDisconnectListener(null);
@@ -840,6 +852,7 @@
       }
       throw err;
     }
+    started = true;
 
     const periodMs = Math.max(10, Math.round(1000 / Math.max(10, Math.min(100, hz))));
 

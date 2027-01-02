@@ -501,26 +501,24 @@
   function repairDanglingToolCalls(messages, reason) {
     const errMsg = reason || "interrupted by page refresh";
     const out = [];
-    const seenCalls = new Set();
     let i = 0;
     while (i < messages.length) {
       const msg = messages[i];
       if (!msg) { i += 1; continue; }
       if (msg.role === "tool") {
-        // Drop orphaned tool results with no preceding matching assistant tool_call
-        if (seenCalls.has(msg.tool_call_id)) out.push(msg);
+        // Any role==="tool" reached here did not immediately follow its matching
+        // assistant tool_calls message (those are consumed below), so it is orphaned.
         i += 1;
         continue;
       }
       out.push(msg);
       if (msg.role === "assistant" && Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
         const expected = msg.tool_calls.map((c) => c.id);
-        expected.forEach((id) => seenCalls.add(id));
         const answered = new Set();
         let j = i + 1;
         while (j < messages.length && messages[j] && messages[j].role === "tool") {
           const tid = messages[j].tool_call_id;
-          if (expected.includes(tid)) {
+          if (expected.includes(tid) && !answered.has(tid)) {
             out.push(messages[j]);
             answered.add(tid);
           }
@@ -803,7 +801,8 @@
         const items = [];
         for (const s of skills || []) {
           if (!q || String(s.name || "").toLowerCase().includes(q) || String(s.skill_id || "").toLowerCase().includes(q)) {
-            items.push({ label: "/run " + s.name, insert: "/run " + s.name, desc: "skill · " + (s.marker_count || 0) + " marker(s)", replaceAll: true });
+            const cnt = s.target_count ?? s.marker_count ?? 0;
+            items.push({ label: "/run " + s.name, insert: "/run " + s.name, desc: "skill · " + cnt + " marker(s)", replaceAll: true });
           }
         }
         for (const t of tasks || []) {
@@ -825,10 +824,11 @@
       const items = [];
       for (const s of skills || []) {
         if (!q || String(s.name || "").toLowerCase().includes(q) || String(s.skill_id || "").toLowerCase().includes(q)) {
+          const cnt = s.target_count ?? s.marker_count ?? 0;
           items.push({
             label: "@" + s.name,
             insert: prefix + "run saved skill \"" + s.name + "\" ",
-            desc: "skill · " + (s.marker_count || 0) + " marker(s)",
+            desc: "skill · " + cnt + " marker(s)",
             replaceAll: true,
           });
         }
@@ -923,7 +923,9 @@
     for (let i = 0; i < srcHistory.length; i += 1) {
       if (isRealUserTurn(srcHistory[i])) histUserIndices.push(i);
     }
-    const compactedTurns = Math.max(0, uiUserIndices.length - histUserIndices.length);
+    // Tail-align user turns so truncation on either history (compaction) or
+    // uiLog (200-entry cap) maps UI turn r to the matching history turn.
+    const turnOffset = uiUserIndices.length - histUserIndices.length;
 
     let newHistory = srcHistory;
     let newUi = srcUi;
@@ -935,7 +937,7 @@
         restoredPrompt = String(target.text || "");
       }
       const r = uiUserIndices.filter((uIdx) => uIdx < idx).length;
-      const hOrd = r - compactedTurns;
+      const hOrd = r - turnOffset;
       newUi = srcUi.slice(0, idx);
       if (hOrd <= 0) {
         newHistory = [];
@@ -948,7 +950,7 @@
       const nextUiUser = uiUserIndices.find((uIdx) => uIdx > idx);
       if (nextUiUser !== undefined) {
         const r = uiUserIndices.indexOf(nextUiUser);
-        const hOrd = r - compactedTurns;
+        const hOrd = r - turnOffset;
         if (hOrd <= 0) {
           newHistory = [];
           resetCompaction = true;
@@ -963,7 +965,7 @@
           ? uiUserIndices[r + 1]
           : srcUi.length;
         newUi = srcUi.slice(0, idx).concat(srcUi.slice(nextUiUser));
-        const hOrd = r - compactedTurns;
+        const hOrd = r - turnOffset;
         if (hOrd >= 0 && hOrd < histUserIndices.length) {
           const hStart = histUserIndices[hOrd];
           const hEnd = (hOrd + 1 < histUserIndices.length)

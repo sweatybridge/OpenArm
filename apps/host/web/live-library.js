@@ -73,7 +73,7 @@
       if (stopBtn) stopBtn.hidden = !showStop;
     }
 
-    function previewTargetsOnStage(targets, options) {
+    function previewTargetsOnStage(targets, options, defaultArm) {
       const markersOverlay = getMarkersOverlay();
       markersOverlay.clear();
       if (options && options.tool_axis) {
@@ -85,14 +85,14 @@
       for (const tgt of targets || []) {
         const tip = tgt.tip || tgt.point;
         if (!Array.isArray(tip) || tip.length !== 3) continue;
-        const meta = {};
-        if (tgt.action) meta.action = tgt.action;
-        if (tgt.yaw_deg !== undefined) meta.yaw_deg = tgt.yaw_deg;
-        if (tgt.close_width_mm !== undefined) meta.close_width_mm = tgt.close_width_mm;
+        const meta = Object.assign({}, tgt);
+        if (!meta.arm && defaultArm) meta.arm = defaultArm;
         const placed = markersOverlay.addTip(tip, meta, Array.isArray(tgt.pixel) ? tgt.pixel : null);
         if (placed && placed.ok && Array.isArray(tgt.via)) {
           for (const vp of tgt.via) {
-            if (Array.isArray(vp) && vp.length === 3) markersOverlay.addViaTip(vp, null);
+            if (Array.isArray(vp) && vp.length === 3) {
+              markersOverlay.addViaTip(vp, null, meta.arm ? { arm: meta.arm } : undefined);
+            }
           }
         }
       }
@@ -102,7 +102,7 @@
 
     function previewSkill(skill) {
       const spec = skill && skill.spec ? skill.spec : {};
-      previewTargetsOnStage(spec.targets || [], spec.options || {});
+      previewTargetsOnStage(spec.targets || [], spec.options || {}, skill && skill.arm_id);
     }
 
     function previewSteps(steps) {
@@ -115,7 +115,9 @@
         if (!firstOpts.tool_axis && sk.spec.options) firstOpts = sk.spec.options;
         const rep = Math.max(1, Number(step.repeat) || 1);
         for (let r = 0; r < rep; r += 1) {
-          for (const t of sk.spec.targets || []) combined.push(t);
+          for (const t of sk.spec.targets || []) {
+            combined.push(sk.arm_id && !t.arm ? Object.assign({ arm: sk.arm_id }, t) : t);
+          }
         }
       }
       previewTargetsOnStage(combined, firstOpts);
@@ -313,8 +315,19 @@
             bDel.textContent = "×";
             bDel.title = "Delete skill";
             bDel.addEventListener("click", async () => {
-              const r = await api("/library/skills/" + encodeURIComponent(sk.skill_id), { method: "DELETE" });
-              if (r.ok) await fetchLibrary();
+              if (bDel.disabled) return;
+              bDel.disabled = true;
+              try {
+                const r = await api("/library/skills/" + encodeURIComponent(sk.skill_id), { method: "DELETE" });
+                if (!r.ok) throw new Error("delete failed: " + r.status);
+                const beforeLen = LIB.draftSteps.length;
+                LIB.draftSteps = LIB.draftSteps.filter((s) => s.skill_id !== sk.skill_id);
+                if (LIB.draftSteps.length !== beforeLen) saveLibraryDraft();
+                await fetchLibrary();
+              } catch (err) {
+                setLibRunStatus("Delete skill failed: " + (err && err.message || err), "bad", false);
+                bDel.disabled = false;
+              }
             });
             acts.append(bPrev, bRun, bAdd, bDel);
             card.append(top, acts);
@@ -370,8 +383,16 @@
             bDel.textContent = "×";
             bDel.title = "Delete task";
             bDel.addEventListener("click", async () => {
-              const r = await api("/library/tasks/" + encodeURIComponent(tk.task_id), { method: "DELETE" });
-              if (r.ok) await fetchLibrary();
+              if (bDel.disabled) return;
+              bDel.disabled = true;
+              try {
+                const r = await api("/library/tasks/" + encodeURIComponent(tk.task_id), { method: "DELETE" });
+                if (!r.ok) throw new Error("delete failed: " + r.status);
+                await fetchLibrary();
+              } catch (err) {
+                setLibRunStatus("Delete task failed: " + (err && err.message || err), "bad", false);
+                bDel.disabled = false;
+              }
             });
             acts.append(bPrev, bRun, bDel);
             card.append(nm, meta, acts);
@@ -417,28 +438,37 @@
           saveLibraryDraft();
         });
       }
-      if ($("#taskSaveBtn")) {
-        $("#taskSaveBtn").addEventListener("click", async () => {
+      const saveTaskBtn = $("#taskSaveBtn");
+      if (saveTaskBtn) {
+        saveTaskBtn.addEventListener("click", async () => {
+          if (saveTaskBtn.disabled) return;
           const name = ($("#taskNameInput") && $("#taskNameInput").value || "").trim();
           if (!name) { setLibRunStatus("Enter a task name first", "bad", false); return; }
           if (!LIB.draftSteps.length) { setLibRunStatus("Add at least one skill step first", "bad", false); return; }
           const mode = ($("#taskModeSelect") && $("#taskModeSelect").value) || "sequential";
           const stopOnErr = Boolean($("#taskStopOnErr") && $("#taskStopOnErr").checked);
-          const resp = await api("/library/tasks", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ name: name, mode: mode, stop_on_error: stopOnErr, steps: LIB.draftSteps }),
-          });
-          const data = await resp.json().catch(() => ({}));
-          if (!resp.ok || !data.ok) {
-            setLibRunStatus(data.error || ("save task failed: " + resp.status), "bad", false);
-            return;
+          saveTaskBtn.disabled = true;
+          try {
+            const resp = await api("/library/tasks", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ name: name, mode: mode, stop_on_error: stopOnErr, steps: LIB.draftSteps }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data.ok) {
+              setLibRunStatus(data.error || ("save task failed: " + resp.status), "bad", false);
+              return;
+            }
+            $("#taskNameInput").value = "";
+            LIB.draftSteps = [];
+            saveLibraryDraft();
+            setLibRunStatus("Saved task '" + data.task.name + "'", "good", false);
+            await fetchLibrary();
+          } catch (err) {
+            setLibRunStatus("Save task failed: " + (err && err.message || err), "bad", false);
+          } finally {
+            saveTaskBtn.disabled = false;
           }
-          $("#taskNameInput").value = "";
-          LIB.draftSteps = [];
-          saveLibraryDraft();
-          setLibRunStatus("Saved task '" + data.task.name + "'", "good", false);
-          await fetchLibrary();
         });
       }
       if ($("#saveSkillFooter")) {

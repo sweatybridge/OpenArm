@@ -155,6 +155,7 @@
   let activeControl = null;
   let peerConnecting = false;
   let controlConnecting = false;
+  let controlReleasing = false;
   let trackingEnabled = false;
   let autoEngagePending = false;
   let controlGen = 0;
@@ -207,18 +208,20 @@
   function renderControls() {
     const heldByOther = isHeldByOther();
     armWrap.hidden = !webSerialSupported;
-    armSelect.disabled = !webSerialSupported || controlConnecting || Boolean(activeControl);
-    watchBtn.disabled = peerConnecting || Boolean(activeControl);
+    armSelect.disabled = !webSerialSupported || controlConnecting || controlReleasing || Boolean(activeControl);
+    watchBtn.disabled = peerConnecting || controlConnecting || controlReleasing || Boolean(activeControl);
     watchBtn.classList.toggle("on", Boolean(activePeer));
     watchBtn.textContent = peerConnecting
       ? "Connecting video..."
       : (activePeer ? "Disconnect Video" : "Watch Video");
 
     connectBtn.hidden = !webSerialSupported;
-    connectBtn.disabled = !webSerialSupported || controlConnecting || peerConnecting || heldByOther;
+    connectBtn.disabled = !webSerialSupported || controlConnecting || controlReleasing || peerConnecting || heldByOther;
     connectBtn.classList.toggle("on", Boolean(activeControl));
     if (controlConnecting) {
       connectBtn.textContent = "Connecting leader...";
+    } else if (controlReleasing) {
+      connectBtn.textContent = "Disconnecting leader...";
     } else if (activeControl) {
       connectBtn.textContent = `Disconnect Leader (${activeControl.arm})`;
     } else if (heldByOther) {
@@ -240,8 +243,14 @@
   }
 
   function clearLocalControl() {
+    controlGen += 1;
     const c = activeControl;
     activeControl = null;
+    pendingTelem = null;
+    if (telemRaf) {
+      cancelAnimationFrame(telemRaf);
+      telemRaf = 0;
+    }
     disengageTracking();
     if (c) c.stop({ notifyServer: false });
   }
@@ -312,12 +321,13 @@
     hudVideo.className = "pill mono";
   }
 
-  function sendHttpStop({ sessionId = "", peerId = "", emergency = false } = {}) {
+  function sendHttpStop({ sessionId = "", peerId = "", emergency = false, timeoutMs = 15000 } = {}) {
     return window.RebotTeleop.sendTeleopStop({
       token: tokenInput.value.trim(),
       peerId,
       sessionId,
       emergency,
+      timeoutMs,
     });
   }
 
@@ -340,7 +350,9 @@
     if (msg.reason === "emergency_stop") {
       if (!hasEstopFailedBanner()) setStatus("E-Stop triggered", "bad");
     } else if (msg.reason === "fault") {
-      setStatus(msg.detail ? `arm fault: ${msg.detail}` : "arm fault — control released", "bad");
+      if (!hasEstopFailedBanner()) {
+        setStatus(msg.detail ? `arm fault: ${msg.detail}` : "arm fault — control released", "bad");
+      }
     } else if (!hasEstopFailedBanner()) {
       setStatus(defaultText, defaultCls);
     }
@@ -424,11 +436,17 @@
   async function ensurePeer() {
     if (activePeer && activePeer.isOpen()) return activePeer;
     if (peerConnecting) throw new Error("video connection already in progress");
+    if (activePeer) {
+      const stale = activePeer;
+      activePeer = null;
+      stale.stop();
+      resetVideoUI();
+    }
     const myPeerGen = ++peerGen;
     peerConnecting = true;
     fpsFrames = 0;
-    fpsLastT = performance.now();
-    setStatus("connecting video...", "warn");
+    fpsLastT = 0;
+    if (!controlConnecting) setStatus("connecting video...", "warn");
     renderControls();
     try {
       const peer = await window.RebotTeleop.connectWebRTCTeleop({
@@ -441,9 +459,12 @@
             videoCanvas.hidden = false;
           }
           const now = performance.now();
+          const isFirstFrame = lastVideoFrameAt <= 0;
           lastVideoFrameAt = now;
-          lastVideoError = "";
-          if (hudVideo.title) hudVideo.title = "";
+          if (lastVideoError) {
+            lastVideoError = "";
+            hudVideo.title = "";
+          }
           if (autoEngagePending && activeControl && !videoStalled) {
             autoEngagePending = false;
             if (document.visibilityState === "visible" && document.hasFocus()) {
@@ -451,18 +472,23 @@
               renderControls();
             }
           }
-          if (videoStalled) {
-            videoStalled = false;
+          if (isFirstFrame || videoStalled) {
+            fpsFrames = 0;
+            fpsLastT = now;
+            hudVideo.textContent = `video: ${w}x${h}`;
             hudVideo.className = "pill mono ok";
-            if (activeControl) {
-              setStatus(`controlling (${activeControl.arm} · ${activeControl.mode})`, "ok");
+            if (videoStalled) {
+              videoStalled = false;
+              if (activeControl) {
+                setStatus(`controlling (${activeControl.arm} · ${activeControl.mode})`, "ok");
+              }
             }
+            return;
           }
           fpsFrames += 1;
           if (now - fpsLastT >= 500) {
             const fps = (fpsFrames * 1000) / (now - fpsLastT);
-            lastDims = `${w}x${h}`;
-            hudVideo.textContent = `video: ${lastDims} @ ${fps.toFixed(1)} fps`;
+            hudVideo.textContent = `video: ${w}x${h} @ ${fps.toFixed(1)} fps`;
             if (hudVideo.className !== "pill mono ok") hudVideo.className = "pill mono ok";
             fpsFrames = 0;
             fpsLastT = now;
@@ -499,6 +525,9 @@
             }
             return;
           }
+          if (statusBanner.classList.contains("bad") && !hasEstopFailedBanner() && !videoStalled) {
+            setStatus(`controlling (${activeControl.arm} · ${activeControl.mode})`, "ok");
+          }
           pendingTelem = t;
           if (!telemRaf) telemRaf = requestAnimationFrame(flushTelemetryHud);
         },
@@ -525,7 +554,7 @@
       startVideoWatchdog();
       remoteActiveArm = peer.active ? peer.activeArm : null;
       remoteOwnerPeerId = peer.active ? peer.ownerPeerId : null;
-      if (!activeControl && !hasEstopFailedBanner()) {
+      if (!activeControl && !controlConnecting && !hasEstopFailedBanner()) {
         setStatus(
           isHeldByOther() ? `watching · controlled (${remoteActiveArm})` : "watching video",
           isHeldByOther() ? "warn" : "ok"
@@ -533,8 +562,11 @@
       }
       return peer;
     } catch (err) {
-      if (myPeerGen === peerGen && !activePeer && !activeControl && !hasEstopFailedBanner()) {
-        setStatus("idle");
+      if (myPeerGen === peerGen && !activePeer) {
+        resetVideoUI();
+        if (!activeControl && !hasEstopFailedBanner()) {
+          setStatus("idle");
+        }
       }
       throw err;
     } finally {
@@ -544,26 +576,36 @@
   }
 
   async function releaseLeaderControl({ emergency = false } = {}) {
-    controlGen += 1;
+    const myReleaseGen = ++controlGen;
     trackingEnabled = false;
     autoEngagePending = false;
     const c = activeControl;
     activeControl = null;
-    hudState.textContent = "state: idle";
-    hudState.className = "pill mono";
+    if (emergency || !hasEstopFailedBanner()) {
+      hudState.textContent = "state: idle";
+      hudState.className = "pill mono";
+    }
     if (emergency) {
       setStatus("Sending E-Stop...", "bad");
     } else if (c) {
+      controlReleasing = true;
       setStatus("Disconnecting leader...", "warn");
     } else if (!hasEstopFailedBanner()) {
       setStatus(activePeer ? "watching video" : "idle", activePeer ? "ok" : "");
     }
     renderControls();
     let stopResult = null;
-    if (c) {
-      stopResult = await c.stop({ emergency, notifyServer: true });
-    } else if (emergency) {
-      stopResult = await sendHttpStop({ emergency: true });
+    try {
+      if (c) {
+        stopResult = await c.stop({ emergency, notifyServer: true });
+      } else if (emergency) {
+        stopResult = await sendHttpStop({ emergency: true });
+      }
+    } finally {
+      if (myReleaseGen === controlGen) {
+        controlReleasing = false;
+        renderControls();
+      }
     }
     if (emergency) {
       if (stopResult && stopResult.ok) {
@@ -573,7 +615,7 @@
       }
     } else if (c) {
       if (stopResult && stopResult.ok) {
-        if (!hasEstopFailedBanner()) {
+        if (myReleaseGen === controlGen && !activeControl && !controlConnecting && !hasEstopFailedBanner()) {
           setStatus(activePeer ? "watching video" : "idle", activePeer ? "ok" : "");
         }
       } else {
@@ -600,7 +642,7 @@
 
   watchBtn.addEventListener("click", async () => {
     watchBtn.blur();
-    if (peerConnecting) return;
+    if (peerConnecting || controlConnecting || controlReleasing) return;
     if (activePeer) {
       await disconnectPeer();
       return;
@@ -625,7 +667,7 @@
 
   connectBtn.addEventListener("click", async () => {
     connectBtn.blur();
-    if (!webSerialSupported || controlConnecting || peerConnecting) return;
+    if (!webSerialSupported || controlConnecting || controlReleasing || peerConnecting) return;
     if (activeControl) {
       await releaseLeaderControl({ emergency: false });
       return;
@@ -707,7 +749,9 @@
     // E-Stop must ALWAYS work regardless of which form input or dropdown has focus.
     if (ev.code === "Escape" || ev.key === "Escape") {
       ev.preventDefault();
-      releaseLeaderControl({ emergency: true });
+      if (!ev.repeat) {
+        releaseLeaderControl({ emergency: true });
+      }
       return;
     }
     const tag = (ev.target && ev.target.tagName) || "";
@@ -734,11 +778,16 @@
   });
   window.addEventListener("pagehide", () => {
     if (activeControl || controlConnecting) {
-      sendHttpStop({
-        peerId: activePeer ? activePeer.peerId : "",
-        sessionId: activeControl ? activeControl.sessionId : "",
-        emergency: false,
-      });
+      const pid = activePeer ? activePeer.peerId : "";
+      const sid = activeControl ? activeControl.sessionId : "";
+      if (pid || sid) {
+        sendHttpStop({
+          peerId: pid,
+          sessionId: sid,
+          emergency: false,
+          timeoutMs: 0,
+        });
+      }
     }
     if (activePeer) activePeer.stop();
   });

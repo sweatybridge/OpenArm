@@ -186,10 +186,10 @@
         if (!touched) apply(value, false);
       },
       setRange: function (minimum, maximum) {
-        if (Number.isFinite(Number(minimum))) {
+        if (minimum !== null && minimum !== "" && Number.isFinite(Number(minimum))) {
           minHeight = Math.max(MIN_HEIGHT, Number(minimum));
         }
-        if (Number.isFinite(Number(maximum))) {
+        if (maximum !== null && maximum !== "" && Number.isFinite(Number(maximum))) {
           maxHeight = Math.max(minHeight, Number(maximum));
         }
         apply(height, false);

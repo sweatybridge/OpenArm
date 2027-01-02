@@ -191,7 +191,7 @@
     const tx = Number(targetLocal[0]);
     const ty = Number(targetLocal[1]);
     const tz = Number(targetLocal[2]);
-    const pan = clamp(-Math.atan2(ty, Math.max(tx, 1e-4)), JOINTS[0].limits[0], JOINTS[0].limits[1]);
+    const pan = clamp(Math.hypot(tx, ty) > 1e-6 ? -Math.atan2(ty, tx) : 0, JOINTS[0].limits[0], JOINTS[0].limits[1]);
     const seeds = [];
     if (Array.isArray(opts.seed) && opts.seed.length >= 5) {
       seeds.push(opts.seed.slice(0, 5));

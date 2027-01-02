@@ -67,7 +67,7 @@
       /* ignore */
     }
     try {
-      const answer = await RebotApi.postJson("/stop", { arm: "all" }, getToken);
+      const answer = await RebotApi.postJson("/stop", { arm: "all" }, getToken, { timeoutMs: 4000 });
       const data = (answer && answer.data) || {};
       if (!answer || !answer.ok || data.ok === false) {
         const msg = "E-STOP FAILED (" + (data.error || (answer ? ("HTTP " + answer.status) : "no response"))
@@ -160,14 +160,25 @@
     let result = null;
     let running = false;
     let posting = false;
+    let checkingArm = false;
     let refreshInFlight = false;
     let armedUntil = 0;
+    let armTimer = 0;
     let startedAt = 0;
     let poll = null;
     let note = null;
     let armState = null;
 
+    function disarm() {
+      armedUntil = 0;
+      if (armTimer) {
+        clearTimeout(armTimer);
+        armTimer = 0;
+      }
+    }
+
     function triggerRigEstop() {
+      disarm();
       note = "sending emergency /stop to all arms…";
       render();
       sendEmergencyStop(getToken, (ok, msg) => {
@@ -184,6 +195,7 @@
 
     estopButton.addEventListener("click", triggerRigEstop);
     closeButton.addEventListener("click", hide);
+    dialog.addEventListener("close", disarm);
     dialog.addEventListener("click", (ev) => {
       if (ev.target === dialog && !running && !posting) hide();
     });
@@ -191,6 +203,8 @@
       if (running || posting) {
         ev.preventDefault();
         triggerRigEstop();
+      } else {
+        disarm();
       }
     });
 
@@ -426,10 +440,18 @@
 
     async function onRun() {
       const hasMarker = Boolean(status && status.marker);
-      if (!hasMarker) return;
-      const now = Date.now();
-      if (now > armedUntil) {
-        const arm = await checkArm();
+      if (!hasMarker || running || posting || checkingArm) return;
+      if (Date.now() > armedUntil) {
+        checkingArm = true;
+        const btnBefore = bodyEl.querySelector('[data-action="run"]');
+        if (btnBefore) btnBefore.disabled = true;
+        let arm;
+        try {
+          arm = await checkArm();
+        } finally {
+          checkingArm = false;
+        }
+        if (!dialog.open) return;
         if (!arm.ok) {
           status = Object.assign({}, status, {
             error: (arm.refused ? "the arm gateway refused /pose: " : "the arm is not reachable: ")
@@ -438,9 +460,11 @@
           render();
           return;
         }
-        armedUntil = now + 15000;
+        disarm();
+        armedUntil = Date.now() + 15000;
         const current = bodyEl.querySelector('[data-action="run"]');
-        if (!current) return;
+        if (!current) { disarm(); return; }
+        current.disabled = false;
         current.classList.add("armed");
         current.textContent = "Confirm: move the arm";
         const hint = bodyEl.querySelector(".rp-run-hint");
@@ -448,13 +472,17 @@
           hint.textContent = "click again to start";
           hint.className = "rp-sub rp-run-hint";
         }
-        setTimeout(() => {
-          if (Date.now() >= armedUntil && !running) render();
+        armTimer = setTimeout(() => {
+          armTimer = 0;
+          if (Date.now() >= armedUntil && !running) {
+            armedUntil = 0;
+            render();
+          }
         }, 15200);
         return;
       }
 
-      armedUntil = 0;
+      disarm();
       running = true;
       posting = true;
       startedAt = Date.now();
@@ -489,6 +517,7 @@
     }
 
     async function launch() {
+      disarm();
       if (typeof dialog.showModal === "function") {
         if (!dialog.open) dialog.showModal();
       } else {
@@ -507,6 +536,7 @@
     }
 
     function hide() {
+      disarm();
       if (typeof dialog.close === "function") {
         if (dialog.open) dialog.close();
       } else {

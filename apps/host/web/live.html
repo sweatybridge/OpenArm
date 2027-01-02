@@ -39,13 +39,13 @@
     background: rgba(18, 22, 28, 0.96); border: 1px solid #2d3643; color: var(--ink);
     box-shadow: 0 10px 28px rgba(0, 0, 0, .55); backdrop-filter: blur(8px); }
   .pop-menu:popover-open { display: flex; flex-direction: column; gap: 6px; }
-  @supports (anchor-name: --a) {
+  @supports (anchor-name: --a) and (top: anchor(bottom)) {
     #armMenuBtn { anchor-name: --arm-menu-btn; }
     #armMenu { position-anchor: --arm-menu-btn; top: calc(anchor(bottom) + 6px); left: anchor(left);
-      position-try-fallbacks: flip-inline; }
+      position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline; }
     #fusedLayersBtn { anchor-name: --fused-layers-btn; }
     #fusedLayersMenu { position-anchor: --fused-layers-btn; top: calc(anchor(bottom) + 6px); left: anchor(left);
-      position-try-fallbacks: flip-inline; }
+      position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline; }
   }
   .pop-menu .chip, .pop-menu .fused-pill { width: 100%; text-align: left;
     border-radius: 8px; padding: 6px 10px; font-size: 12px; }
@@ -287,7 +287,9 @@
     border-top: 1px solid #262c34; }
   #chatText { flex: 1 1 auto; min-width: 0; resize: none; font: inherit; font-size: 13px;
     line-height: 1.4; padding: 8px 10px; border-radius: 10px; border: 1px solid #262c34;
-    background: #0d1116; color: #e8eaed; field-sizing: content; min-height: 36px; max-height: 140px; }
+    background: #0d1116; color: #e8eaed; box-sizing: border-box; field-sizing: content;
+    min-height: 36px; max-height: 140px; }
+  @supports not (field-sizing: content) { #chatText { min-height: 44px; } }
   #chatText:disabled { opacity: .5; }
   /* One button, two jobs: an up arrow sends, a stop square interrupts. */
   #chatSend { flex: 0 0 auto; width: 36px; height: 36px; padding: 0; display: inline-flex;
@@ -848,7 +850,9 @@ async function healthLoop() {
     heightControl.adoptHeight(defaultH);
     if (heightControl2) {
       heightControl2.setRange(Math.max(0, minZ - planeZ), window.HeightControl.MAX);
-      heightControl2.adoptHeight(defaultH);
+      if (heightControl2.height !== heightControl.height) {
+        heightControl2.setHeight(heightControl.height);
+      }
     }
   } catch (error) {
     state.health = null;
@@ -927,12 +931,14 @@ function renderHost() {
   if (!health) {
     setState("host unreachable", "");
     connectButton.disabled = true;
+    if (connect1Button) connect1Button.disabled = true;
     connect2Button.disabled = true;
     return;
   }
   if (!health.whep) {
     setState("live preview disabled on the host", "wait");
     connectButton.disabled = true;
+    if (connect1Button) connect1Button.disabled = true;
     connect2Button.disabled = true;
     hint.hidden = false;
     hint.textContent = HINT_DISABLED;
@@ -943,6 +949,7 @@ function renderHost() {
     hint.innerHTML = HINT_START_HTML;
   }
   connectButton.disabled = false;
+  if (connect1Button) connect1Button.disabled = false;
   connect2Button.disabled = false;
   const tagCount = Number(health.markers_count || (health.tag ? 1 : 0));
   if (!health.rig && !health.rig2 && !tagCount) {
@@ -1080,6 +1087,9 @@ const heightControl = window.HeightControl.create({
     else markersOverlay.addAt(x, y);
   },
   onChange: (height) => {
+    if (typeof heightControl2 !== "undefined" && heightControl2 && heightControl2.height !== height) {
+      heightControl2.setHeight(height);
+    }
     reachOverlay.setHeight(height);
     reachOverlay2.setHeight(height);
   },
@@ -1102,12 +1112,22 @@ const heightControl2 = window.HeightControl.create({
     }
   },
   onChange: (height) => {
-    heightControl.setHeight(height);
+    if (heightControl.height !== height) heightControl.setHeight(height);
     reachOverlay.setHeight(height);
     reachOverlay2.setHeight(height);
   },
   onStatus: status,
 });
+function setHeightControlsEnabled(on) {
+  heightControl.setEnabled(on);
+  if (heightControl2) heightControl2.setEnabled(on);
+}
+function setHeightControlsValue(height) {
+  heightControl.setHeight(height);
+  if (heightControl2) heightControl2.setHeight(height);
+  reachOverlay.setHeight(heightControl.height);
+  reachOverlay2.setHeight(heightControl.height);
+}
 reachOverlay.setHeight(heightControl.height);
 reachOverlay2.setHeight(heightControl.height);
 
@@ -1373,6 +1393,7 @@ function applySequenceAdvice(advice) {
 }
 
 let stopGen = 0;
+let pendingApprovalAbort = null;
 
 window.addEventListener("rebot:estop", () => {
   stopGen += 1;
@@ -1380,6 +1401,10 @@ window.addEventListener("rebot:estop", () => {
 
 async function triggerEmergencyStop(reason) {
   stopGen += 1;
+  if (pendingApprovalAbort) {
+    try { pendingApprovalAbort.abort(); } catch (_err) {}
+    pendingApprovalAbort = null;
+  }
   if (typeof CHAT !== "undefined" && CHAT.busy && CHAT.abort) {
     stopAgent({ skipRemoteStop: true });
   }
@@ -1392,6 +1417,7 @@ async function triggerEmergencyStop(reason) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ arm: "all" }),
+      timeoutMs: 4000,
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok || data.ok === false) {
@@ -1440,7 +1466,7 @@ async function runSequence(execute, options) {
   state.busyAction = reverse ? "undo" : "move";
   state.busyText = "Planning...";
   markersOverlay.setEnabled(false);
-  heightControl.setEnabled(false);
+  setHeightControlsEnabled(false);
   renderAction();
   try {
     const reqBody = {
@@ -1557,7 +1583,7 @@ async function runSequence(execute, options) {
     state.busyAction = "";
     state.busyText = "";
     markersOverlay.setEnabled(true);
-    heightControl.setEnabled(true);
+    setHeightControlsEnabled(true);
     renderAction();
   }
 }
@@ -1612,7 +1638,7 @@ async function runSequenceGroup(execute, options) {
   state.busyAction = "group";
   state.busyText = "Planning group...";
   markersOverlay.setEnabled(false);
-  heightControl.setEnabled(false);
+  setHeightControlsEnabled(false);
   renderAction();
   try {
     const response = await api("/sequence_group", {
@@ -1719,7 +1745,7 @@ async function runSequenceGroup(execute, options) {
     state.busyAction = "";
     state.busyText = "";
     markersOverlay.setEnabled(true);
-    heightControl.setEnabled(true);
+    setHeightControlsEnabled(true);
     renderAction();
   }
 }
@@ -1756,7 +1782,7 @@ async function executeApprovedPlan(planId, options) {
   state.busyAction = reverse ? "undo" : "move";
   state.busyText = "Moving...";
   markersOverlay.setEnabled(false);
-  heightControl.setEnabled(false);
+  setHeightControlsEnabled(false);
   renderAction();
   try {
     status(prefix + "starting approved plan " + planId + " on " + armId, "warn");
@@ -1796,11 +1822,19 @@ async function executeApprovedPlan(planId, options) {
     out.error = error.message;
     return out;
   } finally {
+    RebotTrace.trace("sequence_result", {
+      arm: armId,
+      plan_id: planId || null,
+      reversed: reverse,
+      summary: out.summary || null,
+      executed: Boolean(out.executed),
+      error: out.error || null,
+    });
     state.busy = false;
     state.busyAction = "";
     state.busyText = "";
     markersOverlay.setEnabled(true);
-    heightControl.setEnabled(true);
+    setHeightControlsEnabled(true);
     renderAction();
   }
 }
@@ -1841,7 +1875,7 @@ async function executeApprovedGroup(groupId, options) {
   state.busyAction = "group";
   state.busyText = syncMode === "rendezvous" ? "Rendezvous..." : "Moving both...";
   markersOverlay.setEnabled(false);
-  heightControl.setEnabled(false);
+  setHeightControlsEnabled(false);
   renderAction();
   try {
     status("executing approved group " + groupId + " (" + syncMode + ")", "warn");
@@ -1880,11 +1914,21 @@ async function executeApprovedGroup(groupId, options) {
     out.error = error.message;
     return out;
   } finally {
+    RebotTrace.trace("sequence_group_result", {
+      group_id: groupId || null,
+      sync: syncMode,
+      arms: out.arms || [],
+      counts: out.counts || {},
+      inter_arm: out.inter_arm || null,
+      rendezvous_states: out.rendezvous_states || null,
+      executed: Boolean(out.executed),
+      error: out.error || null,
+    });
     state.busy = false;
     state.busyAction = "";
     state.busyText = "";
     markersOverlay.setEnabled(true);
-    heightControl.setEnabled(true);
+    setHeightControlsEnabled(true);
     renderAction();
   }
 }
@@ -2157,13 +2201,15 @@ const AGENT_TOOLS = [
 // control plane (`GET /runtime/tools`) so `/live` chat and external MCP harnesses
 // share one authoritative probe-before-commit spec without drift.
 let RUNTIME_PROTOCOL_LINES = null;
-(async function loadRuntimeToolsManifest() {
+async function loadRuntimeToolsManifest() {
   try {
     const resp = await api("/runtime/tools", { method: "GET" });
     if (!resp || !resp.ok) return;
     const manifest = await resp.json();
+    let changed = false;
     if (manifest && Array.isArray(manifest.protocol_lines) && manifest.protocol_lines.length) {
       RUNTIME_PROTOCOL_LINES = manifest.protocol_lines;
+      changed = true;
     }
     if (manifest && Array.isArray(manifest.live_tools)) {
       for (const spec of manifest.live_tools) {
@@ -2175,9 +2221,13 @@ let RUNTIME_PROTOCOL_LINES = null;
       }
       rebuildToolAllowedArgs();
       _agentToolsChars = -1;
+      changed = true;
+    }
+    if (changed && typeof renderContextMeter === "function") {
+      renderContextMeter();
     }
   } catch (_err) {}
-})();
+}
 
 // One id per page load, in the capture format (UTCstamp-hex6): captures,
 // sessions and plans share one scheme, so a trace can name a capture directly.
@@ -3097,13 +3147,43 @@ function pushChat(kind, text, restoredEntry) {
       ? Object.assign({}, restoredEntry, { kind: kind, text: String(text || ""), timeIso: when.dateTime })
       : { kind: kind, text: String(text || ""), timeIso: when.dateTime };
     CHAT.uiLog.push(entry);
-    if (CHAT.uiLog.length > 200) CHAT.uiLog.splice(0, CHAT.uiLog.length - 200);
+    if (CHAT.uiLog.length > 200) {
+      const evicted = CHAT.uiLog.splice(0, CHAT.uiLog.length - 200);
+      pruneEvictedChatNodes(evicted);
+    }
     line._uiEntry = entry;
     attachMessageActions(line, entry);
     scheduleSaveChat();
     updateSendButton();
   }
   return line;
+}
+
+function pruneEvictedChatNodes(evicted) {
+  if (!chatLog || !Array.isArray(evicted) || !evicted.length) return;
+  const set = new Set(evicted);
+  let node = chatLog.firstElementChild;
+  while (node && set.size) {
+    const next = node.nextElementSibling;
+    if (node._uiEntry && set.has(node._uiEntry)) {
+      set.delete(node._uiEntry);
+      node.remove();
+    }
+    node = next;
+  }
+}
+
+function removeChatLine(line) {
+  if (!line) return;
+  if (line._uiEntry) {
+    const idx = CHAT.uiLog.indexOf(line._uiEntry);
+    if (idx >= 0) {
+      CHAT.uiLog.splice(idx, 1);
+      scheduleSaveChat();
+    }
+    line._uiEntry = null;
+  }
+  line.remove();
 }
 
 // Thumbs up/down beside a task's final agent reply. "Good" records the verdict
@@ -3238,7 +3318,7 @@ function pushReasoning(text, turn, restoredEntry) {
     ? Object.assign({}, restoredEntry, { kind: "reasoning", text: String(text || ""), turn: turn || 1 })
     : { kind: "reasoning", text: String(text || ""), turn: turn || 1 };
   CHAT.uiLog.push(entry);
-  if (CHAT.uiLog.length > 200) CHAT.uiLog.splice(0, CHAT.uiLog.length - 200);
+  if (CHAT.uiLog.length > 200) pruneEvictedChatNodes(CHAT.uiLog.splice(0, CHAT.uiLog.length - 200));
   line._uiEntry = entry;
   updateReasoning(line, text, turn);
   return line;
@@ -3474,7 +3554,7 @@ function normalizeToolName(raw) {
 }
 
 const TOOL_EXTRA_ALLOWED_ARGS = {
-  run_library_item: ["stop_on_contradicted"],
+  run_library_item: ["stop_on_contradicted", "allow_rig_mismatch"],
 };
 const TOOL_ALLOWED_ARGS = {};
 function rebuildToolAllowedArgs() {
@@ -3565,7 +3645,7 @@ function probeHeight(config, args) {
 // is the default.
 function heightFrom(args) {
   const asked = Number(args && args.height_m);
-  if (Number.isFinite(asked)) heightControl.setHeight(asked);
+  if (Number.isFinite(asked)) setHeightControlsValue(asked);
   return heightControl.height;
 }
 
@@ -4037,7 +4117,7 @@ async function toolAddMarker(args) {
     const hasExplicitH = args.height_m !== undefined && args.height_m !== null && args.height_m !== "";
     usedHeight = hasExplicitH ? Math.max(floor, heightFrom(args)) : Math.max(floor, triInfo.height_m);
     tip = [triInfo.tip[0], triInfo.tip[1], Number(config.plane_z) + usedHeight];
-    heightControl.setHeight(usedHeight);
+    setHeightControlsValue(usedHeight);
     meta.camera = "dual";
   } else {
     const ctx = await resolveCamPose(camKey);
@@ -4811,8 +4891,8 @@ async function runAgent() {
               && consecutiveRetryTurns < MAX_CONSECUTIVE_RETRY_TURNS) {
             // Drop orphaned reasoning / partial bubbles from the failed attempt
             // so the chat never shows a dangling reasoning-only block.
-            if (draft.reasoningLine) draft.reasoningLine.remove();
-            if (draft.contentLine) draft.contentLine.remove();
+            if (draft.reasoningLine) removeChatLine(draft.reasoningLine);
+            if (draft.contentLine) removeChatLine(draft.contentLine);
             if (!turnHadRetry) {
               consecutiveRetryTurns += 1;
               turnHadRetry = true;
@@ -4832,7 +4912,7 @@ async function runAgent() {
           }
           // Even when retries are exhausted, drop an empty content bubble and
           // surface the clear error below.
-          if (draft.contentLine && !draft.content.trim()) draft.contentLine.remove();
+          if (draft.contentLine && !draft.content.trim()) removeChatLine(draft.contentLine);
           throw error;
         }
         if (phaseTracker) {
@@ -4861,8 +4941,8 @@ async function runAgent() {
             : "";
         if (clientRetryReason && attempt < MAX_STEP_RETRIES
             && consecutiveRetryTurns < MAX_CONSECUTIVE_RETRY_TURNS) {
-          if (draft.reasoningLine) draft.reasoningLine.remove();
-          if (draft.contentLine) draft.contentLine.remove();
+          if (draft.reasoningLine) removeChatLine(draft.reasoningLine);
+          if (draft.contentLine) removeChatLine(draft.contentLine);
           if (!turnHadRetry) {
             consecutiveRetryTurns += 1;
             turnHadRetry = true;
@@ -4878,7 +4958,7 @@ async function runAgent() {
           continue;
         }
         if (badCall) {
-          if (draft.contentLine && !trimmedContent) draft.contentLine.remove();
+          if (draft.contentLine && !trimmedContent) removeChatLine(draft.contentLine);
           pushChat("error", "the model's tool call was incomplete (" + badCall
             + "); nothing was run. Retry, or raise REBOT_LLM_MAX_TOKENS.");
           return;
@@ -4906,7 +4986,7 @@ async function runAgent() {
       } else if (draft.contentLine) {
         // Server stripped a recovered leaked tool call from content, or content
         // was whitespace-only: drop the empty/stale bubble cleanly.
-        draft.contentLine.remove();
+        removeChatLine(draft.contentLine);
         draft.contentLine = null;
       }
       if (turn.finish_reason === "length") {
@@ -4921,7 +5001,7 @@ async function runAgent() {
           + "reply above may be incomplete.");
       }
       const rawCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
-      const contentText = finalContent || draft.content.trim();
+      const contentText = message.content !== undefined ? finalContent : (finalContent || draft.content.trim());
       const assistant = { role: "assistant", content: contentText };
       if (rawCalls.length) {
         // Some backends (Ollama among them) omit the call id; a tool result
@@ -5197,6 +5277,10 @@ function renderSuggest() {
 
 async function runSlashCommand(cmd) {
   if (!cmd) return false;
+  if (CHAT.busy && (cmd.type === "compact" || cmd.type === "clear" || cmd.type === "retry" || cmd.type === "run_library")) {
+    pushChat("meta", "cannot run " + (cmd.command || ("/" + cmd.type)) + " while the agent is busy (use /stop first)");
+    return true;
+  }
   switch (cmd.type) {
     case "compact":
       manualCompactChat();
@@ -5299,24 +5383,38 @@ async function sendChat() {
     return;
   }
   if (!CHAT.ready) return;
+  const preAc = new AbortController();
+  CHAT.abort = preAc;
+  setChatBusy(true);
   chatText.value = "";
   clearDraft(CHAT.sessionId);
   updateSendButton();
-  const userLine = pushChat("user", text);
-  await new Promise((resolve) => requestAnimationFrame(resolve));
-  const content = [{ type: "text", text: text }];
-  const frames = await grabFramesAsync();
-  frames.forEach((f) => content.push({ type: "image_url", image_url: { url: f.url } }));
-  attachFramesPreview(userLine, frames);
-  const primary = frames[0] || null;
-  RebotTrace.traceFrame("user_message",
-    { text: text, cameras: frames.map((f) => f.camera),
-      width: primary ? primary.width : null, height: primary ? primary.height : null },
-    primary ? primary.url : null);
-  CHAT.history.push({ role: "user", content: content });
-  renderContextMeter();
-  scheduleSaveChat();
-  await runAgent();
+  let launched = false;
+  try {
+    const userLine = pushChat("user", text);
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    if (preAc.signal.aborted) return;
+    const content = [{ type: "text", text: text }];
+    const frames = await grabFramesAsync();
+    if (preAc.signal.aborted) return;
+    frames.forEach((f) => content.push({ type: "image_url", image_url: { url: f.url } }));
+    attachFramesPreview(userLine, frames);
+    const primary = frames[0] || null;
+    RebotTrace.traceFrame("user_message",
+      { text: text, cameras: frames.map((f) => f.camera),
+        width: primary ? primary.width : null, height: primary ? primary.height : null },
+      primary ? primary.url : null);
+    CHAT.history.push({ role: "user", content: content });
+    renderContextMeter();
+    scheduleSaveChat();
+    launched = true;
+    await runAgent();
+  } finally {
+    if (!launched) {
+      if (CHAT.abort === preAc) CHAT.abort = null;
+      setChatBusy(false);
+    }
+  }
 }
 
 chatSend.addEventListener("click", () => {
@@ -5365,13 +5463,19 @@ if (frameLightbox) {
     else frameLightbox.open = false;
   });
 }
+let suggestBlurTimer = 0;
 chatText.addEventListener("input", () => {
+  if (suggestBlurTimer) { clearTimeout(suggestBlurTimer); suggestBlurTimer = 0; }
   updateSendButton();
   saveDraftNow();
   renderSuggest();
 });
+chatText.addEventListener("focus", () => {
+  if (suggestBlurTimer) { clearTimeout(suggestBlurTimer); suggestBlurTimer = 0; }
+});
 chatText.addEventListener("blur", () => {
-  setTimeout(closeSuggest, 120);
+  if (suggestBlurTimer) clearTimeout(suggestBlurTimer);
+  suggestBlurTimer = setTimeout(() => { suggestBlurTimer = 0; closeSuggest(); }, 120);
 });
 const flushBeforeLeave = () => {
   saveChatNow();
@@ -5556,19 +5660,25 @@ for (const badge of [cam1Badge, cam2Badge]) {
 
 // Position native popovers directly below their trigger buttons on open when
 // CSS Anchor Positioning is not available.
-if (!(typeof CSS !== "undefined" && CSS.supports && CSS.supports("anchor-name", "--a"))) {
+if (!(typeof CSS !== "undefined" && CSS.supports
+      && CSS.supports("anchor-name", "--a") && CSS.supports("top", "anchor(bottom)"))) {
   for (const [btn, menu] of [[armMenuBtn, armMenu], [fusedLayersBtn, fusedLayersMenu]]) {
     if (!btn || !menu) continue;
     menu.addEventListener("beforetoggle", (ev) => {
       if (ev.newState !== "open") return;
       const r = btn.getBoundingClientRect();
       menu.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 220)) + "px";
-      menu.style.top = (r.bottom + 6) + "px";
+      const approxH = 220;
+      const below = r.bottom + 6;
+      menu.style.top = (below + approxH > window.innerHeight ? Math.max(8, r.top - approxH - 6) : below) + "px";
     });
   }
 }
 
 video2.addEventListener("resize", () => { renderCamBadges(); renderMarkersOnCam2(); });
+if (typeof ResizeObserver === "function") {
+  new ResizeObserver(() => renderMarkersOnCam2()).observe(video2);
+}
 
 connectButton.addEventListener("click", () => {
   if (liveStreams && liveStreams.hasActivePeer()) disconnect();
@@ -5604,6 +5714,10 @@ async function runManualMoveWithPolicy(options) {
     return;
   }
   if (mode === "confirm") {
+    if (pendingApprovalAbort) {
+      status("approve or decline the pending motion prompt first", "warn");
+      return;
+    }
     const myStopGen = stopGen;
     const dryRes = isGroup
       ? await runSequenceGroup(false, { sync: state.syncMode })
@@ -5617,7 +5731,14 @@ async function runManualMoveWithPolicy(options) {
       ? ("Dry-run OK: " + (dryRes.arms || []).join(" + ") + " · sync=" + (dryRes.sync || state.syncMode) + " · group " + (dryRes.groupId || ""))
       : ("Dry-run OK: " + (dryRes.arm || "b601") + " · " + (dryRes.markers || 0) + " marker(s) · plan " + (dryRes.planId || ""));
     ensureAgentTabVisible();
-    const decision = await requestOperatorApproval(label, { execute: true, reverse: reverse }, summaryText, null);
+    const approvalAc = new AbortController();
+    pendingApprovalAbort = approvalAc;
+    let decision;
+    try {
+      decision = await requestOperatorApproval(label, { execute: true, reverse: reverse }, summaryText, approvalAc.signal);
+    } finally {
+      if (pendingApprovalAbort === approvalAc) pendingApprovalAbort = null;
+    }
     if (!decision.approved) {
       status("move declined by operator", "warn");
       return;
@@ -5987,13 +6108,13 @@ async function heightmapPollLoop() {
     if (video.videoWidth && video2.videoWidth && Array.isArray(T1) && Array.isArray(T2)
         && frameSig !== lastHeightmapFrameSig) {
       heightmapInFlight = true;
-      const [f1, f2] = await Promise.all([
-        grabSmallRawFrameAsync("cam1", 960),
-        grabSmallRawFrameAsync("cam2", 960),
-      ]);
-      if (f1 && f2) {
-        lastHeightmapFrameSig = frameSig;
-        try {
+      try {
+        const [f1, f2] = await Promise.all([
+          grabSmallRawFrameAsync("cam1", 960),
+          grabSmallRawFrameAsync("cam2", 960),
+        ]);
+        if (f1 && f2) {
+          lastHeightmapFrameSig = frameSig;
           const payload = {
             frame1_b64: f1.url,
             frame2_b64: f2.url,
@@ -6010,25 +6131,20 @@ async function heightmapPollLoop() {
           if (Array.isArray(state.armPoseQ) && state.armPoseQ.length >= 6) {
             payload.q = state.armPoseQ.slice(0, 6);
           }
-          const hmOpts = {
+          const resp = await api("/heightmap", {
             method: "POST",
+            timeoutMs: 4000,
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
-          };
-          if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
-            hmOpts.signal = AbortSignal.timeout(4000);
-          }
-          const resp = await api("/heightmap", hmOpts);
+          });
           if (resp.ok) {
             const data = await resp.json();
             if (data && data.ok) fusedView.setHeightfield(data);
           }
-        } catch (_err) {
-          // Transient error; retry next tick.
-        } finally {
-          heightmapInFlight = false;
         }
-      } else {
+      } catch (_err) {
+        // Transient error; retry next tick.
+      } finally {
         heightmapInFlight = false;
       }
     }
@@ -6212,10 +6328,14 @@ async function toolRunLibraryItem(args) {
   const ac = args.execute === true ? new AbortController() : null;
   if (ac && typeof LIB !== "undefined") LIB.runningAbort = ac;
   try {
+    const reqPayload = { execute: args.execute === true, stream: false };
+    if (typeof args.stop_on_contradicted === "boolean") {
+      reqPayload.stop_on_contradicted = args.stop_on_contradicted;
+    }
     const fetchOpts = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ execute: args.execute === true, stream: false }),
+      body: JSON.stringify(reqPayload),
     };
     if (ac) fetchOpts.signal = ac.signal;
     const resp = await api(url, fetchOpts);
@@ -6250,6 +6370,10 @@ async function runLibraryWithPolicy(kind, item) {
     };
   }
   if (mode === "confirm") {
+    if (pendingApprovalAbort) {
+      status("approve or decline the pending motion prompt first", "warn");
+      return { ok: false, executed: false, error: "approval already pending" };
+    }
     const myStopGen = stopGen;
     const dryRes = kind === "skill"
       ? await replaySkill(item, false)
@@ -6269,12 +6393,19 @@ async function runLibraryWithPolicy(kind, item) {
     if (dryRes.plan_id) summaryBits.push("plan " + dryRes.plan_id);
     if (dryRes.group_id) summaryBits.push("group " + dryRes.group_id);
     ensureAgentTabVisible();
-    const decision = await requestOperatorApproval(
-      "run_library_item",
-      { kind: kind, id_or_name: item.name, execute: true },
-      "Dry-run OK: " + summaryBits.join(" · "),
-      null
-    );
+    const approvalAc = new AbortController();
+    pendingApprovalAbort = approvalAc;
+    let decision;
+    try {
+      decision = await requestOperatorApproval(
+        "run_library_item",
+        { kind: kind, id_or_name: item.name, execute: true },
+        "Dry-run OK: " + summaryBits.join(" · "),
+        approvalAc.signal
+      );
+    } finally {
+      if (pendingApprovalAbort === approvalAc) pendingApprovalAbort = null;
+    }
     if (!decision.approved) {
       setLibRunStatus("Declined " + label, "bad", false);
       return { ok: false, executed: false, rejected_by_operator: true };
@@ -6310,6 +6441,7 @@ async function runLibraryWithPolicy(kind, item) {
 
 initToken();
 restoreChatState();
+loadRuntimeToolsManifest();
 RebotTrace.init({ session: CHAT.sessionId, token: () => state.token });
 RebotTrace.trace("session_start", { page: location.pathname, restored: CHAT.history.length > 0 });
 markersOverlay.setEnabled(true);

@@ -29,8 +29,8 @@
     if (config) return config;
     if (loading) return loading;
     const current = generation;
-    loading = (async () => {
-      const answer = await window.RebotApi.getJson("/reach.json", token);
+    const promise = (async () => {
+      const answer = await window.RebotApi.getJson("/reach.json", token, { timeoutMs: 8000 });
       if (current !== generation) return load(token);
       if (!answer.ok) {
         throw new Error((answer.data && answer.data.error)
@@ -39,10 +39,11 @@
       config = answer.data;
       return config;
     })();
+    loading = promise;
     try {
-      return await loading;
+      return await promise;
     } finally {
-      loading = null;
+      if (loading === promise) loading = null;
     }
   }
 

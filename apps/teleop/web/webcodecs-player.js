@@ -47,10 +47,7 @@
     };
   }
 
-  /**
-   * Extract an `avc1.PPCCLL` codec string from an Annex-B buffer containing an SPS NALU (type 7).
-   */
-  function extractAvcCodecFromAnnexB(bytes) {
+  function findAvcCodecInAnnexB(bytes) {
     const n = bytes.length;
     for (let i = 0; i < n - 6; i += 1) {
       let scLen = 0;
@@ -69,7 +66,14 @@
       }
       i = nalIdx;
     }
-    return "avc1.42e01f"; // Constrained Baseline L3.1 fallback
+    return null;
+  }
+
+  /**
+   * Extract an `avc1.PPCCLL` codec string from an Annex-B buffer containing an SPS NALU (type 7).
+   */
+  function extractAvcCodecFromAnnexB(bytes) {
+    return findAvcCodecInAnnexB(bytes) || "avc1.42e01f"; // Constrained Baseline L3.1 fallback
   }
 
   /**
@@ -205,9 +209,11 @@
         this._decoder = null;
       }
       if (!this._decoder) {
-        this._decoder = new VideoDecoder({
+        let dec = null;
+        dec = new VideoDecoder({
           output: (videoFrame) => {
             try {
+              if (this._closed || this._decoder !== dec) return;
               if (this.canvas.width !== videoFrame.displayWidth || this.canvas.height !== videoFrame.displayHeight) {
                 this.canvas.width = videoFrame.displayWidth;
                 this.canvas.height = videoFrame.displayHeight;
@@ -219,6 +225,7 @@
             }
           },
           error: (err) => {
+            if (this._closed || this._decoder !== dec) return;
             // Per WebCodecs spec, an errored VideoDecoder transitions to "closed"
             // permanently; drop it so the next key/config frame creates a fresh one.
             this._decoder = null;
@@ -228,6 +235,7 @@
             if (this._onError) this._onError(err);
           },
         });
+        this._decoder = dec;
       }
       this._decoder.configure({
         codec,
@@ -252,8 +260,8 @@
           if (!canSeed) return false;
           this._ensureDecoder(extractAvcCodecFromAnnexB(au.data));
         } else if (au.hasConfig) {
-          const nextCodec = extractAvcCodecFromAnnexB(au.data);
-          if (nextCodec !== this._codec) {
+          const nextCodec = findAvcCodecInAnnexB(au.data);
+          if (nextCodec && nextCodec !== this._codec) {
             this._ensureDecoder(nextCodec);
           }
         }

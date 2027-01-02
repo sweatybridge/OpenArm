@@ -91,7 +91,8 @@
       const tr = "translate3d(" + s.x + "px," + s.y + "px,0)";
       if (el.style.transform !== tr) el.style.transform = tr;
       if (el.textContent !== s.label) el.textContent = s.label;
-      if (s.title !== undefined && el.title !== s.title) el.title = s.title;
+      const title = s.title === undefined ? "" : String(s.title);
+      if (el.title !== title) el.title = title;
     }
     return {
       render(specs) {
@@ -539,14 +540,18 @@
           if (orig.pixel) {
             markers[i].pixel = orig.pixel.slice();
             markers[i].target.pixel = orig.pixel.slice();
+          } else {
+            markers[i].pixel = null;
+            delete markers[i].target.pixel;
           }
           markers[i].u = orig.u;
           markers[i].v = orig.v;
           markers[i].adjusted = false;
           delete markers[i].original;
+          const adjLabel = labelFor(markerArm(markers[i]), perArmIndexOf(i));
           render();
           onChange();
-          return "adjustment on marker " + (i + 1);
+          return "adjustment on marker " + adjLabel;
         }
       }
       const idx = targetArm ? lastMarkerIndexForArm(targetArm) : (markers.length - 1);

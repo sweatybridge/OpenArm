@@ -133,7 +133,26 @@
       return problem;
     }
 
-    if (cams.cam1.video) cams.cam1.video.addEventListener("resize", checkStream);
+    if (cams.cam1.video) {
+      cams.cam1.video.addEventListener("resize", checkStream);
+      cams.cam1.video.addEventListener("loadedmetadata", () => {
+        if (!cams.cam1.pc) return;
+        pinStream();
+        streamWarned = "";
+        renderStreamHeader();
+        onRenderCamBadges();
+        if (cams.cam1.overlay && cams.cam1.overlay.ensureLoaded) cams.cam1.overlay.ensureLoaded().catch(() => {});
+      });
+    }
+    if (cams.cam2.video) {
+      cams.cam2.video.addEventListener("loadedmetadata", () => {
+        if (!cams.cam2.pc) return;
+        renderStreamHeader();
+        onRenderCamBadges();
+        onRenderMarkersCam2();
+        if (cams.cam2.overlay && cams.cam2.overlay.ensureLoaded) cams.cam2.overlay.ensureLoaded().catch(() => {});
+      });
+    }
     window.addEventListener("orientationchange", checkStream);
 
     function renderStreamHeader() {
@@ -156,6 +175,17 @@
 
     /* -------------------------------------------------- WHEP connections */
 
+    async function deleteWhepSession(whepPath, url) {
+      if (!url) return;
+      const session = String(url).split("/").filter(Boolean).pop();
+      if (!session) return;
+      try {
+        await window.RebotApi.request(whepPath + "/" + encodeURIComponent(session), {
+          method: "DELETE",
+        }, getToken);
+      } catch (_err) { /* best effort */ }
+    }
+
     async function disconnectCam(camKey) {
       const c = camOf(camKey);
       const connection = c.pc;
@@ -163,24 +193,21 @@
       c.pc = null;
       c.sessionUrl = null;
       if (c.video) c.video.srcObject = null;
+      if (c.hint) {
+        c.hint.hidden = false;
+        if (c.hintStartHtml) c.hint.innerHTML = c.hintStartHtml;
+      }
       if (c.key === "cam1") {
         streamPin = null;
         streamWarned = "";
       }
       if (connection) {
+        connection.ontrack = null;
+        connection.onconnectionstatechange = null;
         try { connection.close(); } catch (_err) { /* already closed */ }
       }
-      if (url) {
-        const session = String(url).split("/").filter(Boolean).pop();
-        if (session) {
-          try {
-            await window.RebotApi.request(c.whepPath + "/" + encodeURIComponent(session), {
-              method: "DELETE",
-            }, getToken);
-          } catch (_err) { /* best effort */ }
-        }
-      }
-      if (c.key === "cam2" && c.connectBtn) c.connectBtn.textContent = "↻";
+      await deleteWhepSession(c.whepPath, url);
+      if (c.connectBtn) c.connectBtn.textContent = "↻";
     }
 
     async function connectCam(camKey, silent) {
@@ -198,6 +225,7 @@
       c.pc = connection;
       connection.addTransceiver("video", { direction: "recvonly" });
       connection.ontrack = (event) => {
+        if (c.pc !== connection) return;
         if (c.video) {
           c.video.srcObject = event.streams[0];
           c.video.play().catch(() => {});
@@ -205,10 +233,13 @@
         if (c.hint) c.hint.hidden = true;
       };
       connection.onconnectionstatechange = () => {
+        if (c.pc !== connection) return;
         renderStreamHeader();
         onRenderCamBadges();
         onRenderConnectButton();
-        if (connection.connectionState === "failed" || connection.connectionState === "disconnected") {
+        if (connection.connectionState === "connected") {
+          if (c.hint) c.hint.hidden = true;
+        } else if (connection.connectionState === "failed" || connection.connectionState === "disconnected") {
           if (c.hint) {
             c.hint.hidden = false;
             if (c.key === "cam1") {
@@ -219,45 +250,47 @@
           }
         }
       };
-      if (c.video) {
-        c.video.addEventListener("loadedmetadata", () => {
-          if (c.key === "cam1") {
-            pinStream();
-            streamWarned = "";
-          }
-          renderStreamHeader();
-          onRenderCamBadges();
-          if (c.key === "cam2") onRenderMarkersCam2();
-          if (c.overlay && c.overlay.ensureLoaded) c.overlay.ensureLoaded().catch(() => {});
-        }, { once: true });
-      }
 
       try {
         await connection.setLocalDescription(await connection.createOffer());
         await window.RebotApi.waitForIce(connection, 2500);
+        if (c.pc !== connection) return;
         const response = await window.RebotApi.request(c.whepPath, {
           method: "POST",
           headers: { "Content-Type": "application/sdp" },
           body: connection.localDescription.sdp,
         }, getToken);
+        const loc = response.headers.get("Location");
+        if (c.pc !== connection) {
+          if (loc) deleteWhepSession(c.whepPath, loc);
+          return;
+        }
         if (!response.ok) {
           throw new Error(c.whepPath.slice(1) + " " + response.status + ": "
             + (await response.text()).slice(0, 120));
         }
-        c.sessionUrl = response.headers.get("Location");
-        await connection.setRemoteDescription({ type: "answer", sdp: await response.text() });
+        c.sessionUrl = loc;
+        const answerSdp = await response.text();
+        if (c.pc !== connection) return;
+        await connection.setRemoteDescription({ type: "answer", sdp: answerSdp });
         onRenderConnectButton();
       } catch (error) {
-        if (c.key === "cam1" && c.hint) {
-          c.hint.hidden = false;
-          c.hint.textContent = String(error.message || error);
-        }
-        await disconnectCam(c.key);
-        if (c.key === "cam2") {
-          if (c.hint) c.hint.hidden = false;
-          if (!silent) status("Cam 2 offline (" + String(error.message || error) + ")", "warn");
-        } else if (!other.pc && !silent) {
-          setState("failed", "");
+        if (c.pc === connection) {
+          await disconnectCam(c.key);
+          if (c.key === "cam1" && c.hint && !silent) {
+            c.hint.hidden = false;
+            c.hint.textContent = String(error.message || error);
+          }
+          if (c.key === "cam2") {
+            if (c.hint) c.hint.hidden = false;
+            if (!silent) status("Cam 2 offline (" + String(error.message || error) + ")", "warn");
+          } else if (!other.pc && !silent) {
+            setState("failed", "");
+          }
+        } else {
+          connection.ontrack = null;
+          connection.onconnectionstatechange = null;
+          try { connection.close(); } catch (_err) {}
         }
       } finally {
         if (c.connectBtn) {
