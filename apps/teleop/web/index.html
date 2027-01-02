@@ -191,7 +191,6 @@
   function isVideoBlocked() {
     return isVideoStalledNow();
   }
-  let lastDims = "";
 
   function setStatus(text, cls = "") {
     statusBanner.textContent = text;
@@ -205,9 +204,11 @@
     return true;
   }
 
+  armWrap.hidden = !webSerialSupported;
+  connectBtn.hidden = !webSerialSupported;
+
   function renderControls() {
     const heldByOther = isHeldByOther();
-    armWrap.hidden = !webSerialSupported;
     armSelect.disabled = !webSerialSupported || controlConnecting || controlReleasing || Boolean(activeControl);
     watchBtn.disabled = peerConnecting || controlConnecting || controlReleasing || Boolean(activeControl);
     watchBtn.classList.toggle("on", Boolean(activePeer));
@@ -215,7 +216,6 @@
       ? "Connecting video..."
       : (activePeer ? "Disconnect Video" : "Watch Video");
 
-    connectBtn.hidden = !webSerialSupported;
     connectBtn.disabled = !webSerialSupported || controlConnecting || controlReleasing || peerConnecting || heldByOther;
     connectBtn.classList.toggle("on", Boolean(activeControl));
     if (controlConnecting) {
@@ -315,7 +315,6 @@
     lastVideoFrameAt = 0;
     videoStalled = false;
     lastVideoError = "";
-    lastDims = "";
     hudVideo.title = "";
     hudVideo.textContent = useVideo ? "video: idle" : "video: off";
     hudVideo.className = "pill mono";

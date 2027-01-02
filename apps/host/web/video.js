@@ -31,15 +31,6 @@
     return { u: Math.round(u * 100) / 100, v: Math.round(v * 100) / 100 };
   }
 
-  function viewportPoint(video, u, v) {
-    const frame = placement(video);
-    if (!frame) return null;
-    return {
-      x: frame.offsetX + u * frame.scale,
-      y: frame.offsetY + v * frame.scale,
-    };
-  }
-
   function screenPointWithRects(frame, hostRect, u, v) {
     if (!frame || !hostRect) return null;
     return {
@@ -106,10 +97,8 @@
   const api = {
     placement: placement,
     videoPoint: videoPoint,
-    viewportPoint: viewportPoint,
     screenPoint: screenPoint,
     screenPointWithRects: screenPointWithRects,
-    drawFrame: drawFrame,
     grabImageData: grabImageData,
     grabBlob: grabBlob,
   };

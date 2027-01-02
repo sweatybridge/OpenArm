@@ -884,12 +884,6 @@
     };
   }
 
-  function rotZ(angle) {
-    const c = Math.cos(angle);
-    const s = Math.sin(angle);
-    return [[c, -s, 0], [s, c, 0], [0, 0, 1]];
-  }
-
   function poseCandidates(corners, object, camera, marker) {
     const normalized = corners.map((point) => undistort(point[0], point[1], camera));
     const candidates = [];

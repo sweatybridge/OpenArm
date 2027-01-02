@@ -44,7 +44,6 @@
     const status = opts.status || function () {};
     const pushChat = opts.pushChat || function () {};
     const setCamMode = opts.setCamMode || function () {};
-    const getCamMode = opts.getCamMode || (() => "fixed");
     const streamTurnFor = opts.streamTurnFor || (() => undefined);
     const getMarkersOverlay = opts.getMarkersOverlay || (() => null);
     const isMultiArm = opts.isMultiArm || (() => false);
@@ -486,12 +485,6 @@
       return { canvas: entry.canvas, width: width, height: height, camera: c.key };
     }
 
-    function grabRawFrame(camKey) {
-      const drawn = drawRawFrameCanvas(camKey);
-      if (!drawn) return null;
-      return { url: drawn.canvas.toDataURL("image/jpeg", 0.90), width: drawn.width, height: drawn.height, camera: drawn.camera };
-    }
-
     async function grabRawFrameAsync(camKey) {
       const drawn = drawRawFrameCanvas(camKey);
       if (!drawn) return null;
@@ -515,12 +508,6 @@
       return { canvas: entry.canvas, width: w, height: h, camera: c.key };
     }
 
-    function grabSmallRawFrame(camKey, maxDim) {
-      const drawn = drawSmallRawCanvas(camKey, maxDim);
-      if (!drawn) return null;
-      return { url: drawn.canvas.toDataURL("image/jpeg", 0.78), width: drawn.width, height: drawn.height, camera: drawn.camera };
-    }
-
     async function grabSmallRawFrameAsync(camKey, maxDim) {
       const drawn = drawSmallRawCanvas(camKey, maxDim);
       if (!drawn) return null;
@@ -541,27 +528,12 @@
       return { canvas: entry.canvas, width: width, height: height, camera: c.key };
     }
 
-    function grabFrame(camKey) {
-      const drawn = drawAnnotatedFrameCanvas(camKey);
-      if (!drawn) return null;
-      return { url: drawn.canvas.toDataURL("image/jpeg", 0.82), width: drawn.width, height: drawn.height, camera: drawn.camera };
-    }
-
     async function grabFrameAsync(camKey) {
       const drawn = drawAnnotatedFrameCanvas(camKey);
       if (!drawn) return null;
       const url = await canvasToJpegDataUrlAsync(drawn.canvas, 0.82);
       if (!url) return null;
       return { url: url, width: drawn.width, height: drawn.height, camera: drawn.camera };
-    }
-
-    function grabFrames() {
-      const out = [];
-      const f1 = grabFrame("cam1");
-      if (f1) out.push(f1);
-      const f2 = grabFrame("cam2");
-      if (f2) out.push(f2);
-      return out;
     }
 
     async function grabFramesAsync() {
@@ -620,20 +592,11 @@
       connect: connect,
       disconnect: disconnect,
       hasActivePeer: hasActivePeer,
-      activeConnectionState: activeConnectionState,
-      getCamMode: getCamMode,
-      pinStream: pinStream,
-      streamMismatch: streamMismatch,
       checkStream: checkStream,
-      renderStreamHeader: renderStreamHeader,
       fitCamRig: fitCamRig,
-      grabRawFrame: grabRawFrame,
       grabRawFrameAsync: grabRawFrameAsync,
-      grabSmallRawFrame: grabSmallRawFrame,
       grabSmallRawFrameAsync: grabSmallRawFrameAsync,
-      grabFrame: grabFrame,
       grabFrameAsync: grabFrameAsync,
-      grabFrames: grabFrames,
       grabFramesAsync: grabFramesAsync,
     };
   }

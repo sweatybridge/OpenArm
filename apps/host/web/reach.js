@@ -37,7 +37,6 @@
   const A = (typeof window !== "undefined" && window.ReachArm)
     || (typeof require === "function" ? require("./b601-model.js") : null);
   if (!G || !A) throw new Error("reach geometry/arm modules are not loaded");
-  const rotationFromPose = G.rotationFromPose;
   const makeCamera = G.makeCamera;
   const project = G.project;
   const matrixPose = G.matrixPose;
@@ -154,8 +153,6 @@
     let detectFrame = 0;
     let detectMisses = 0;
     let lossLogged = false;
-    let baseCamera = null;          // R_base_cam from latest tag
-    let basePosition = null;        // p_base_cam from latest tag
     let motionStarted = false;
     let motionSeen = false;
     let motionPermission = "unknown";
@@ -493,16 +490,11 @@
           }
           const sBand = so101BandCache[ck];
           if (!sBand) return;
-          const sMin = sBand.sector[0];
-          const sMax = sBand.sector[1];
           const sampleArmRing = (radius) => {
+            const worldPts = window.So101Model.sampleReachArc(sBand, radius, 72);
             const pts = [];
-            for (let i = 0; i <= 72; i += 1) {
-              const a = sMin + ((sMax - sMin) * i) / 72;
-              const worldPt = window.So101Model.transformArmToWorld(
-                [radius * Math.cos(a), radius * Math.sin(a), sBand.localZ], bp
-              );
-              const p = toCanvas(projectToFrame(camera, pose, worldPt), box);
+            for (let i = 0; i < worldPts.length; i += 1) {
+              const p = toCanvas(projectToFrame(camera, pose, worldPts[i]), box);
               if (p) pts.push(p);
             }
             return pts;
@@ -623,8 +615,6 @@
       }
       motionSeen = false;
       lastMotionAt = 0;
-      baseCamera = null;
-      basePosition = null;
       ekf = null;
     }
 
@@ -692,11 +682,7 @@
           });
         }
         ekf.updateTag(T, now);
-        lastMotionAt = now;
-        return;
       }
-      basePosition = [T[0][3], T[1][3], T[2][3]];
-      baseCamera = rotationFromPose(T);
       lastMotionAt = now;
     }
 
@@ -714,15 +700,7 @@
           [0, 0, 0, 1],
         ];
       }
-      if (!baseCamera) return livePose;
-      const R = baseCamera;
-      const p = basePosition || [livePose[0][3], livePose[1][3], livePose[2][3]];
-      return [
-        [R[0][0], R[0][1], R[0][2], p[0]],
-        [R[1][0], R[1][1], R[1][2], p[1]],
-        [R[2][0], R[2][1], R[2][2], p[2]],
-        [0, 0, 0, 1],
-      ];
+      return livePose;
     }
 
     function stopAnimation() {
@@ -854,7 +832,6 @@
                 status("reach overlay: base tag not seen for 3 s; band hidden", "warn");
               }
               stopAnimation();
-              baseCamera = null;
               if (visible) clearCanvas();
             }
           }
@@ -940,7 +917,6 @@
       livePose = null;
       liveTagId = null;
       liveTagMode = "";
-      baseCamera = null;
       try {
         await load();
         detector = null;
@@ -973,7 +949,6 @@
           livePose = null;
           liveTagId = null;
           liveTagMode = "";
-          baseCamera = null;
         } else {
           stopAnimation();
         }
@@ -1021,7 +996,6 @@
       livePose = null;
       liveTagId = null;
       liveTagMode = "";
-      baseCamera = null;
       onPose(getPoseInfo());
       if (visible) drawEmpty("start the camera first");
     });
@@ -1041,7 +1015,6 @@
       livePose = null;
       liveTagId = null;
       liveTagMode = "";
-      baseCamera = null;
       config = null;
       band = null;
       bandKey = "";

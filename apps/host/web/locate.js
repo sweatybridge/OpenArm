@@ -13,7 +13,6 @@
     || (typeof require === "function" ? require("./geometry.js") : null);
   if (!G) throw new Error("reach geometry is not loaded");
   const makeCamera = G.makeCamera;
-  const undistort = G.undistort;
   const rayPlane = G.rayPlane;
   const scaleCalibration = G.scaleCalibration;
   const configStore = (typeof window !== "undefined" && window.RebotConfig) || null;
@@ -269,7 +268,6 @@
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
       makeCamera: makeCamera,
-      undistort: undistort,
       rayPlane: rayPlane,
       tipTarget: tipTarget,
       triangulateTips: triangulateTips,

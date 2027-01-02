@@ -49,8 +49,4 @@
 
   window.addEventListener("rebot:rig", invalidate);
   window.RebotConfig = { load: load, get: get, invalidate: invalidate };
-
-  if (typeof module !== "undefined" && module.exports) {
-    module.exports = { load: load, get: get, invalidate: invalidate };
-  }
 })();

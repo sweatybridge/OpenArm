@@ -171,7 +171,6 @@
       this._reassembler = new FrameReassembler();
       this._decoder = null;
       this._codec = null;
-      this._configured = false;
       this._waitingForKey = true;
       this._closed = false;
     }
@@ -188,7 +187,6 @@
         this._decoder = null;
       }
       this._codec = null;
-      this._configured = false;
       this._waitingForKey = true;
     }
 
@@ -196,7 +194,6 @@
       if (
         this._decoder &&
         this._decoder.state === "configured" &&
-        this._configured &&
         this._codec === codec
       ) {
         return;
@@ -229,7 +226,6 @@
             // permanently; drop it so the next key/config frame creates a fresh one.
             this._decoder = null;
             this._codec = null;
-            this._configured = false;
             this._waitingForKey = true;
             if (this._onError) this._onError(err);
           },
@@ -242,7 +238,6 @@
         hardwareAcceleration: "no-preference",
       });
       this._codec = codec;
-      this._configured = true;
       this._waitingForKey = true;
     }
 
@@ -253,7 +248,7 @@
       // Only genuine IDR keyframes may seed or recover VideoDecoder after configure(),
       // decoder error, or queue drop; hardware decoders (e.g. VideoToolbox) reject P-slices tagged "key".
       const canSeed = au.isKey;
-      const needsConfig = !this._configured || !this._decoder || this._decoder.state !== "configured";
+      const needsConfig = !this._decoder || this._decoder.state !== "configured";
       try {
         if (needsConfig) {
           if (!canSeed) return false;

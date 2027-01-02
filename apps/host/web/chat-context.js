@@ -837,59 +837,48 @@
     }
   }
 
+  function matchLibrarySuggestions(query, skills, tasks, makeItem) {
+    const items = [];
+    for (const s of skills || []) {
+      if (!query || String(s.name || "").toLowerCase().includes(query) || String(s.skill_id || "").toLowerCase().includes(query)) {
+        const cnt = s.target_count ?? s.marker_count ?? 0;
+        items.push(makeItem("skill", s.name, "skill · " + cnt + " marker(s)"));
+      }
+    }
+    for (const t of tasks || []) {
+      if (!query || String(t.name || "").toLowerCase().includes(query) || String(t.task_id || "").toLowerCase().includes(query)) {
+        items.push(makeItem("task", t.name, "task · " + (t.mode || "seq")));
+      }
+    }
+    return items.slice(0, 8);
+  }
+
   function suggestChatCompletions(rawText, skills, tasks) {
     const text = String(rawText || "");
     const trimmed = text.trimStart();
     if (trimmed.startsWith("/") && !trimmed.includes("\n")) {
       const lower = trimmed.toLowerCase();
       if (lower.startsWith("/run ")) {
-        const q = lower.slice(5).trim();
-        const items = [];
-        for (const s of skills || []) {
-          if (!q || String(s.name || "").toLowerCase().includes(q) || String(s.skill_id || "").toLowerCase().includes(q)) {
-            const cnt = s.target_count ?? s.marker_count ?? 0;
-            items.push({ label: "/run " + s.name, insert: "/run " + s.name, desc: "skill · " + cnt + " marker(s)", replaceAll: true });
-          }
-        }
-        for (const t of tasks || []) {
-          if (!q || String(t.name || "").toLowerCase().includes(q) || String(t.task_id || "").toLowerCase().includes(q)) {
-            items.push({ label: "/run " + t.name, insert: "/run " + t.name, desc: "task · " + (t.mode || "seq"), replaceAll: true });
-          }
-        }
-        return items.slice(0, 8);
+        return matchLibrarySuggestions(lower.slice(5).trim(), skills, tasks, (_kind, name, desc) => ({
+          label: "/run " + name,
+          insert: "/run " + name,
+          desc: desc,
+        }));
       }
       return SLASH_COMMANDS
         .filter((c) => c.cmd.toLowerCase().startsWith(lower))
         .slice(0, 8)
-        .map((c) => ({ label: c.cmd, insert: c.cmd, desc: c.desc, replaceAll: true }));
+        .map((c) => ({ label: c.cmd, insert: c.cmd, desc: c.desc }));
     }
     const atMatch = text.match(/(^|\s)@([^\s@]*)$/);
     if (atMatch) {
       const q = atMatch[2].toLowerCase();
       const prefix = text.slice(0, text.length - atMatch[2].length - 1);
-      const items = [];
-      for (const s of skills || []) {
-        if (!q || String(s.name || "").toLowerCase().includes(q) || String(s.skill_id || "").toLowerCase().includes(q)) {
-          const cnt = s.target_count ?? s.marker_count ?? 0;
-          items.push({
-            label: "@" + s.name,
-            insert: prefix + "run saved skill \"" + s.name + "\" ",
-            desc: "skill · " + cnt + " marker(s)",
-            replaceAll: true,
-          });
-        }
-      }
-      for (const t of tasks || []) {
-        if (!q || String(t.name || "").toLowerCase().includes(q) || String(t.task_id || "").toLowerCase().includes(q)) {
-          items.push({
-            label: "@" + t.name,
-            insert: prefix + "run saved task \"" + t.name + "\" ",
-            desc: "task · " + (t.mode || "seq"),
-            replaceAll: true,
-          });
-        }
-      }
-      return items.slice(0, 8);
+      return matchLibrarySuggestions(q, skills, tasks, (kind, name, desc) => ({
+        label: "@" + name,
+        insert: prefix + "run saved " + kind + " \"" + name + "\" ",
+        desc: desc,
+      }));
     }
     return [];
   }

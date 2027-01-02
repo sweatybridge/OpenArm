@@ -105,12 +105,6 @@
     return [axis[0] * angle, axis[1] * angle, axis[2] * angle];
   }
 
-  function rotationFromPose(T) {
-    return [[T[0][0], T[0][1], T[0][2]],
-            [T[1][0], T[1][1], T[1][2]],
-            [T[2][0], T[2][1], T[2][2]]];
-  }
-
   function blendOrientation(current, target, fraction) {
     // Shortest-path correction toward the tag, so a noisy 3 Hz pose does not
     // snap the band. `rotationError` is the axis-angle of target * current^T.
@@ -339,8 +333,7 @@
     decodeBase64Bytes: decodeBase64Bytes,
     identity: identity, matMul: matMul, matVec: matVec, transpose: transpose,
     rpyToMatrix: rpyToMatrix, axisAngle: axisAngle,
-    rotationError: rotationError, rotationFromPose: rotationFromPose,
-    blendOrientation: blendOrientation,
+    rotationError: rotationError, blendOrientation: blendOrientation,
     makeCamera: makeCamera, project: project, matrixPose: matrixPose,
     scaleCalibration: scaleCalibration, undistort: undistort, rayPlane: rayPlane,
     rayBase: rayBase, triangulateRays: triangulateRays,

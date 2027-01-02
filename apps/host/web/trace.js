@@ -156,8 +156,5 @@
     init: init,
     trace: trace,
     traceFrame: traceFrame,
-    flush: flush,
-    sha256Hex: sha256Hex,
-    frameSha: frameSha,
   };
 })();

@@ -428,14 +428,8 @@
     function selectTab(which, skipSave) {
       const isLib = which === "library";
       if (chatAside) chatAside.dataset.tab = isLib ? "library" : "agent";
-      if (tabAgent) {
-        tabAgent.classList.toggle("on", !isLib);
-        tabAgent.setAttribute("aria-selected", String(!isLib));
-      }
-      if (tabLib) {
-        tabLib.classList.toggle("on", isLib);
-        tabLib.setAttribute("aria-selected", String(isLib));
-      }
+      if (tabAgent) tabAgent.setAttribute("aria-selected", String(!isLib));
+      if (tabLib) tabLib.setAttribute("aria-selected", String(isLib));
       if (!skipSave) saveLibraryDraft();
       if (isLib) fetchLibrary();
     }
@@ -519,12 +513,7 @@
       fetchLibrary: fetchLibrary,
       saveExecutionAsSkill: saveExecutionAsSkill,
       setLibRunStatus: setLibRunStatus,
-      previewTargetsOnStage: previewTargetsOnStage,
-      previewSkill: previewSkill,
-      previewSteps: previewSteps,
       saveLibraryDraft: saveLibraryDraft,
-      renderTaskComposer: renderTaskComposer,
-      renderLibrary: renderLibrary,
       selectTab: selectTab,
       init: init,
     };

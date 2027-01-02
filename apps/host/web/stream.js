@@ -54,14 +54,58 @@
       return feed("\n\n");
     }
 
-    function reset() {
-      buffer = "";
-    }
-
-    return { feed: feed, flush: flush, reset: reset };
+    return { feed: feed, flush: flush };
   }
 
-  const api = { create: create };
+  async function readResponse(response, onEvent) {
+    if (!response || !response.body) {
+      throw new Error("empty stream body");
+    }
+    const parser = create();
+    if (typeof TextDecoderStream === "function" && typeof response.body.pipeThrough === "function") {
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      try {
+        while (true) {
+          const step = await reader.read();
+          if (step.done) break;
+          for (const ev of parser.feed(step.value)) {
+            if (onEvent(ev) === false) return;
+          }
+        }
+        for (const ev of parser.flush()) {
+          if (onEvent(ev) === false) return;
+        }
+      } finally {
+        try { reader.releaseLock(); } catch (_err) {}
+      }
+      return;
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    try {
+      while (true) {
+        const step = await reader.read();
+        if (step.done) break;
+        const text = decoder.decode(step.value, { stream: true });
+        for (const ev of parser.feed(text)) {
+          if (onEvent(ev) === false) return;
+        }
+      }
+      const tail = decoder.decode();
+      if (tail) {
+        for (const ev of parser.feed(tail)) {
+          if (onEvent(ev) === false) return;
+        }
+      }
+      for (const ev of parser.flush()) {
+        if (onEvent(ev) === false) return;
+      }
+    } finally {
+      try { reader.releaseLock(); } catch (_err) {}
+    }
+  }
+
+  const api = { create: create, readResponse: readResponse };
   if (typeof window !== "undefined") window.RebotStream = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })();

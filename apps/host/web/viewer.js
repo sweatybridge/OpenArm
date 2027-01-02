@@ -42,8 +42,6 @@
   .rp-card table{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px;}
   .rp-card th,.rp-card td{text-align:left;padding:3px 6px;border-bottom:1px solid #1f252d;}
   .rp-card th{color:var(--dim,#9aa4b2);font-weight:600;}
-  .rp-card code{background:#0d1116;padding:1px 5px;border-radius:4px;font-size:11.5px;
-    display:inline-block;word-break:break-all;}
   `;
 
   function styleOnce() {
@@ -83,23 +81,6 @@
       if (onFeedback) onFeedback(false, msg);
       return false;
     }
-  }
-
-  let cameraMode = "handheld";
-
-  function setMode(value) {
-    cameraMode = value === "fixed" ? "fixed" : "handheld";
-    return cameraMode;
-  }
-
-  function getMode() {
-    return cameraMode;
-  }
-
-  function timeoutOpts(ms) {
-    return typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-      ? { signal: AbortSignal.timeout(ms) }
-      : {};
   }
 
   function createRig(getToken) {
@@ -216,7 +197,7 @@
     }
 
     async function load() {
-      const answer = await RebotApi.getJson("/calibrate", getToken, timeoutOpts(4000));
+      const answer = await RebotApi.getJson("/calibrate", getToken, { timeoutMs: 4000 });
       if (!answer.ok) {
         return { ok: false, error: (answer.data && answer.data.error)
           || ("status " + answer.status) };
@@ -224,12 +205,8 @@
       return answer.data;
     }
 
-    async function postJson(url, body) {
-      return RebotApi.postJson(url, body, getToken);
-    }
-
     async function checkArm() {
-      const answer = await RebotApi.getJson("/pose", getToken, timeoutOpts(4000));
+      const answer = await RebotApi.getJson("/pose", getToken, { timeoutMs: 4000 });
       const data = answer.data || {};
       if (!answer.ok) {
         armState = {
@@ -238,7 +215,7 @@
           error: data.error || ("the arm gateway answered " + answer.status),
         };
       } else {
-        armState = { ok: true, q: (data.pose || {}).q || [] };
+        armState = { ok: true };
       }
       return armState;
     }
@@ -282,27 +259,17 @@
 
     function resultHtml(data) {
       if (!data || data.ok === undefined) return "";
-      const method = data.method || (data.rig || {}).method || "tip-sweep";
       if (data.ok) {
         const verification = data.verification || {};
         const predicted = verification.predicted_mm || {};
-        const marker = data.marker || {};
         const lines = ['<div class="rp-good" style="font-weight:650">Rig written</div>', '<div class="rp-kv">'];
         lines.push("<span>Fingerprint</span><span>" + escapeHtml((data.rig || {}).fingerprint || "?") + "</span>");
         lines.push("<span>Camera</span><span>" + escapeHtml(data.camera || "?") + "</span>");
-        if (method === "base-marker") {
-          lines.push("<span>Source</span><span>base tag · "
-            + (marker.side_px == null ? "?" : Number(marker.side_px).toFixed(0)) + " px across · "
-            + (marker.grazing_deg == null ? "?" : Number(marker.grazing_deg).toFixed(0)) + " deg</span>");
-          lines.push("<span>Tag fit</span><span>" + Number(verification.rms_px || 0).toFixed(2)
-            + " px corner rms</span>");
-        } else {
-          const tipList = Array.isArray(data.tip_mm) ? data.tip_mm.map((v) => escapeHtml(v)).join(", ") : "";
-          lines.push("<span>Tip</span><span>[" + tipList + "] mm in gripper_end</span>");
-          lines.push("<span>Fit</span><span>" + Number(verification.rms_px || 0).toFixed(2) + " px rms"
-            + (verification.worst_px == null ? "" : " · " + Number(verification.worst_px).toFixed(1)
-              + " px worst held-out") + "</span>");
-        }
+        const tipList = Array.isArray(data.tip_mm) ? data.tip_mm.map((v) => escapeHtml(v)).join(", ") : "";
+        lines.push("<span>Tip</span><span>[" + tipList + "] mm in gripper_end</span>");
+        lines.push("<span>Fit</span><span>" + Number(verification.rms_px || 0).toFixed(2) + " px rms"
+          + (verification.worst_px == null ? "" : " · " + Number(verification.worst_px).toFixed(1)
+            + " px worst held-out") + "</span>");
         if (predicted.centre_mm != null) {
           lines.push("<span>Predicted</span><span>" + escapeHtml(predicted.centre_mm) + " mm at the centre · "
             + escapeHtml(predicted.corner_mm) + " mm at the corner</span>");
@@ -328,10 +295,8 @@
       lines.push(detectionTable(data));
       if (verification.reasons && verification.reasons.length) {
         lines.push('<div class="rp-sub" style="margin-top:8px">Nothing was written. '
-          + (method === "base-marker"
-            ? "Point the camera at the base tag, or run the 8-pose sweep."
-            : "Re-run the sweep with the arm still and the tool tip clearly in view. If it "
-              + "keeps refusing, that is the tip detector's limit, not the fit's.")
+          + "Re-run the sweep with the arm still and the tool tip clearly in view. If it "
+          + "keeps refusing, that is the tip detector's limit, not the fit's."
           + "</div>");
       }
       return lines.join("");
@@ -493,7 +458,7 @@
       poll = setInterval(refresh, 1000);
 
       try {
-        const answer = await postJson("/calibrate/extrinsics", { confirm: true });
+        const answer = await RebotApi.postJson("/calibrate/extrinsics", { confirm: true }, getToken);
         result = answer.data;
         if (answer.ok) {
           try {
@@ -518,11 +483,7 @@
 
     async function launch() {
       disarm();
-      if (typeof dialog.showModal === "function") {
-        if (!dialog.open) dialog.showModal();
-      } else {
-        dialog.open = true;
-      }
+      if (!dialog.open) dialog.showModal();
       status = await load();
       result = null;
       render();
@@ -537,11 +498,7 @@
 
     function hide() {
       disarm();
-      if (typeof dialog.close === "function") {
-        if (dialog.open) dialog.close();
-      } else {
-        dialog.open = false;
-      }
+      if (dialog.open) dialog.close();
     }
 
     if (new URLSearchParams(window.location.search).has("rig")) {
@@ -551,5 +508,5 @@
     return { open: launch, close: hide };
   }
 
-  window.TapPlanner = { rig: createRig, setMode: setMode, getMode: getMode };
+  window.TapPlanner = { rig: createRig };
 })();

@@ -124,7 +124,6 @@
   will-change: transform;
 }
 .seq-pin.half { border-color: var(--warn); color: var(--warn); }
-.seq-pin.open { border-color: var(--good); color: var(--good); }
 .seq-pin.arm-so101 { border-radius: 7px; border-color: #38bdf8; color: #38bdf8; font-size: 12.5px; }
 .seq-pin.arm-so101.half { border-color: #c084fc; color: #c084fc; }
 .seq-pin.arm-so101.via { border-color: #a78bfa; color: #a78bfa; }

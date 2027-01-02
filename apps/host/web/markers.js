@@ -210,6 +210,79 @@
 
     const pins = createPinPool(container);
 
+    function buildPinSpecs(list, options) {
+      const o = options || {};
+      const frame = o.frame;
+      const hostRect = o.hostRect;
+      const projectTip = o.projectTip || null;
+      const projectItem = o.projectItem || null;
+      const prefixed = o.prefixed !== undefined
+        ? Boolean(o.prefixed)
+        : Boolean(o.isMultiArm || (list || []).some((m) => m && markerArm(m) !== "b601"));
+      const withTitles = o.withTitles !== false;
+      const armOrdinals = {};
+      const specs = [];
+      (list || []).forEach((marker) => {
+        if (!marker || !marker.target) return;
+        const arm = markerArm(marker);
+        armOrdinals[arm] = (armOrdinals[arm] || 0) + 1;
+        const armOrd = armOrdinals[arm];
+        const pinLabel = prefixed ? (armPrefix(arm) + armOrd) : String(armOrd);
+        const pixel = projectItem
+          ? projectItem(marker)
+          : (projectTip && Array.isArray(marker.target.tip) ? projectTip(marker.target.tip) : null);
+        if (!pixel || !Number.isFinite(pixel[0]) || !Number.isFinite(pixel[1])) return;
+        const point = o.toScreen
+          ? o.toScreen(pixel[0], pixel[1])
+          : ((videoTools && videoTools.screenPointWithRects && frame && hostRect)
+            ? videoTools.screenPointWithRects(frame, hostRect, pixel[0], pixel[1])
+            : null);
+        if (!point) return;
+        const act = (marker.target && marker.target.action)
+          || (armOrd % 2 === 1 ? "grasp" : "release");
+        const pinTone = (act === "grasp" || act === "press") ? "half"
+          : (act === "release" ? "open" : "via");
+        const armClass = arm !== "b601" ? (" arm-" + arm.replace(/[^a-z0-9_-]/g, "")) : "";
+        const cls = "seq-pin " + pinTone + armClass
+          + (arm === "b601" && marker.radius > 0.75 ? " far" : "")
+          + (marker.adjusted ? " adjusted" : "");
+        const spec = { cls: cls, x: point.x, y: point.y, label: pinLabel };
+        if (withTitles) {
+          const defaultLabel = armOrd % 2 === 1 ? "close" : "open";
+          const actLabel = (marker.target && marker.target.action) ? marker.target.action : defaultLabel;
+          const yawNote = (marker.target && Number.isFinite(marker.target.yaw_deg))
+            ? (" · yaw " + Math.round(marker.target.yaw_deg) + "°") : "";
+          spec.title = pinLabel + " (" + arm + ") · " + actLabel + yawNote
+            + (marker.adjusted ? " · adjusted to reachable point" : "");
+        }
+        specs.push(spec);
+        (marker.vias || []).forEach((via, viaIndex) => {
+          const viaPixel = projectItem
+            ? pixelOf(via, via.tip)
+            : (projectTip && via && Array.isArray(via.tip) ? projectTip(via.tip) : null);
+          if (!viaPixel || !Number.isFinite(viaPixel[0]) || !Number.isFinite(viaPixel[1])) return;
+          const viaPoint = o.toScreen
+            ? o.toScreen(viaPixel[0], viaPixel[1])
+            : ((videoTools && videoTools.screenPointWithRects && frame && hostRect)
+              ? videoTools.screenPointWithRects(frame, hostRect, viaPixel[0], viaPixel[1])
+              : null);
+          if (!viaPoint) return;
+          const viaCode = String.fromCharCode(97 + viaIndex);
+          const viaSpec = {
+            cls: "seq-pin via" + armClass,
+            x: viaPoint.x,
+            y: viaPoint.y,
+            label: pinLabel + viaCode,
+          };
+          if (withTitles) {
+            viaSpec.title = "via " + viaCode + " to reach " + pinLabel + " (" + arm + ") · pass-through";
+          }
+          specs.push(viaSpec);
+        });
+      });
+      return specs;
+    }
+
     function render() {
       if (!container) return;
       if (!markers.length) {
@@ -221,45 +294,11 @@
       }
       const frame = videoTools.placement ? videoTools.placement(video) : null;
       const hostRect = (stage && stage.getBoundingClientRect) ? stage.getBoundingClientRect() : null;
-      const prefixed = showArmPrefix();
-      const armOrdinals = {};
-      const specs = [];
-      markers.forEach((marker) => {
-        const arm = markerArm(marker);
-        armOrdinals[arm] = (armOrdinals[arm] || 0) + 1;
-        const armOrd = armOrdinals[arm];
-        const pinLabel = prefixed ? (armPrefix(arm) + armOrd) : String(armOrd);
-        const pixel = projectedPixel(marker);
-        const point = projectToScreen(frame, hostRect, pixel[0], pixel[1]);
-        if (!point) return;
-        const act = (marker.target && marker.target.action)
-          || (armOrd % 2 === 1 ? "grasp" : "release");
-        const pinTone = (act === "grasp" || act === "press") ? "half"
-          : (act === "release" ? "open" : "via");
-        const armClass = arm !== "b601" ? (" arm-" + arm.replace(/[^a-z0-9_-]/g, "")) : "";
-        const cls = "seq-pin " + pinTone + armClass
-          + (arm === "b601" && marker.radius > 0.75 ? " far" : "")
-          + (marker.adjusted ? " adjusted" : "");
-        const defaultLabel = armOrd % 2 === 1 ? "close" : "open";
-        const actLabel = (marker.target && marker.target.action) ? marker.target.action : defaultLabel;
-        const yawNote = (marker.target && Number.isFinite(marker.target.yaw_deg))
-          ? (" · yaw " + Math.round(marker.target.yaw_deg) + "°") : "";
-        const title = pinLabel + " (" + arm + ") · " + actLabel + yawNote
-          + (marker.adjusted ? " · adjusted to reachable point" : "");
-        specs.push({ cls: cls, x: point.x, y: point.y, label: pinLabel, title: title });
-        (marker.vias || []).forEach((via, viaIndex) => {
-          const viaPixel = pixelOf(via, via.tip);
-          const viaPoint = projectToScreen(frame, hostRect, viaPixel[0], viaPixel[1]);
-          if (!viaPoint) return;
-          const viaCode = String.fromCharCode(97 + viaIndex);
-          specs.push({
-            cls: "seq-pin via" + armClass,
-            x: viaPoint.x,
-            y: viaPoint.y,
-            label: pinLabel + viaCode,
-            title: "via " + viaCode + " to reach " + pinLabel + " (" + arm + ") · pass-through",
-          });
-        });
+      const specs = buildPinSpecs(markers, {
+        prefixed: showArmPrefix(),
+        projectItem: (marker) => projectedPixel(marker),
+        toScreen: (u, v) => projectToScreen(frame, hostRect, u, v),
+        withTitles: true,
       });
 
       pins.render(specs);
@@ -649,6 +688,7 @@
       clearLast: clearLast,
       clear: clear,
       batch: batch,
+      buildPinSpecs: buildPinSpecs,
       targetsForArm: targetsForArm,
       markersByArm: markersByArm,
       armCounts: armCounts,

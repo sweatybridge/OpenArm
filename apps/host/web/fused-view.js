@@ -1135,16 +1135,11 @@
           }
           const sBand = so101BandCache[ck];
           if (!sBand) return;
-          const sMin = sBand.sector[0];
-          const sMax = sBand.sector[1];
           const sampleArmArc = (radius) => {
+            const worldPts = window.So101Model.sampleReachArc(sBand, radius, 72);
             const pts = [];
-            for (let i = 0; i <= 72; i += 1) {
-              const a = sMin + ((sMax - sMin) * i) / 72;
-              const worldPt = window.So101Model.transformArmToWorld(
-                [radius * Math.cos(a), radius * Math.sin(a), sBand.localZ], bp
-              );
-              const sp = proj.project(worldPt);
+            for (let i = 0; i < worldPts.length; i += 1) {
+              const sp = proj.project(worldPts[i]);
               if (sp) pts.push(sp);
             }
             return pts;

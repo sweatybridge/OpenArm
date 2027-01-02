@@ -310,6 +310,26 @@
     };
   }
 
+  function sampleReachArc(band, radius, steps) {
+    if (!band || !(radius > 0)) return [];
+    const n = Math.max(8, Number(steps) || 72);
+    const [a0, a1] = band.sector;
+    const { R, t } = basePoseTransform(band.basePose);
+    const lz = band.localZ;
+    const pts = new Array(n + 1);
+    for (let i = 0; i <= n; i += 1) {
+      const a = a0 + (a1 - a0) * (i / n);
+      const lx = radius * Math.cos(a);
+      const ly = radius * Math.sin(a);
+      pts[i] = [
+        R[0][0] * lx + R[0][1] * ly + R[0][2] * lz + t[0],
+        R[1][0] * lx + R[1][1] * ly + R[1][2] * lz + t[1],
+        R[2][0] * lx + R[2][1] * ly + R[2][2] * lz + t[2],
+      ];
+    }
+    return pts;
+  }
+
   return {
     DEFAULT_BASE_POSE: DEFAULT_BASE_POSE,
     JOINTS: JOINTS,
@@ -323,5 +343,6 @@
     solveIk: solveIk,
     checkWorldPoint: checkWorldPoint,
     computeReachBand: computeReachBand,
+    sampleReachArc: sampleReachArc,
   };
 });

@@ -34,12 +34,12 @@ async def handle_live(request: web.Request) -> web.StreamResponse:
 
 
 WEB_JS_ASSETS = frozenset({
-    "common.css",
+    "common.css", "live.css",
     "viewer.js", "api.js", "video.js", "reach-config.js", "geometry.js",
     "b601-model.js", "so101-model.js", "reach.js", "aruco.js", "markers.js",
     "height.js", "locate.js", "ekf.js", "stream.js", "chat-context.js",
     "trace.js", "fused-view.js", "cad-renderer.js",
-    "live-streams.js", "live-library.js",
+    "live-streams.js", "live-library.js", "live-chat.js",
 })
 
 
@@ -55,14 +55,12 @@ CAD_FALLBACK_MESH_DIR = Path(os.environ.get("REBOT_CAD_MESH_DIR") or "/opt/rebot
 CAD_SPECS = {
     "b601": {
         "urdf": "ReBot_Arm_RS.urdf",
-        "mesh_dir": CAD_MESH_DIR,
         "mesh_subdir": "",
         "url_prefix": "/cad/meshes/",
         "joint_order": ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"],
     },
     "so101": {
         "urdf": "SO101_Arm.urdf",
-        "mesh_dir": CAD_MESH_DIR / "so101",
         "mesh_subdir": "so101",
         "url_prefix": "/cad/meshes/so101/",
         "joint_order": ["shoulder_pan", "shoulder_lift", "elbow_flex",
